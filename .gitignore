@@ -1,0 +1,11 @@
+# build outputs
+*.dll
+*.obj
+*.exp
+*.lib
+*.exe
+*.pdb
+*.ilk
+# runtime logs and packages
+PhysXShim.log
+*.zip
