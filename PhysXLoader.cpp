@@ -93,6 +93,10 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define ED_RATE          0x5C   /* NxReal particles/sec          */
 #define ED_LIFETIME      0x60   /* NxReal seconds                */
 
+/* Master switch: 1 = simulate + render fluid debris particles (experimental),
+ * 0 = stable crash-fix only (fluids stubbed inert; no particles drawn). */
+#define ENABLE_PARTICLE_SIM 0
+
 /* ── Tunables for the particle sim (tweak to taste) ──────────────── */
 #define BURST_PER_EMITTER   48      /* fallback burst if desc has no rate     */
 #define PARTICLE_LIFETIME   1.8f    /* fallback lifetime (s) if desc gives 0  */
@@ -120,8 +124,11 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 /* World is Z-up in GRAW (gravity pulls -Z). */
 #define WORLD_GRAVITY       9.8f    /* m/s^2 in fluid space (renders as 980 cm/s^2) */
 #define HORIZONTAL_SPREAD   1.8f    /* >1 = wider burst                       */
-#define DENSITY_SCALE       0.75f   /* fraction of buffer to fill; keep < 0.8 or the game
-                                     * reallocs the buffer (count >= cap*0.8 triggers regrow) */
+/* Debris per explosion. Deliberately exceeds the initial 50-slot buffer:
+ * writing >= 0.8*cap makes the game GROW the buffer (cap*2+50 = 150) and
+ * re-register it; our setParticlesWriteData hook re-captures the new one.
+ * Writes are always clamped to the CURRENT cap, so the handoff is safe. */
+#define BURST_COUNT         100
 #define BURST_DURATION      0.15f   /* seconds of emission = a burst, not a sustained fountain */
 
 /* ── vtable hook function-pointer types ──────────────────────────── */
@@ -193,7 +200,7 @@ typedef struct {
     float       life;         /* particle lifetime      */
     float       rate;         /* particles/sec          */
     float       accum;        /* fractional emit carry  */
-    float       age;          /* seconds since created (burst window) */
+    int         emitted;      /* one-shot burst latch   */
 } DummyEmitter;
 
 struct DummyFluid {
@@ -405,29 +412,29 @@ static void TickFluid(DummyFluid* f, float dt) {
     }
     if (dt <= 0.0f || dt > 0.25f) dt = DEFAULT_DT;
 
-    /* Half density: never fill more than DENSITY_SCALE of the buffer. */
-    unsigned target = (unsigned)(f->cap * DENSITY_SCALE);
-    if (target < 1) target = 1;
+    /* Sim up to BURST_COUNT particles; buffer WRITES below are clamped to
+     * the current cap, and the game grows the buffer when count >= 0.8*cap
+     * (we re-capture it in the setParticlesWriteData hook). */
+    unsigned target = BURST_COUNT;
 
-    /* Emission pass: CONTINUOUS per-frame emission -- the only mode GRAW
-     * actually renders (it re-registers/grows its particle buffer mid-effect,
-     * so particles must be written fresh every frame). Capped so live
-     * particles never exceed `target` (= half density). */
+    /* Emission pass: ONE burst per emitter -- all debris flies at the
+     * moment of the explosion (matches the original PPU effect), then
+     * decays with no replacement. This is safe now that the burst stays
+     * under 0.8*cap: earlier "invisible one-shot" attempts used 48 >= 40,
+     * which tripped the game's buffer regrow (realloc+free of the buffer
+     * we were writing). Latch `emitted` only when particles actually
+     * spawn, so a tick before buffer registration doesn't waste it. */
     unsigned aliveNow = 0;
     for (unsigned i = 0; i < f->nParts; i++) if (f->parts[i].alive) aliveNow++;
     for (int e = 0; e < MAX_EMITTERS_PER_FLUID; e++) {
         DummyEmitter* em = &f->emitters[e];
-        if (!em->inUse) continue;
-        float rate = em->rate > 0.0f ? em->rate : (float)(BURST_PER_EMITTER * 8);
-        em->accum += rate * dt * EMIT_RATE_SCALE;
-        int n = (int)em->accum;
-        if (n > 0) em->accum -= n;
-        if ((int)aliveNow + n > (int)target) n = (int)target - (int)aliveNow;
-        if (n > 0) {
-            int sp = EmitBurst(f, em->ox, em->oy, em->oz, n,
-                               em->speed * SPEED_SCALE, em->life * LIFETIME_SCALE);
-            aliveNow += sp;
-        }
+        if (!em->inUse || em->emitted) continue;
+        int n = (int)target - (int)aliveNow;
+        if (n <= 0) continue;
+        int sp = EmitBurst(f, em->ox, em->oy, em->oz, n,
+                           em->speed * SPEED_SCALE, em->life * LIFETIME_SCALE);
+        aliveNow += sp;
+        if (sp > 0) em->emitted = 1;
     }
 
     float damp = 1.0f - PARTICLE_DRAG * dt;
@@ -461,7 +468,7 @@ static void TickFluid(DummyFluid* f, float dt) {
             p->life -= dt;
             if (p->life <= 0.0f) { p->alive = 0; continue; }
 
-            if (live < target) {
+            if (live < f->cap) {   /* clamp writes to the game's CURRENT buffer */
                 BYTE* dst = f->bufPos + (size_t)live * f->posStride;
                 ((float*)dst)[0] = p->px;
                 ((float*)dst)[1] = p->py;
@@ -688,8 +695,16 @@ static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const
         f->posStride < 12 || f->posStride > 4096) {
         ok = 0;
     }
-    if (ok) ok = EnsureParts(f, f->cap);
+    if (ok) {
+        unsigned simCap = f->cap > BURST_COUNT ? f->cap : BURST_COUNT;
+        ok = EnsureParts(f, simCap);
+    }
+#if ENABLE_PARTICLE_SIM
     f->simEnabled = ok ? 1 : 0;
+#else
+    f->simEnabled = 0;   /* stable mode: fluid stays inert, nothing drawn */
+    (void)ok;
+#endif
     LeaveCriticalSection(&g_fluidLock);
 
     ShimLog("  curve time base B=%.3f (effect particle_life_time)", f->gameB);
@@ -731,8 +746,8 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         e->owner  = f;
         e->ox = ox; e->oy = oy; e->oz = oz;
         e->speed = speed; e->life = life; e->rate = rate;
-        e->accum = 0.0f;
-        e->age   = 0.0f;
+        e->accum   = 0.0f;
+        e->emitted = 0;
         f->emitterCount++;
     }
     LeaveCriticalSection(&g_fluidLock);
@@ -1031,7 +1046,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         if (s) strcpy(s + 1, "PhysXShim.log"); else strcpy(logPath, "PhysXShim.log");
         g_logFile = fopen(logPath, "w");
 
-        ShimLog("=== PhysX Shim v24 for GRAW (meter-scale fix: debris scatter) ===");
+#if ENABLE_PARTICLE_SIM
+        ShimLog("=== PhysX Shim v27 for GRAW (particle sim ON) ===");
+#else
+        ShimLog("=== PhysX Shim v27-stable for GRAW (crash fix only, particle sim OFF) ===");
+#endif
         InitFluidBackend();
         ShimLog("Fluid backend ready (fluid vtable 0x%08X, emitter vtable 0x%08X)",
                 (DWORD)g_fluidVtable, (DWORD)g_emitterVtable);
