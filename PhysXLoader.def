@@ -1,7 +1,3 @@
-; Module definition file for PhysXLoader.dll shim
-; Exports must match the original AGEIA PhysXLoader.dll exactly
-; so that graw.exe's import table resolves correctly.
-
 LIBRARY PhysXLoader
 EXPORTS
     NxCreatePhysicsSDK

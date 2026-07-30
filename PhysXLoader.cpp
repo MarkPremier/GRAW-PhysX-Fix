@@ -1,16 +1,13 @@
 /*
- * PhysXLoader.dll Shim v6 for Ghost Recon Advanced Warfighter
+ * PhysXLoader.dll Shim for Ghost Recon Advanced Warfighter
  *
  *   1. Load PhysXCore.dll v2.3.3 (matching GRAW's SDK version)
  *   2. Fake PPU presence (getHWVersion -> 1)
  *   3. Redirect hardware scenes to software (simType HW -> SW)
- *   4. Stub fluids (no SW fluid solver in 2.3.x) with a lightweight
- *      CPU particle backend so explosion sprays actually render:
- *        - createFluid   -> dummy fluid carrying the game's write-buffer
- *        - createEmitter  -> dummy emitter; spawns a particle burst
- *        - releaseEmitter -> frees the emitter
- *        - scene simulate/fetchResults -> integrate + fill the buffer
- *   5. Guard against faults (VEH + abort handler), log to PhysXShim.log
+ *   4. Stub fluids (no SW fluid solver in 2.3.x) with a lightweight CPU
+ *      particle backend so explosion debris renders again.
+ *   5. Land debris on the real floor via GRAW's own engine raycast.
+ *   6. Guard against faults (VEH + abort handler), log to PhysXShim.log
  *
  * Build (32-bit only):
  *   cl /LD /O2 /MT PhysXLoader.cpp PhysXLoader.def /Fe:PhysXLoader.dll advapi32.lib
@@ -24,6 +21,10 @@
 #include <setjmp.h>
 #include <math.h>
 
+/* Master switch: 1 = simulate + render fluid debris particles,
+ * 0 = stable crash-fix only (fluids stubbed inert; no particles drawn). */
+#define ENABLE_PARTICLE_SIM 1
+
 /* ── Globals ─────────────────────────────────────────────────────── */
 
 static HMODULE       g_hPhysXCore    = NULL;
@@ -35,7 +36,6 @@ static volatile LONG g_exceptionCount = 0;
 static jmp_buf       g_abortJmp;
 static volatile LONG g_inProtectedCall = 0;
 
-/* Function pointers for PhysXCore.dll exports */
 typedef void* (__cdecl *PFN_Create)(unsigned int ver, void* alloc, void* out,
                                     const void* desc, void* err);
 typedef void* (__cdecl *PFN_GetVoid)();
@@ -54,82 +54,65 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define VTABLE_IDX_GETHWVERSION  18
 #define SCENEDESC_SIMTYPE_OFFSET 0x30
 
-/* NpScene method function RVAs (offset from PhysXCore base). We locate
- * each in the scene vtable by scanning for base+RVA, which is robust to
- * index drift (the fluid block sits one slot earlier than static
- * analysis suggested; createFluid is live index 69). */
 #define RVA_CREATE_FLUID    0x8D700
 #define RVA_RELEASE_FLUID   0x8CC80
-#define RVA_SIMULATE        0x89530    /* NpScene::simulate     (DLL-verified) */
-#define RVA_FETCHRESULTS    0x896B0    /* NpScene::fetchResults (DLL-verified) */
-/* Fallback live indices if RVA scan fails (static index - 1). */
+#define RVA_SIMULATE        0x89530
+#define RVA_FETCHRESULTS    0x896B0
 #define IDX_SIMULATE        81
 #define IDX_FETCHRESULTS    83
 #define SCENE_VTBL_SCAN_MAX 96
 
-/* ── NxFluidDesc / NxParticleData offsets (SDK 2.3.3, DLL-verified) ── */
-/* NxParticleData is 0x30 bytes, 5 buffers, NO flag buffer. */
-#define FD_EXTERNAL_ACCEL     0x74   /* NxVec3 externalAcceleration (gravity) */
-#define FD_WRITE_MAXPARTICLES 0xA4   /* particlesWriteData.maxParticles       */
-#define FD_WRITE_NUMPTR       0xA8   /* particlesWriteData.numParticlesPtr     */
-#define FD_WRITE_BUFPOS       0xAC   /* particlesWriteData.bufferPos           */
-#define FD_WRITE_BUFVEL       0xB0
-#define FD_WRITE_BUFLIFE      0xB4
-#define FD_WRITE_BUFDENSITY   0xB8
-#define FD_WRITE_BUFID        0xBC
-#define FD_WRITE_POSSTRIDE    0xC0
-#define FD_WRITE_VELSTRIDE    0xC4
-#define FD_WRITE_LIFESTRIDE   0xC8
-#define FD_WRITE_DENSTRIDE    0xCC
-#define FD_WRITE_IDSTRIDE     0xD0
+/* ── NxFluidDesc offsets (SDK 2.3.3, DLL-verified) ── */
+#define FD_EXTERNAL_ACCEL     0x74
 
-/* NxFluidEmitterDesc (SDK 2.3.3, DLL-verified). relPose is an NxMat34
- * at +0x00 (3x3 rot at +0x00, translation vec3 at +0x24). */
+/* NxFluidEmitterDesc (relPose NxMat34: rot@0x00, translation@0x24) */
 #define ED_ROT           0x00
 #define ED_POS           0x24
-#define ED_MAXPARTICLES  0x38   /* NxU32  per-emitter cap        */
-#define ED_RANDOMANGLE   0x54   /* NxReal direction spread (rad) */
-#define ED_VELMAG        0x58   /* NxReal initial outward speed  */
-#define ED_RATE          0x5C   /* NxReal particles/sec          */
-#define ED_LIFETIME      0x60   /* NxReal seconds                */
+#define ED_MAXPARTICLES  0x38
+#define ED_RANDOMANGLE   0x54
+#define ED_VELMAG        0x58
+#define ED_RATE          0x5C
+#define ED_LIFETIME      0x60
 
-/* Master switch: 1 = simulate + render fluid debris particles (experimental),
- * 0 = stable crash-fix only (fluids stubbed inert; no particles drawn). */
-#define ENABLE_PARTICLE_SIM 0
-
-/* ── Tunables for the particle sim (tweak to taste) ──────────────── */
-#define BURST_PER_EMITTER   48      /* fallback burst if desc has no rate     */
-#define PARTICLE_LIFETIME   1.8f    /* fallback lifetime (s) if desc gives 0  */
-#define INITIAL_SPEED       3.0f    /* fallback speed if desc gives 0         */
-#define PARTICLE_DRAG       0.2f    /* per-second air damping (lower=carry further) */
-#define GROUND_FRICTION     1.5f    /* per-second horizontal damping once landed   */
+/* ── Tunables ────────────────────────────────────────────────────── */
+#define BURST_PER_EMITTER   48
+#define PARTICLE_LIFETIME   1.8f
+#define INITIAL_SPEED       3.0f
+#define PARTICLE_DRAG       0.2f    /* per-second air damping (lower = carry further) */
+#define GROUND_FRICTION     1.5f    /* per-second horizontal damping once landed      */
 #define DEFAULT_DT          (1.0f/60.0f)
-/* Multipliers applied to the descriptor's own values -- raise these to
- * make the spray more prominent. Emission is capped by the game's buffer
- * (cap ~50), so EMIT_RATE_SCALE mainly affects how fast it fills. */
-#define EMIT_RATE_SCALE     4.0f    /* x particles/sec (fill instantly = strong pop) */
-/* NOTE: GRAW's descriptor speed (~540) and gravity are far larger than the
- * world scale (map heights are only tens of units). Using them directly
- * launches particles across the map and slams them kilometers underground
- * in a fraction of a second (invisible). These scales bring the sim back
- * into the game's actual coordinate range. */
+#define EMIT_RATE_SCALE     4.0f
 /* UNITS (RE-verified): fluid space is METERS; GRAW world is CENTIMETERS.
- * The renderer multiplies buffer positions x100, and the game scales its
- * own authored velocities x0.01 into fluid space (const 0x9AFACC). So the
- * descriptor's velMag 540 means 5.4 m/s of debris, and gravity is plain
- * 9.8 m/s^2. Earlier SPEED_SCALE values (0.08..0.40) made particles cross
- * the whole blast area in 1-3 frames -- an invisible flash. */
-#define SPEED_SCALE         0.02f   /* x desc speed -> ~10.8 m/s (game's own 0.01, x2 for punch) */
-#define LIFETIME_SCALE      0.7f    /* x desc life                            */
-/* World is Z-up in GRAW (gravity pulls -Z). */
-#define WORLD_GRAVITY       9.8f    /* m/s^2 in fluid space (renders as 980 cm/s^2) */
-#define HORIZONTAL_SPREAD   1.8f    /* >1 = wider burst                       */
-/* Debris per explosion. Deliberately exceeds the initial 50-slot buffer:
- * writing >= 0.8*cap makes the game GROW the buffer (cap*2+50 = 150) and
- * re-register it; our setParticlesWriteData hook re-captures the new one.
- * Writes are always clamped to the CURRENT cap, so the handoff is safe. */
-#define BURST_COUNT         100
-#define BURST_DURATION      0.15f   /* seconds of emission = a burst, not a sustained fountain */
+ * Renderer multiplies buffer positions x100; the game scales its own
+ * authored velocities x0.01 into fluid space. velMag 540 = 5.4 m/s;
+ * gravity is plain 9.8 m/s^2. */
+#define SPEED_SCALE         0.01f   /* x desc speed -> ~5.4 m/s (half of prior throw) */
+#define LIFETIME_SCALE      0.7f
+#define LIFETIME_BONUS      0.0f    /* extra seconds added to every particle's life (v39: none) */
+#define WORLD_GRAVITY       9.8f    /* m/s^2 along -Z (world is Z-up) */
+#define HORIZONTAL_SPREAD   1.8f
+#define BURST_COUNT         500     /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
+
+/* Per-particle world COLLISION (bounce/cascade down stairs & ledges).
+ * Each moving particle sweeps an engine raycast along its path per frame;
+ * on a hit it reflects off the surface normal. Budgeted per fluid per tick
+ * to bound CPU cost (~COLLIDE_BUDGET rays/frame). Settled particles stop
+ * casting. Set COLLIDE=0 to fall back to the cheap ballistic+floor model. */
+#define ENABLE_COLLISION    1
+#define COLLIDE_BUDGET      400     /* max collision raycasts per fluid per tick */
+#define RESTITUTION         0.28f   /* bounce energy kept on the normal axis (v39 value) */
+#define TANGENT_KEEP        0.72f   /* tangential velocity kept per bounce (friction) */
+#define COLLISION_SKIN      0.03f   /* keep particles this far off the surface    */
+#define SETTLE_SPEED2       0.35f   /* speed^2 below which a flat-surface hit rests */
+#define FLAT_NORMAL_Z       0.80f   /* normal.z above this counts as "floor" (rest) */
+
+/* Debris color: GRAW authors a color curve (rs+0x4C) that lightens debris
+ * near end of life. We null just that curve for OUR effect -> constant color
+ * (rs+0x3C) while the opacity curve (rs+0x48) still fades it. First run logs
+ * the real base color; set OVERRIDE to force a specific RGB if the base is
+ * bad (white/black). D3DCOLOR is 0xAARRGGBB; alpha byte is preserved. */
+#define COLOR_OVERRIDE_ENABLE 1            /* base color rs+0x3C is white, so override */
+#define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
 
 /* ── vtable hook function-pointer types ──────────────────────────── */
 
@@ -166,13 +149,6 @@ static void ShimLog(const char* fmt, ...) {
 }
 
 /* ── Software fluid backend ──────────────────────────────────────── */
-/*
- * PhysX 2.3.x has no software fluid solver, so we fake the NxFluid /
- * NxFluidEmitter objects and run a tiny ballistic particle simulation,
- * writing positions into the render buffer the game handed us in the
- * NxFluidDesc. Not real SPH -- just believable projectile motion so the
- * explosion sprays are visible again.
- */
 
 #define MAX_FLUIDS             24
 #define MAX_EMITTERS_PER_FLUID 8
@@ -185,7 +161,8 @@ typedef struct {
     float vx, vy, vz;
     float life;      /* remaining seconds */
     float maxLife;
-    float groundZ;   /* spawn height -- particles settle here */
+    float groundZ;   /* emitter floor estimate (ballistic fallback) */
+    int   settled;   /* came to rest on a near-flat surface */
     int   alive;
 } SimParticle;
 
@@ -195,31 +172,31 @@ typedef struct {
     DWORD*      vtable;   /* MUST be first -- emitter vtable */
     int         inUse;
     DummyFluid* owner;
-    float       ox, oy, oz;   /* world spawn position   */
-    float       speed;        /* initial outward speed  */
-    float       life;         /* particle lifetime      */
-    float       rate;         /* particles/sec          */
-    float       accum;        /* fractional emit carry  */
-    int         emitted;      /* one-shot burst latch   */
+    float       ox, oy, oz;   /* world spawn position */
+    float       speed;
+    float       life;
+    float       rate;
+    float       accum;
+    int         emitted;      /* one-shot burst latch */
+    float       floorZ;       /* real ground below blast (engine raycast) */
 } DummyEmitter;
 
 struct DummyFluid {
     DWORD*      vtable;   /* MUST be first -- fluid vtable */
     int         inUse;
-    int         simEnabled;      /* false => inert (bad buffer) */
-    void*       ownerScene;      /* which scene created it (tick gating) */
-    /* render buffer captured from particlesWriteData */
-    BYTE*       bufPos;   unsigned posStride;
-    BYTE*       bufVel;   unsigned velStride;
-    BYTE*       bufLife;  unsigned lifeStride;
+    int         simEnabled;
+    void*       ownerScene;
+    BYTE*       bufPos;     unsigned posStride;
+    BYTE*       bufVel;     unsigned velStride;
+    BYTE*       bufLife;    unsigned lifeStride;
     BYTE*       bufDensity; unsigned densStride;
-    BYTE*       bufId;    unsigned idStride;
+    BYTE*       bufId;      unsigned idStride;
     unsigned*   numOut;
     unsigned    cap;
     float       gameB;           /* effect's particle_life_time (curve time base) */
-    float       gx, gy, gz;      /* gravity from desc */
-    SimParticle* parts;          /* cap entries */
-    unsigned    nParts;          /* allocated (== cap) */
+    float       gx, gy, gz;      /* gravity from desc (negligible) */
+    SimParticle* parts;
+    unsigned    nParts;
     DummyEmitter emitters[MAX_EMITTERS_PER_FLUID];
     int         emitterCount;
 };
@@ -229,34 +206,36 @@ static DWORD  g_emitterVtable[EMITTER_VTABLE_SLOTS];
 static BYTE*  g_fluidThunks   = NULL;
 static BYTE*  g_emitterThunks = NULL;
 static DummyFluid g_fluids[MAX_FLUIDS];
+
+/* Every scene the game creates. World collision is NOT in PhysX (verified),
+ * so these are only tracked for validity checks / diagnostics. */
+#define MAX_SCENES 32
+static void*  g_scenes[MAX_SCENES];
+static int    g_sceneCount = 0;
+static DWORD* g_sceneVtblAddr = NULL;
+
 static CRITICAL_SECTION g_fluidLock;
 static float  g_lastDt = DEFAULT_DT;
 static unsigned g_rngState = 0x1234abcd;
 
-/* Per-slot stack-cleanup (ret N) for the real NpFluid vtable, slots
- * 0..24; default 4 beyond. Slots 1/2 are overridden with real hooks. */
+/* Per-slot stack-cleanup (ret N) for the real NpFluid vtable, slots 0..24. */
 static const int g_fluidRetN[25] = {
     4, 4, 4, 0, 0, 4, 0, 0, 4, 4, 4, 0, 4,
     0, 4, 0, 4, 4, 4, 0, 4, 0, 4, 0, 4
 };
-/* NpFluidEmitter is fully abstract in the CPU build (slots 1+ are
- * purecall); GRAW never calls emitter methods anyway, so this is purely
- * defensive: slot 0 (destructor) cleans 4 bytes, the rest are no-op
- * ret-0 stubs. */
 static const int g_emitterRetN[17] = {
     4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-static float FastRand() {  /* xorshift, 0..1 */
+static float FastRand() {
     g_rngState ^= g_rngState << 13;
     g_rngState ^= g_rngState >> 17;
     g_rngState ^= g_rngState << 5;
     return (g_rngState & 0xFFFFFF) / (float)0x1000000;
 }
 
-/* Build a slot's thunk: xor eax,eax ; ret N (or ret). */
 static void WriteThunk(BYTE* t, int retN) {
-    t[0] = 0x31; t[1] = 0xC0;
+    t[0] = 0x31; t[1] = 0xC0;   /* xor eax,eax */
     if (retN == 0) {
         t[2] = 0xC3;
     } else {
@@ -272,6 +251,15 @@ static BOOL IsOurFluid(void* p) {
     return FALSE;
 }
 
+/* Is `buf` the render buffer of one of our live fluids? Used by the render
+ * detour to scope the color-curve override to our debris only. */
+static BOOL IsOurFluidBuffer(void* buf) {
+    if (!buf) return FALSE;
+    for (int i = 0; i < MAX_FLUIDS; i++)
+        if (g_fluids[i].inUse && (void*)g_fluids[i].bufPos == buf) return TRUE;
+    return FALSE;
+}
+
 /* forward decls for hooks installed into the fluid vtable */
 static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void* desc);
 static void  __fastcall Hook_ReleaseEmitter(void* thisPtr, void* edx, void* emitter);
@@ -281,7 +269,6 @@ static void InitFluidBackend() {
     InitializeCriticalSection(&g_fluidLock);
     ZeroMemory(g_fluids, sizeof(g_fluids));
 
-    /* Fluid vtable: thunks with correct ret-N; slots 1/2 = real hooks. */
     g_fluidThunks = (BYTE*)VirtualAlloc(NULL, FLUID_VTABLE_SLOTS * THUNK_SIZE,
                                         MEM_COMMIT | MEM_RESERVE,
                                         PAGE_EXECUTE_READWRITE);
@@ -290,11 +277,10 @@ static void InitFluidBackend() {
         WriteThunk(g_fluidThunks + i * THUNK_SIZE, retN);
         g_fluidVtable[i] = (DWORD)(g_fluidThunks + i * THUNK_SIZE);
     }
-    g_fluidVtable[1] = (DWORD)Hook_CreateEmitter;          /* createEmitter        */
-    g_fluidVtable[2] = (DWORD)Hook_ReleaseEmitter;         /* releaseEmitter       */
-    g_fluidVtable[9] = (DWORD)Hook_SetParticlesWriteData;  /* setParticlesWriteData */
+    g_fluidVtable[1] = (DWORD)Hook_CreateEmitter;
+    g_fluidVtable[2] = (DWORD)Hook_ReleaseEmitter;
+    g_fluidVtable[9] = (DWORD)Hook_SetParticlesWriteData;
 
-    /* Emitter vtable: all thunks with correct ret-N. */
     g_emitterThunks = (BYTE*)VirtualAlloc(NULL, EMITTER_VTABLE_SLOTS * THUNK_SIZE,
                                           MEM_COMMIT | MEM_RESERVE,
                                           PAGE_EXECUTE_READWRITE);
@@ -305,7 +291,6 @@ static void InitFluidBackend() {
     }
 }
 
-/* Read a float from an address, guarded. */
 static float SafeReadF(const void* p) {
     float v = 0.0f;
     __try { v = *(const float*)p; } __except(EXCEPTION_EXECUTE_HANDLER) { v = 0.0f; }
@@ -317,10 +302,167 @@ static DWORD SafeReadU(const void* p) {
     return v;
 }
 
+/* ── GRAW engine raycast (Diesel RayQuery) ───────────────────────────
+ * PhysX scenes contain NO level geometry in this game (verified: all PhysX
+ * raycasts miss) -- world collision lives in the game's own engine.
+ * RE-verified entry points in graw.exe (used by AI/LOS, projectiles,
+ * decals, and the script `raycast` binding):
+ *   RVA 0x1AEA80  RayQuery::ctor(this)         -- inits 0x78-byte POD
+ *   RVA 0x1B1570  RayQuery::execute(this, out) -- ret 4, returns out
+ * Query obj: ray_type mask @+0x08 (~0 = "all"), from vec3 @+0x48,
+ * to vec3 @+0x54, mode @+0x70 (0 = straight ray, ctor default), radius
+ * @+0x20 (0 = plain ray, ctor default).
+ * HitResult (0x4C bytes): hit byte @+0x00, impact vec3 @+0x34 (z @+0x3C).
+ * Self-contained: no world pointer needed; returns a clean miss when no
+ * level is loaded. MAIN THREAD ONLY (our fetchResults hook qualifies). */
+#define GRAW_RVA_RAYQ_CTOR 0x1AEA80
+#define GRAW_RVA_RAYQ_EXEC 0x1B1570
+
+typedef void  (__fastcall *PFN_RayQCtor)(void* self, void* edx);
+typedef void* (__fastcall *PFN_RayQExec)(void* self, void* edx, void* out);
+
+static DWORD g_grawBase = 0;   /* graw.exe image base (0x400000) */
+
+/* Cast an arbitrary segment (fx,fy,fz)->(tx,ty,tz) through the game's own
+ * collision world. On hit, fills outP[3] = impact point and outN[3] =
+ * surface normal (either may be NULL). Returns 1 on hit. Never throws.
+ * ray_type stays at the ctor default of 1 (matches the game's own probes;
+ * a ~0 mask filters out all geometry). */
+static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz,
+                      float* outP, float* outN) {
+    int ok = 0;
+    if (!g_grawBase) return 0;
+    __try {
+        PFN_RayQCtor ctor = (PFN_RayQCtor)(g_grawBase + GRAW_RVA_RAYQ_CTOR);
+        PFN_RayQExec exec = (PFN_RayQExec)(g_grawBase + GRAW_RVA_RAYQ_EXEC);
+
+        __declspec(align(16)) BYTE q[0x78];
+        ZeroMemory(q, sizeof(q));
+        ctor(q, NULL);
+        float* from = (float*)(q + 0x48);
+        float* to   = (float*)(q + 0x54);
+        from[0] = fx; from[1] = fy; from[2] = fz;
+        to[0]   = tx; to[1]   = ty; to[2]   = tz;
+
+        BYTE hit[0x4C];
+        ZeroMemory(hit, sizeof(hit));
+        exec(q, NULL, hit);
+        if (hit[0]) {                               /* hit byte @+0x00 */
+            if (outP) { outP[0] = *(float*)(hit + 0x34); outP[1] = *(float*)(hit + 0x38);
+                        outP[2] = *(float*)(hit + 0x3C); }
+            if (outN) { outN[0] = *(float*)(hit + 0x40); outN[1] = *(float*)(hit + 0x44);
+                        outN[2] = *(float*)(hit + 0x48); }
+            ok = 1;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0;
+    }
+    return ok;
+}
+
+/* Vertical floor probe (used for the emitter's initial estimate). */
+static int GrawFindGround(float x, float y, float zTop, float zBottom, float* outZ) {
+    float p[3];
+    if (GrawRaySeg(x, y, zTop, x, y, zBottom, p, NULL)) { *outZ = p[2]; return 1; }
+    return 0;
+}
+
+/* ── Particle render color hook (Diesel effect renderer) ─────────────
+ * GRAW's particle render fn (VA 0x626CB0 = graw+0x226CB0) is __thiscall:
+ * rs (render-state) in ECX, FE (effect) at [esp+4], ret 4. It has ONE
+ * caller and no vtable pointer, so an inline detour is safe/unbypassable.
+ * The color curve @rs+0x4C lightens debris near end of life; nulling it
+ * (RE-verified: cmp [rs+0x4C],0 / je -> constant-color branch, no deref)
+ * holds a constant color (rs+0x3C) while opacity (rs+0x48) still fades.
+ * We save/null/restore around the call, scoped to OUR debris only, so no
+ * other effect sharing rs is touched. */
+#define GRAW_RVA_RENDER 0x226CB0
+
+typedef void (__fastcall *PFN_Render)(void* rs, void* edx, void* FE);
+static PFN_Render g_realRender = NULL;   /* -> trampoline (resumes at target+6) */
+static int g_renderColorLogged = 0;
+
+static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
+    int ours = 0;
+    DWORD* pCurve = NULL; DWORD* pRGB = NULL;
+    DWORD sCurve = 0, sRGB = 0;
+    __try {
+        void* buf = *(void**)((char*)FE + 0x0C);   /* effect+0x0C = particle buffer */
+        if (IsOurFluidBuffer(buf)) {
+            ours   = 1;
+            pCurve = (DWORD*)((char*)rs + 0x4C);    /* color curve ptr */
+            pRGB   = (DWORD*)((char*)rs + 0x3C);    /* constant color (RGB) */
+            sCurve = *pCurve; sRGB = *pRGB;
+            if (!g_renderColorLogged) {
+                g_renderColorLogged = 1;
+                ShimLog("render: our debris base color rs+0x3C=0x%08X (curve nulled)", sRGB);
+            }
+            *pCurve = 0;                            /* -> constant-color branch */
+#if COLOR_OVERRIDE_ENABLE
+            *pRGB = (sRGB & 0xFF000000) | (COLOR_OVERRIDE_RGB & 0x00FFFFFF);
+#endif
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ours = 0; }
+
+    g_realRender(rs, edx, FE);                       /* original render (outside SEH) */
+
+    if (ours) {
+        __try { *pRGB = sRGB; *pCurve = sCurve; }    /* restore for other effects */
+        __except(EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
+/* Inline-detour the render fn: steal its 6-byte prologue into a trampoline,
+ * write a jmp to Hook_Render. Verifies the expected prologue first. */
+static BOOL InstallRenderHook() {
+    if (!g_grawBase) return FALSE;
+    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_RENDER);
+    static const BYTE expect[6] = { 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00 };  /* sub esp,0x90 */
+    for (int i = 0; i < 6; i++) {
+        if (target[i] != expect[i]) {
+            ShimLog("render hook: unexpected prologue at 0x%08X (%02X %02X %02X %02X %02X %02X) -- skipped",
+                    (DWORD)target, target[0], target[1], target[2], target[3], target[4], target[5]);
+            return FALSE;
+        }
+    }
+    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return FALSE;
+    memcpy(tramp, target, 6);
+    tramp[6] = 0xE9;                                       /* jmp rel32 -> target+6 */
+    *(DWORD*)(tramp + 7) = (DWORD)(target + 6) - (DWORD)(tramp + 11);
+    g_realRender = (PFN_Render)tramp;
+
+    DWORD oldProtect;
+    if (!VirtualProtect(target, 6, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        ShimLog("render hook: VirtualProtect failed (%d)", GetLastError());
+        g_realRender = NULL;
+        return FALSE;
+    }
+    target[0] = 0xE9;                                      /* jmp rel32 -> Hook_Render */
+    *(DWORD*)(target + 1) = (DWORD)Hook_Render - (DWORD)(target + 5);
+    target[5] = 0x90;                                      /* NOP pad (6th byte) */
+    VirtualProtect(target, 6, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 6);
+    ShimLog("render hook installed at 0x%08X (trampoline 0x%08X)", (DWORD)target, (DWORD)tramp);
+    return TRUE;
+}
+
+/* Find the floor under (x,y,z). Returns `fallback` on miss; sets *hitOut. */
+static float RaycastFloorZ(void* scene, float x, float y, float z,
+                           float fallback, int* hitOut) {
+    float fz;
+    (void)scene;   /* engine query is global; PhysX scenes are irrelevant */
+    if (GrawFindGround(x, y, z + 0.5f, z - 1000.0f, &fz)) {
+        if (hitOut) *hitOut = 1;
+        return fz;
+    }
+    if (hitOut) *hitOut = 0;
+    return fallback;
+}
+
 /* Acquire a fluid slot. The game leaves particlesWriteData empty in the
- * desc and instead registers the real render buffer AFTER creation via
- * setParticlesWriteData (fluid vtable idx 9) -- captured there, not here.
- * We only read gravity from the desc now. Returns NULL if pool full. */
+ * desc and registers the real render buffer AFTER creation via
+ * setParticlesWriteData (fluid vtable idx 9). We only read gravity here. */
 static DummyFluid* AcquireFluid(const void* desc, void* scene) {
     DummyFluid* f = NULL;
     EnterCriticalSection(&g_fluidLock);
@@ -333,7 +475,7 @@ static DummyFluid* AcquireFluid(const void* desc, void* scene) {
     f->vtable = g_fluidVtable;
     f->inUse  = 1;
     f->ownerScene = scene;
-    f->simEnabled = 0;   /* enabled once a buffer is registered */
+    f->simEnabled = 0;
 
     const BYTE* d = (const BYTE*)desc;
     f->gx = SafeReadF(d + FD_EXTERNAL_ACCEL + 0);
@@ -348,8 +490,7 @@ static DummyFluid* AcquireFluid(const void* desc, void* scene) {
     return f;
 }
 
-/* Ensure the fluid's internal sim array holds at least `cap` particles.
- * Caller holds g_fluidLock. Returns FALSE on allocation failure. */
+/* Grow the sim array to at least `cap`. Caller holds g_fluidLock. */
 static BOOL EnsureParts(DummyFluid* f, unsigned cap) {
     if (cap == 0) return FALSE;
     if (f->parts && f->nParts >= cap) return TRUE;
@@ -375,9 +516,9 @@ static void ReleaseFluidState(DummyFluid* f) {
 }
 
 /* Spawn `count` particles at a world position with outward velocity.
- * Returns the number of particles actually spawned. */
+ * Returns the number actually spawned. */
 static int EmitBurst(DummyFluid* f, float ox, float oy, float oz,
-                     int count, float speed, float life) {
+                     float groundZ, int count, float speed, float life) {
     if (!f->simEnabled || !f->parts || count <= 0) return 0;
     if (speed <= 0.0f) speed = INITIAL_SPEED;
     if (life  <= 0.0f) life  = PARTICLE_LIFETIME;
@@ -385,8 +526,7 @@ static int EmitBurst(DummyFluid* f, float ox, float oy, float oz,
     for (unsigned i = 0; i < f->nParts && spawned < count; i++) {
         if (f->parts[i].alive) continue;
         SimParticle* p = &f->parts[i];
-        /* Wide, flattened dome (Z is up in GRAW): full horizontal X/Y
-         * spread scaled out, modest upward Z pop. */
+        /* Wide, flattened dome (Z is up in GRAW). */
         float dx = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
         float dy = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
         float dz = 0.6f + FastRand() * 0.9f;   /* upward (+Z) pop */
@@ -395,8 +535,9 @@ static int EmitBurst(DummyFluid* f, float ox, float oy, float oz,
         float s = speed * (0.5f + FastRand());
         p->px = ox; p->py = oy; p->pz = oz;
         p->vx = dx/len * s; p->vy = dy/len * s; p->vz = dz/len * s;
-        p->groundZ = oz;   /* settle back to spawn height */
-        p->maxLife = life * (0.6f + 0.8f * FastRand());
+        p->groundZ = groundZ;   /* ballistic-fallback floor estimate */
+        p->settled = 0;
+        p->maxLife = life * (0.6f + 0.8f * FastRand()) + LIFETIME_BONUS;
         p->life = p->maxLife;
         p->alive = 1;
         spawned++;
@@ -412,18 +553,12 @@ static void TickFluid(DummyFluid* f, float dt) {
     }
     if (dt <= 0.0f || dt > 0.25f) dt = DEFAULT_DT;
 
-    /* Sim up to BURST_COUNT particles; buffer WRITES below are clamped to
-     * the current cap, and the game grows the buffer when count >= 0.8*cap
-     * (we re-capture it in the setParticlesWriteData hook). */
     unsigned target = BURST_COUNT;
 
-    /* Emission pass: ONE burst per emitter -- all debris flies at the
-     * moment of the explosion (matches the original PPU effect), then
-     * decays with no replacement. This is safe now that the burst stays
-     * under 0.8*cap: earlier "invisible one-shot" attempts used 48 >= 40,
-     * which tripped the game's buffer regrow (realloc+free of the buffer
-     * we were writing). Latch `emitted` only when particles actually
-     * spawn, so a tick before buffer registration doesn't waste it. */
+    /* Emission pass: ONE burst per emitter (a single debris shower, not a
+     * sustained fountain). We still integrate + write every frame, so the
+     * burst keeps rendering across the game's buffer growth. Latch `emitted`
+     * only once particles actually spawn. */
     unsigned aliveNow = 0;
     for (unsigned i = 0; i < f->nParts; i++) if (f->parts[i].alive) aliveNow++;
     for (int e = 0; e < MAX_EMITTERS_PER_FLUID; e++) {
@@ -431,7 +566,7 @@ static void TickFluid(DummyFluid* f, float dt) {
         if (!em->inUse || em->emitted) continue;
         int n = (int)target - (int)aliveNow;
         if (n <= 0) continue;
-        int sp = EmitBurst(f, em->ox, em->oy, em->oz, n,
+        int sp = EmitBurst(f, em->ox, em->oy, em->oz, em->floorZ, n,
                            em->speed * SPEED_SCALE, em->life * LIFETIME_SCALE);
         aliveNow += sp;
         if (sp > 0) em->emitted = 1;
@@ -441,30 +576,81 @@ static void TickFluid(DummyFluid* f, float dt) {
     if (damp < 0.0f) damp = 0.0f;
 
     unsigned live = 0;
+    int rcBudget = COLLIDE_BUDGET;   /* collision raycasts allowed this tick */
     float spZ = 0, minZ = 1e30f, maxZ = -1e30f;
     float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
     __try {
         for (unsigned i = 0; i < f->nParts; i++) {
             SimParticle* p = &f->parts[i];
             if (!p->alive) continue;
-            /* descriptor accel (negligible) + strong downward -Z gravity */
-            p->vx += f->gx * dt; p->vy += f->gy * dt; p->vz += f->gz * dt;
-            p->vz -= WORLD_GRAVITY * dt;
-            p->vx *= damp; p->vy *= damp; p->vz *= damp;
-            p->px += p->vx * dt; p->py += p->vy * dt; p->pz += p->vz * dt;
-            /* Settle on the ground: clamp at spawn height, kill vertical
-             * velocity, apply friction so they come to rest. (Uses the
-             * explosion's spawn Z as the ground plane -- particles that
-             * spread past an elevated edge will rest at that height.) */
-            if (p->pz <= p->groundZ) {
-                p->pz = p->groundZ;
-                p->vz = 0.0f;
-                /* gentle, time-based friction so they SKID outward and slow
-                 * gradually instead of freezing the instant they land */
-                float gf = 1.0f - GROUND_FRICTION * dt;
-                if (gf < 0.0f) gf = 0.0f;
-                p->vx *= gf; p->vy *= gf;
+
+            if (!p->settled) {
+                /* gravity + air drag */
+                p->vx += f->gx * dt; p->vy += f->gy * dt; p->vz += f->gz * dt;
+                p->vz -= WORLD_GRAVITY * dt;
+                p->vx *= damp; p->vy *= damp; p->vz *= damp;
+
+                float nx = p->px + p->vx * dt;
+                float ny = p->py + p->vy * dt;
+                float nz = p->pz + p->vz * dt;
+
+#if ENABLE_COLLISION
+                int collided = 0;
+                if (rcBudget > 0) {
+                    rcBudget--;
+                    float hp[3], hn[3];
+                    /* sweep from current position to the intended one */
+                    if (GrawRaySeg(p->px, p->py, p->pz, nx, ny, nz, hp, hn)) {
+                        collided = 1;
+                        /* normalize the surface normal */
+                        float nl = (float)sqrt(hn[0]*hn[0] + hn[1]*hn[1] + hn[2]*hn[2]);
+                        if (nl < 1e-4f) { hn[0]=0; hn[1]=0; hn[2]=1; nl=1; }
+                        hn[0]/=nl; hn[1]/=nl; hn[2]/=nl;
+                        /* rest just above the surface */
+                        p->px = hp[0] + hn[0]*COLLISION_SKIN;
+                        p->py = hp[1] + hn[1]*COLLISION_SKIN;
+                        p->pz = hp[2] + hn[2]*COLLISION_SKIN;
+                        /* reflect: kill/reverse normal component, damp tangential */
+                        float vn = p->vx*hn[0] + p->vy*hn[1] + p->vz*hn[2];
+                        if (vn < 0.0f) {
+                            float tvx = p->vx - vn*hn[0];
+                            float tvy = p->vy - vn*hn[1];
+                            float tvz = p->vz - vn*hn[2];
+                            p->vx = tvx*TANGENT_KEEP - RESTITUTION*vn*hn[0];
+                            p->vy = tvy*TANGENT_KEEP - RESTITUTION*vn*hn[1];
+                            p->vz = tvz*TANGENT_KEEP - RESTITUTION*vn*hn[2];
+                        }
+                        /* rest only on near-flat ground at low speed; on slopes
+                         * and edges it keeps moving so it cascades down steps */
+                        float sp2 = p->vx*p->vx + p->vy*p->vy + p->vz*p->vz;
+                        if (hn[2] > FLAT_NORMAL_Z && sp2 < SETTLE_SPEED2) {
+                            p->vx = p->vy = p->vz = 0.0f;
+                            p->settled = 1;
+                        }
+                    }
+                }
+                if (!collided) {
+                    p->px = nx; p->py = ny; p->pz = nz;
+                    /* cheap fallback for particles that didn't get a ray this
+                     * frame: don't let them sink past the blast's floor est. */
+                    if (p->pz <= p->groundZ) {
+                        p->pz = p->groundZ; p->vz = 0.0f;
+                        float gf = 1.0f - GROUND_FRICTION * dt;
+                        if (gf < 0.0f) gf = 0.0f;
+                        p->vx *= gf; p->vy *= gf;
+                    }
+                }
+#else
+                p->px = nx; p->py = ny; p->pz = nz;
+                if (p->pz <= p->groundZ) {
+                    p->pz = p->groundZ; p->vz = 0.0f;
+                    float gf = 1.0f - GROUND_FRICTION * dt;
+                    if (gf < 0.0f) gf = 0.0f;
+                    p->vx *= gf; p->vy *= gf;
+                }
+#endif
             }
+
             p->life -= dt;
             if (p->life <= 0.0f) { p->alive = 0; continue; }
 
@@ -487,16 +673,13 @@ static void TickFluid(DummyFluid* f, float dt) {
                     ((float*)v)[2] = p->vz;
                 }
                 if (f->bufLife && f->lifeStride >= 4) {
-                    /* GRAW wants ELAPSED AGE in seconds (0 at birth -> B at
-                     * death); it computes t=(B-age)/B and samples size/opacity
-                     * curves. Map our particle's progress onto [0, B]. */
+                    /* GRAW wants ELAPSED AGE scaled to B: t=(B-age)/B drives
+                     * the size/opacity curves. Map progress onto [0, B]. */
                     float frac = (p->maxLife > 0.0f) ? (1.0f - p->life / p->maxLife) : 1.0f;
                     if (frac < 0.0f) frac = 0.0f; else if (frac > 1.0f) frac = 1.0f;
                     *(float*)(f->bufLife + (size_t)live * f->lifeStride) = f->gameB * frac;
                 }
                 if (f->bufDensity && f->densStride >= 4) {
-                    /* GRAW may use density for sprite size/alpha; a zero
-                     * (uninitialized) field would render invisibly. */
                     *(float*)(f->bufDensity + (size_t)live * f->densStride) = 1.0f;
                 }
                 if (f->bufId && f->idStride >= 4) {
@@ -506,7 +689,6 @@ static void TickFluid(DummyFluid* f, float dt) {
             }
         }
         if (f->numOut) *f->numOut = live;
-        /* Throttled diagnostic: where do particles sit vs spawn height? */
         {
             static int diagN = 0;
             if (live > 0 && diagN < 12) {
@@ -525,9 +707,6 @@ static void TickFluid(DummyFluid* f, float dt) {
     (void)live;
 }
 
-/* Tick only fluids owned by `scene` -- fetchResults fires once per
- * scene per frame, so scene-scoping avoids integrating a fluid multiple
- * times when several scenes step in the same frame. */
 static void TickFluidsForScene(void* scene, float dt) {
     EnterCriticalSection(&g_fluidLock);
     for (int i = 0; i < MAX_FLUIDS; i++)
@@ -638,8 +817,7 @@ static unsigned int __fastcall Hook_GetHWVersion(void* thisPtr, void* edx) {
 
 /* ── Fluid vtable hooks ──────────────────────────────────────────── */
 
-/* NxParticleData offsets (the struct the game passes to
- * setParticlesWriteData; 0x30 bytes, 5 buffers). */
+/* NxParticleData offsets (the struct the game passes to setParticlesWriteData). */
 #define PD_MAXPARTICLES 0x00
 #define PD_NUMPTR       0x04
 #define PD_BUFPOS       0x08
@@ -653,9 +831,6 @@ static unsigned int __fastcall Hook_GetHWVersion(void* thisPtr, void* edx) {
 #define PD_DENSTRIDE    0x28
 #define PD_IDSTRIDE     0x2C
 
-/* setParticlesWriteData(const NxParticleData&): the game registers its
- * render buffer here (idx 9). Capture it and enable the sim. Re-called
- * whenever the buffer grows, so re-capture every time. Returns 1 (ok). */
 static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const void* pData) {
     (void)edx;
     DummyFluid* f = (DummyFluid*)thisPtr;
@@ -679,16 +854,16 @@ static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const
             (DWORD)f->bufPos, (DWORD)f->bufVel, (DWORD)f->bufLife,
             (DWORD)f->bufDensity, (DWORD)f->bufId);
 
-    /* Recover the effect's particle_life_time B, used as the time base for
-     * GRAW's size/opacity curves. numParticlesPtr == effect+0x08, so
-     * effect = numOut - 8, and B = *(float*)(*(u32*)(effect+0x18)). */
+    /* Recover the effect's particle_life_time B (curve time base):
+     * numParticlesPtr == effect+0x08, so effect = numOut - 8, and
+     * B = *(float*)(*(u32*)(effect+0x18)). */
     f->gameB = 0.0f;
     if (f->numOut) {
         BYTE* effect = (BYTE*)f->numOut - 0x08;
         DWORD descPtr = SafeReadU(effect + 0x18);
         if (descPtr) f->gameB = SafeReadF((const void*)descPtr);
     }
-    if (f->gameB <= 0.01f || f->gameB > 1000.0f) f->gameB = 2.0f;  /* fallback */
+    if (f->gameB <= 0.01f || f->gameB > 1000.0f) f->gameB = 2.0f;
 
     int ok = 1;
     if (!f->bufPos || !f->numOut || f->cap == 0 || f->cap > 1000000 ||
@@ -708,7 +883,6 @@ static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const
     LeaveCriticalSection(&g_fluidLock);
 
     ShimLog("  curve time base B=%.3f (effect particle_life_time)", f->gameB);
-
     ShimLog("setParticlesWriteData fluid[%d]: bufPos=0x%08X stride=%u cap=%u "
             "numPtr=0x%08X sim=%s",
             (int)(f - g_fluids), (DWORD)f->bufPos, f->posStride, f->cap,
@@ -732,9 +906,6 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         rate  = SafeReadF(d + ED_RATE);
     }
 
-    /* Record the emitter as active; actual emission happens in the tick
-     * (which runs only once the buffer is registered). This decouples
-     * emission from the create/registration ordering. */
     DummyEmitter* e = NULL;
     EnterCriticalSection(&g_fluidLock);
     for (int i = 0; i < MAX_EMITTERS_PER_FLUID; i++) {
@@ -748,13 +919,21 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         e->speed = speed; e->life = life; e->rate = rate;
         e->accum   = 0.0f;
         e->emitted = 0;
+        /* Find the real floor under the blast so debris falls to the ground
+         * (past ledges etc.), not to the explosion's own height. */
+        {
+            int hit = 0;
+            e->floorZ = RaycastFloorZ(f->ownerScene, ox, oy, oz, oz, &hit);
+            ShimLog("  floor raycast @(%.1f,%.1f,%.1f): %s z=%.2f",
+                    ox, oy, oz, hit ? "HIT" : "MISS", e->floorZ);
+        }
         f->emitterCount++;
     }
     LeaveCriticalSection(&g_fluidLock);
 
-    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f -> 0x%08X",
-            ox, oy, oz, rate, speed, life, (DWORD)e);
-    return e;   /* may be NULL if pool full -- game tolerates (checked) */
+    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f floorZ=%.2f -> 0x%08X",
+            ox, oy, oz, rate, speed, life, e ? e->floorZ : 0.0f, (DWORD)e);
+    return e;
 }
 
 static void __fastcall Hook_ReleaseEmitter(void* thisPtr, void* edx, void* emitter) {
@@ -780,7 +959,7 @@ static void* __fastcall Hook_CreateFluid(void* thisPtr, void* edx, const void* d
     DummyFluid* f = AcquireFluid(desc, thisPtr);
     if (!f) {
         ShimLog("  no free fluid slot -- returning inert dummy (fluid[0] shared)");
-        return &g_fluids[0];   /* last resort; still non-NULL */
+        return &g_fluids[0];
     }
     return f;
 }
@@ -811,7 +990,6 @@ static int __fastcall Hook_FetchResults(void* thisPtr, void* edx,
     int r = 1;
     if (g_origFetchResults)
         r = g_origFetchResults(thisPtr, fetchType, block, errorState);
-    /* Fill this scene's fluid buffers just before the game reads them. */
     TickFluidsForScene(thisPtr, g_lastDt);
     return r;
 }
@@ -834,6 +1012,7 @@ static void PatchSceneVtable(void* scene) {
     if (InterlockedExchange(&g_sceneVtblPatched, 1)) return;
 
     DWORD* vt = *(DWORD**)scene;
+    g_sceneVtblAddr = vt;
 
     int createIdx  = FindVtableSlot(vt, g_physxBase + RVA_CREATE_FLUID);
     int releaseIdx = FindVtableSlot(vt, g_physxBase + RVA_RELEASE_FLUID);
@@ -903,7 +1082,7 @@ static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* d
     void* result = NULL;
 
     if (simType == 1) {
-        *simTypePtr = 0;   /* HW -> SW */
+        *simTypePtr = 0;
         __try { result = g_origCreateScene(thisPtr, desc); }
         __except(EXCEPTION_EXECUTE_HANDLER) { result = NULL; }
         *simTypePtr = 1;
@@ -913,6 +1092,13 @@ static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* d
     }
 
     ShimLog("createScene(simType=%u) -> 0x%08X", simType, (DWORD)result);
+    if (result) {
+        int known = 0;
+        for (int i = 0; i < g_sceneCount; i++)
+            if (g_scenes[i] == result) { known = 1; break; }
+        if (!known && g_sceneCount < MAX_SCENES)
+            g_scenes[g_sceneCount++] = result;
+    }
     if (result) PatchSceneVtable(result);
     return result;
 }
@@ -1047,11 +1233,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v27 for GRAW (particle sim ON) ===");
+        ShimLog("=== PhysX Shim v44 for GRAW (500 debris) ===");
 #else
-        ShimLog("=== PhysX Shim v27-stable for GRAW (crash fix only, particle sim OFF) ===");
+        ShimLog("=== PhysX Shim v36-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
+        g_grawBase = (DWORD)GetModuleHandleA(NULL);
+        ShimLog("graw.exe base = 0x%08X", g_grawBase);
         InitFluidBackend();
+#if ENABLE_PARTICLE_SIM
+        /* Patch the particle renderer to hold debris color constant (no
+         * end-of-life lightening) while keeping the opacity fade. Safe at
+         * attach: the render loop hasn't started yet. */
+        InstallRenderHook();
+#endif
         ShimLog("Fluid backend ready (fluid vtable 0x%08X, emitter vtable 0x%08X)",
                 (DWORD)g_fluidVtable, (DWORD)g_emitterVtable);
 
