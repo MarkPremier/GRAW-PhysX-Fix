@@ -1891,7 +1891,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47c-red for GRAW (walls/objects ray-type survey, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47d-red for GRAW (walls/objects via game ray-type masks, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
