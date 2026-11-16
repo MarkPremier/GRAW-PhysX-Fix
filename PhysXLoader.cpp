@@ -386,6 +386,8 @@ static DWORD g_grawBase = 0;   /* graw.exe image base (0x400000) */
  * ray types by NAME at runtime ("camera", "body", "sound", ...), so the
  * right bits are found by an in-game survey (SurveyRayTypes28). */
 static unsigned __int64 g_rayType = 0;
+static unsigned __int64 g_slotMask = 0;   /* query +0x00 override; 0 = ctor default */
+static volatile LONG    g_inOurRay = 0;   /* set during our own queries: the learning hook skips them */
 
 /* Cast an arbitrary segment (fx,fy,fz)->(tx,ty,tz) through the game's own
  * collision world. On hit, fills outP[3] = impact point and outN[3] =
@@ -402,7 +404,8 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
         __declspec(align(16)) BYTE q[0x78];
         ZeroMemory(q, sizeof(q));
         ctor(q, NULL);
-        if (g_rayType) *(unsigned __int64*)(q + 0x08) = g_rayType;
+        if (g_slotMask) *(unsigned __int64*)(q + 0x00) = g_slotMask;
+        if (g_rayType)  *(unsigned __int64*)(q + 0x08) = g_rayType;
         float* from = (float*)(q + 0x48);
         float* to   = (float*)(q + 0x54);
         from[0] = fx; from[1] = fy; from[2] = fz;
@@ -410,7 +413,9 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
 
         BYTE hit[0x4C];
         ZeroMemory(hit, sizeof(hit));
+        g_inOurRay = 1;
         exec(q, NULL, hit);
+        g_inOurRay = 0;
         if (hit[0]) {                               /* hit byte @+0x00 */
             if (outP) { outP[0] = *(float*)(hit + 0x34); outP[1] = *(float*)(hit + 0x38);
                         outP[2] = *(float*)(hit + 0x3C); }
@@ -419,9 +424,133 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
             ok = 1;
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
+        g_inOurRay = 0;
         ok = 0;
     }
     return ok;
+}
+
+/* ── Learning hook on the game's own RayQuery::execute (v47e) ─────────
+ * Our queries only ever see the flat ground at z=0, whatever ray type we
+ * set (v47c/d). The game's own queries (bullets, AI line of sight, sound)
+ * do hit walls, so we watch them: a detour on execute (VA 0x5B1570,
+ * __thiscall this=query, [esp+4]=HitResult*, ret 4; prologue
+ * 83 EC 4C 33 C0 = sub esp,0x4c / xor eax,eax, no relative branches) lets
+ * each call run, then records the query's filter fields whenever the
+ * result is a REAL surface (impact off z=0, or a non-floor normal). The
+ * first such setup is adopted for wall/object mapping. */
+#define GRAW_RVA_RAYQ_EXEC_HOOK 0x1B1570
+#define RAYLEARN_MAX 32
+typedef void* (__fastcall *PFN_RayExecT)(void* q, void* edx, void* out);
+static PFN_RayExecT g_realRayExec = NULL;
+typedef struct {
+    unsigned __int64 slot, type;
+    DWORD mode, filt;
+    float radius;
+    volatile LONG calls, hits, real;
+    LONG  logged;
+} RayCfg28;
+static RayCfg28 g_rayCfg[RAYLEARN_MAX];
+static volatile LONG g_nRayCfg = 0;
+static CRITICAL_SECTION g_rayCfgLock;
+static volatile LONG g_learned = 0;
+static unsigned __int64 g_learnSlot = 0, g_learnType = 0;
+
+static void LogHex28(const char* tag, const BYTE* p, int n) {
+    char line[160];
+    for (int o = 0; o < n; o += 32) {
+        int pos = _snprintf(line, sizeof(line), "      %s+%02X:", tag, o);
+        for (int i = o; i < o + 32 && i < n; i += 4)
+            pos += _snprintf(line + pos, sizeof(line) - pos, " %08X", *(const DWORD*)(p + i));
+        ShimLog("%s", line);
+    }
+}
+
+static void* __fastcall Hook_RayExec(void* q, void* edx, void* out) {
+    void* r = g_realRayExec(q, edx, out);
+    if (g_inOurRay) return r;
+    __try {
+        const BYTE* Q = (const BYTE*)q;
+        const BYTE* H = (const BYTE*)out;
+        unsigned __int64 slot = *(const unsigned __int64*)(Q + 0x00);
+        unsigned __int64 type = *(const unsigned __int64*)(Q + 0x08);
+        DWORD mode = *(const DWORD*)(Q + 0x70);
+        int hit = H && H[0];
+        float iz = hit ? *(const float*)(H + 0x3C) : 0.0f;
+        float nz = hit ? *(const float*)(H + 0x48) : 1.0f;
+        int real = hit && (fabsf(iz) > 0.05f || fabsf(nz) < 0.7f);
+
+        int idx = -1, n = g_nRayCfg;
+        for (int i = 0; i < n; i++)
+            if (g_rayCfg[i].slot == slot && g_rayCfg[i].type == type && g_rayCfg[i].mode == mode) { idx = i; break; }
+        if (idx < 0) {
+            EnterCriticalSection(&g_rayCfgLock);
+            n = g_nRayCfg;
+            for (int i = 0; i < n; i++)
+                if (g_rayCfg[i].slot == slot && g_rayCfg[i].type == type && g_rayCfg[i].mode == mode) { idx = i; break; }
+            if (idx < 0 && n < RAYLEARN_MAX) {
+                RayCfg28* c = &g_rayCfg[n];
+                ZeroMemory(c, sizeof(*c));
+                c->slot = slot; c->type = type; c->mode = mode;
+                c->filt = *(const DWORD*)(Q + 0x24); c->radius = *(const float*)(Q + 0x20);
+                idx = n; g_nRayCfg = n + 1;
+            }
+            LeaveCriticalSection(&g_rayCfgLock);
+        }
+        if (idx >= 0) {
+            RayCfg28* c = &g_rayCfg[idx];
+            InterlockedIncrement(&c->calls);
+            if (hit)  InterlockedIncrement(&c->hits);
+            if (real) InterlockedIncrement(&c->real);
+            if (real && InterlockedExchange(&c->logged, 1) == 0) {
+                const float* fr = (const float*)(Q + 0x48); const float* to = (const float*)(Q + 0x54);
+                ShimLog("  raylearn: game query hit a REAL surface: slot=0x%016I64X type=0x%016I64X mode=%u "
+                        "radius=%.3f filt=0x%08X  ray (%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) impact z=%.2f normal z=%.2f",
+                        slot, type, mode, c->radius, c->filt, fr[0], fr[1], fr[2], to[0], to[1], to[2], iz, nz);
+                LogHex28("query", Q, 0x78);
+                if (InterlockedExchange(&g_learned, 1) == 0) {
+                    g_learnSlot = slot; g_learnType = type;
+                    ShimLog("  raylearn: ADOPTED slot=0x%016I64X type=0x%016I64X for wall/object mapping", slot, type);
+                }
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+static void RayLearnReport28() {
+    int n = g_nRayCfg;
+    ShimLog("raylearn summary: %d distinct game query setups seen", n);
+    for (int i = 0; i < n; i++)
+        ShimLog("  [%2d] slot=0x%016I64X type=0x%016I64X mode=%u radius=%.3f: %ld calls, %ld hits, %ld real-surface hits",
+                i, g_rayCfg[i].slot, g_rayCfg[i].type, g_rayCfg[i].mode, g_rayCfg[i].radius,
+                g_rayCfg[i].calls, g_rayCfg[i].hits, g_rayCfg[i].real);
+}
+
+static BOOL InstallRayLearnHook() {
+    if (!g_grawBase) return FALSE;
+    InitializeCriticalSection(&g_rayCfgLock);
+    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_RAYQ_EXEC_HOOK);
+    static const BYTE expect[5] = { 0x83, 0xEC, 0x4C, 0x33, 0xC0 };   /* sub esp,0x4c / xor eax,eax */
+    for (int i = 0; i < 5; i++)
+        if (target[i] != expect[i]) {
+            ShimLog("raylearn hook: unexpected prologue at 0x%08X -- skipped", (DWORD)target);
+            return FALSE;
+        }
+    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return FALSE;
+    memcpy(tramp, target, 5);
+    tramp[5] = 0xE9;                                        /* jmp rel32 -> target+5 */
+    *(DWORD*)(tramp + 6) = (DWORD)(target + 5) - (DWORD)(tramp + 10);
+    g_realRayExec = (PFN_RayExecT)tramp;
+    DWORD oldProtect;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) { g_realRayExec = NULL; return FALSE; }
+    target[0] = 0xE9;
+    *(DWORD*)(target + 1) = (DWORD)Hook_RayExec - (DWORD)(target + 5);
+    VirtualProtect(target, 5, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    ShimLog("raylearn hook installed at 0x%08X (trampoline 0x%08X)", (DWORD)target, (DWORD)tramp);
+    return TRUE;
 }
 
 /* Vertical floor probe (used for the emitter's initial estimate). */
@@ -776,8 +905,9 @@ typedef struct {
     double ms;
 } Map28;
 
-/* Ray type used for walls/objects (0 = not found yet -> ctor default). */
+/* Ray type / slot mask used for walls/objects (0 = not found -> ctor default). */
 static unsigned __int64 g_mapType = 0;
+static unsigned __int64 g_mapSlot = 0;
 static int g_surveyDone = 0;
 
 /* Ray-type masks the game itself resolves by name and keeps in globals
@@ -858,7 +988,11 @@ static void SurveyRayTypes28(float ox, float oy, float floorZ) {
 /* Raycast the area around the blast and fill g_boxes28 (local frame relative
  * to (ox, oy, planeZ)). Main thread only (engine RayQuery). */
 static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, Map28* m) {
-    if (!g_surveyDone) SurveyRayTypes28(ox, oy, floorZ);
+    if (g_learned) {                     /* the game's own wall-hitting setup wins */
+        g_mapType = g_learnType; g_mapSlot = g_learnSlot;
+    } else if (!g_surveyDone) {
+        SurveyRayTypes28(ox, oy, floorZ);
+    }
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     ZeroMemory(m, sizeof(*m));
     g_nBoxes28 = 0;
@@ -877,10 +1011,10 @@ static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, M
         float dx = (i - Rc) * F28_MAP_CELL, dy = (j - Rc) * F28_MAP_CELL;
         if (dx * dx + dy * dy > F28_MAP_RADIUS * F28_MAP_RADIUS) continue;
         float hz; int hit = 0; m->grid++;
-        if (g_mapType) {
-            g_rayType = g_mapType;
+        if (g_mapType || g_mapSlot) {
+            g_rayType = g_mapType; g_slotMask = g_mapSlot;
             hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
-            g_rayType = 0;
+            g_rayType = 0; g_slotMask = 0;
         }
         if (!hit) hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
         if (hit) {
@@ -923,9 +1057,9 @@ static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, M
         float a = k * (6.2831853f / F28_WALL_DIRS);
         float ux = cosf(a), uy = sinf(a), z = floorZ + bands[b];
         float p[3], n[3];
-        g_rayType = g_mapType;
+        g_rayType = g_mapType; g_slotMask = g_mapSlot;
         int wh = GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n);
-        g_rayType = 0;
+        g_rayType = 0; g_slotMask = 0;
         if (!wh) continue;
         float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
         if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
@@ -1930,7 +2064,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47d-red for GRAW (walls/objects via game ray-type masks, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47e-red for GRAW (learn wall raycast setup from the game, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -1942,6 +2076,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
          * end-of-life lightening) while keeping the opacity fade. Safe at
          * attach: the render loop hasn't started yet. */
         InstallRenderHook();
+        InstallRayLearnHook();   /* watch the game's own raycasts for a wall-hitting setup */
 #endif
         ShimLog("Fluid backend ready (fluid vtable 0x%08X, emitter vtable 0x%08X)",
                 (DWORD)g_fluidVtable, (DWORD)g_emitterVtable);
@@ -1953,6 +2088,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         break;
     }
     case DLL_PROCESS_DETACH:
+        if (g_realRayExec) RayLearnReport28();
         ShimLog("=== Shutdown === (VEH exceptions: %d)", (int)g_exceptionCount);
         if (g_vehHandle) RemoveVectoredExceptionHandler(g_vehHandle);
         if (g_hPhysXCore) FreeLibrary(g_hPhysXCore);
