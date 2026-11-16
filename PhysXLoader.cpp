@@ -115,7 +115,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
-#define DIAG_TINT_RED         0   /* v46-diag test confirmed: red = ours (small specks);
+#define DIAG_TINT_RED         1   /* ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
@@ -702,6 +702,185 @@ static void Free28(DummyFluid* f) {
 
 static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes); }
 
+/* ── Walls & objects for the 2.8 fluid (v47) ─────────────────────────
+ * GRAW's level geometry isn't in any PhysX scene, so each explosion maps
+ * its surroundings with engine raycasts and builds invisible static boxes
+ * in the fluid's scene (probe5/probe6 verified: the fluid collides with
+ * static boxes, and box rotations are stored row-major):
+ *   - floor & objects: downward rays on a grid; the ground plane drops to
+ *     the lowest ground found, everything higher becomes solid columns
+ *     (kerbs, steps, cars, crates), merged along rows;
+ *   - walls: horizontal rays in many directions at several heights; each
+ *     hit becomes a thin box aligned with the surface (also covers tall
+ *     buildings whose tops the downward rays start inside).
+ * 2.8.3 ABI: Scene vt[7] createActor(const NxActorDesc&) ret 4.
+ *   NxActorDesc (no vtable): globalPose NxMat34 @0, body @0x30 (NULL =
+ *   static), density @0x34, dominanceGroup u16 @0x3E (0 for static),
+ *   compartment @0x50, type @0x54 (1 = shape list), shapes NxArray @0x58.
+ *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
+#define F28_WALLS            1
+#define F28_MAP_RADIUS       9.0f    /* map this far around the blast (m)          */
+#define F28_MAP_CELL         0.5f    /* grid spacing for floor/object columns (m)  */
+#define F28_MAP_UP           3.0f    /* downward rays start this far above blast   */
+#define F28_MAP_DOWN         4.0f    /* ...and look this far below the blast floor */
+#define F28_WALL_DIRS        72      /* horizontal ray directions                  */
+#define F28_WALL_RANGE       12.0f
+#define F28_MAX_BOXES        1500
+
+#pragma pack(push, 4)
+class Box28Desc {                      /* stand-in for the SDK's NxBoxShapeDesc */
+public:
+    virtual ~Box28Desc() {}                            /* [0] */
+    virtual void setToDefault() {}                     /* [1] */
+    virtual bool isValid() const { return true; }      /* [2] */
+    virtual DWORD checkValid() const { return 0; }     /* [3] */
+    DWORD type;               /* +0x04 NX_SHAPE_BOX = 2 */
+    float localPose[12];      /* +0x08 3x3 rotation (row-major), then translation */
+    DWORD shapeFlags;         /* +0x38 */
+    WORD  group, materialIndex;  /* +0x3C, +0x3E */
+    void* ccdSkeleton;        /* +0x40 */
+    float density, mass, skinWidth;  /* +0x44.. */
+    void* userData;           /* +0x50 */
+    const char* name;         /* +0x54 */
+    DWORD groupsMask[4];      /* +0x58 */
+    DWORD nonInteractingCompartmentTypes;  /* +0x68 */
+    float dims[3];            /* +0x6C half extents */
+};
+#pragma pack(pop)
+static Box28Desc g_box28;     /* reused for every box: createActor copies it */
+
+typedef struct { float c[3]; float h[3]; float rot[9]; } Box28;   /* local Y-up frame */
+static Box28 g_boxes28[F28_MAX_BOXES];
+static int   g_nBoxes28;
+
+static void PushBox28(const float c[3], const float h[3], const float* rot) {
+    if (g_nBoxes28 >= F28_MAX_BOXES) return;
+    Box28* b = &g_boxes28[g_nBoxes28++];
+    memcpy(b->c, c, 12); memcpy(b->h, h, 12);
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    memcpy(b->rot, rot ? rot : I, 36);
+}
+
+typedef struct {
+    float planeZ;             /* world Z of the 2.8 ground plane      */
+    float surfZ;              /* world Z of the surface under the blast */
+    float pushX, pushY;       /* push the spawn ball off a nearby wall  */
+    int   grid, gridHits, walls, columns;
+    double ms;
+} Map28;
+
+/* Raycast the area around the blast and fill g_boxes28 (local frame relative
+ * to (ox, oy, planeZ)). Main thread only (engine RayQuery). */
+static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, Map28* m) {
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    ZeroMemory(m, sizeof(*m));
+    g_nBoxes28 = 0;
+    m->planeZ = floorZ; m->surfZ = floorZ;
+    const float top = (oz > floorZ ? oz : floorZ) + F28_MAP_UP;
+    const float bot = floorZ - F28_MAP_DOWN;
+    const int   Rc  = (int)(F28_MAP_RADIUS / F28_MAP_CELL);
+    const int   NG  = 2 * Rc + 1;
+    static float hgt[2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1][2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1];
+    float lowest = 1e30f;
+
+    /* 1) grid of downward rays */
+    for (int j = 0; j < NG; j++) for (int i = 0; i < NG; i++) {
+        hgt[j][i] = -1e30f;                                   /* unknown */
+        float dx = (i - Rc) * F28_MAP_CELL, dy = (j - Rc) * F28_MAP_CELL;
+        if (dx * dx + dy * dy > F28_MAP_RADIUS * F28_MAP_RADIUS) continue;
+        float hz; m->grid++;
+        if (GrawFindGround(ox + dx, oy + dy, top, bot, &hz)) {
+            hgt[j][i] = hz; m->gridHits++;
+            if (hz < lowest) lowest = hz;
+        }
+    }
+    if (m->gridHits > 0) {
+        m->planeZ = lowest < floorZ ? lowest : floorZ;
+        float hb = hgt[Rc][Rc];
+        if (hb > -1e29f && hb <= oz + 0.3f) m->surfZ = hb;
+    }
+
+    /* 2) columns for everything above the plane, merged along X rows */
+    for (int j = 0; j < NG; j++) {
+        int i = 0;
+        while (i < NG) {
+            float h = hgt[j][i];
+            if (h < m->planeZ + 0.03f) { i++; continue; }
+            int i1 = i; float hmax = h;
+            while (i1 + 1 < NG && hgt[j][i1 + 1] >= m->planeZ + 0.03f && fabsf(hgt[j][i1 + 1] - h) < 0.04f) {
+                i1++; if (hgt[j][i1] > hmax) hmax = hgt[j][i1];
+            }
+            float x0 = (i - Rc) * F28_MAP_CELL - F28_MAP_CELL * 0.5f;
+            float x1 = (i1 - Rc) * F28_MAP_CELL + F28_MAP_CELL * 0.5f;
+            float topL = hmax - m->planeZ;                    /* local height of the column top */
+            float c[3] = { (x0 + x1) * 0.5f, (topL - 0.5f) * 0.5f, (j - Rc) * F28_MAP_CELL };
+            float hh[3] = { (x1 - x0) * 0.5f, (topL + 0.5f) * 0.5f, F28_MAP_CELL * 0.5f };
+            PushBox28(c, hh, NULL);
+            m->columns++;
+            i = i1 + 1;
+        }
+    }
+
+#if F28_WALLS
+    /* 3) walls: horizontal rays at three heights above the blast floor */
+    static const float bands[3] = { 0.3f, 1.1f, 2.0f };
+    float nearest = 1e30f;
+    for (int b = 0; b < 3; b++) for (int k = 0; k < F28_WALL_DIRS; k++) {
+        float a = k * (6.2831853f / F28_WALL_DIRS);
+        float ux = cosf(a), uy = sinf(a), z = floorZ + bands[b];
+        float p[3], n[3];
+        if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
+        float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
+        if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
+        float nx = n[0] / nl, ny = n[1] / nl;
+        float d = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+        float w = d * 0.0437f * 1.15f + 0.05f; if (w < 0.2f) w = 0.2f;   /* tan(2.5 deg) */
+        /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
+        float lnx = nx, lnz = ny;
+        float rot[9] = { lnx, 0, -lnz,   0, 1, 0,   lnz, 0, lnx };
+        float c[3] = { p[0] - nx * 0.15f - ox, z - m->planeZ, p[1] - ny * 0.15f - oy };
+        float hh[3] = { 0.15f, 0.45f, w };
+        PushBox28(c, hh, rot);
+        m->walls++;
+        if (b < 2 && d < nearest) { nearest = d; m->pushX = nx; m->pushY = ny; }
+    }
+    /* spawn ball touching a wall (rocket on a wall): push it out */
+    float need = ballR + 0.35f;
+    if (nearest < need) { m->pushX *= (need - nearest); m->pushY *= (need - nearest); }
+    else { m->pushX = 0; m->pushY = 0; }
+#endif
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    m->ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+}
+
+/* Create one static actor per mapped box in the 2.8 scene. Returns count. */
+static int AddBoxes28(void* scene) {
+    Box28Desc* s = &g_box28;
+    BYTE ad[0x70];
+    void* shapes[1] = { s };
+    int made = 0, failed = 0;
+    for (int i = 0; i < g_nBoxes28; i++) {
+        const Box28* b = &g_boxes28[i];
+        s->type = 2;
+        memcpy(s->localPose, b->rot, 36);
+        s->localPose[9] = b->c[0]; s->localPose[10] = b->c[1]; s->localPose[11] = b->c[2];
+        s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
+        s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
+        ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
+        s->dims[0] = b->h[0]; s->dims[1] = b->h[1]; s->dims[2] = b->h[2];
+        ZeroMemory(ad, sizeof(ad));
+        F28(ad, 0x00) = 1.0f; F28(ad, 0x10) = 1.0f; F28(ad, 0x20) = 1.0f;   /* identity pose */
+        U28(ad, 0x54) = 1;                                                /* shape-list desc */
+        U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[1]; U28(ad, 0x60) = (DWORD)&shapes[1];
+        void* a = NULL;
+        __try { a = ((PFN28_Make)VT28(scene, 7))(scene, NULL, ad); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
+        if (a) made++; else failed++;
+    }
+    if (failed) ShimLog("  map: %d of %d static boxes FAILED to create", failed, g_nBoxes28);
+    return made;
+}
+
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
 static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     f->tried28 = 1;
@@ -711,7 +890,11 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
-    f->o28x = em->ox; f->o28y = em->oy; f->o28z = floorZ;
+    const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
+    Map28 map;
+    MapArea28(em->ox, em->oy, em->oz, floorZ, ballR, &map);
+    /* local frame: origin at the blast X,Y and at the (possibly lowered) plane */
+    f->o28x = em->ox; f->o28y = em->oy; f->o28z = map.planeZ;
 
     f->max28 = N;
     f->pos28 = (float*)Alloc28(N * 12);  f->vel28 = (float*)Alloc28(N * 12);
@@ -731,8 +914,11 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
      * (spawning all on one point would make SPH pressure explode). */
     float speed = em->speed * SPEED_SCALE; if (speed <= 0.0f) speed = INITIAL_SPEED;
     float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
-    float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
-    float cy = em->oz - floorZ; if (cy < ballR + sp) cy = ballR + sp;
+    /* spawn just above the surface under the blast, and off any wall it touches */
+    float cy = em->oz - map.planeZ;
+    float cyMin = (map.surfZ - map.planeZ) + ballR + sp;
+    if (cy < cyMin) cy = cyMin;
+    const float sx = map.pushX, sz = map.pushY;              /* world X,Y -> local X,Z */
     int R = (int)(ballR / sp) + 2;
     unsigned k = 0;
     for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
@@ -742,7 +928,7 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
         for (int iz = -R * 3; iz <= R * 3 && k < N; iz++) {
             float lx = ix * sp, ly = iy * sp, lz = iz * sp;
             if (lx*lx + ly*ly + lz*lz > rr * rr) continue;
-            ipos[k*3+0] = lx; ipos[k*3+1] = cy + ly; ipos[k*3+2] = lz;
+            ipos[k*3+0] = sx + lx; ipos[k*3+1] = cy + ly; ipos[k*3+2] = sz + lz;
             /* same direction mix as the v44 burst: wide dome, upward pop */
             float dx = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
             float dy = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
@@ -781,10 +967,13 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     U28(fd, 0xF4) = 12; U28(fd, 0xF8) = 12; U28(fd, 0x104) = 4;
     U28(fd, 0x13C) = 0x09;                    /* ENABLED|VISUALIZATION -- NOT hardware (0x10) */
 
+    int boxes = 0;
     __try {
         f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd);
-        if (f->scene28)
+        if (f->scene28) {
+            boxes = AddBoxes28(f->scene28);       /* walls & objects before the fluid */
             f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
+        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  PhysX 2.8.3: exception creating scene/fluid");
     }
@@ -798,6 +987,10 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     }
     ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
             (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
+    ShimLog("  fluid[%d]: map %.1f ms: %d/%d floor rays hit, plane=%.2f surface=%.2f, "
+            "%d columns + %d wall boxes -> %d static boxes, spawn push=(%.2f,%.2f)",
+            (int)(f - g_fluids), map.ms, map.gridHits, map.grid, map.planeZ, map.surfZ,
+            map.columns, map.walls, boxes, map.pushX, map.pushY);
     return TRUE;
 }
 
@@ -1640,7 +1833,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v46 for GRAW (2.8.3 fluid, ground snap, no re-bounce) ===");
+        ShimLog("=== PhysX Shim v47-red for GRAW (2.8.3 fluid + walls/objects, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
