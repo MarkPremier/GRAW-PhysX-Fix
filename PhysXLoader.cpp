@@ -255,6 +255,13 @@ struct DummyFluid {
     float       snapMax28;
     unsigned    frames28;
     double      ms28;
+    /* progressive walls/objects/incline mapping (v47g) */
+    int         mCell28, mWall28, mDone28;
+    float       mFloor28, mTop28, mBlastZ28, mSurf28;
+    float       mPushX28, mPushY28, mNearest28;
+    int         mRays28, mFrames28, mBoxes28, mFail28;
+    int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
+    double      mMs28, mMaxMs28, mSyncMs28;
 };
 
 static DWORD  g_fluidVtable[FLUID_VTABLE_SLOTS];
@@ -859,13 +866,18 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
  *   compartment @0x50, type @0x54 (1 = shape list), shapes NxArray @0x58.
  *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
 #define F28_WALLS            1
-#define F28_MAP_RADIUS       9.0f    /* map this far around the blast (m)          */
+#define F28_MAP_RADIUS       7.0f    /* map this far around the blast (m)          */
 #define F28_MAP_CELL         0.5f    /* grid spacing for floor/object columns (m)  */
 #define F28_MAP_UP           3.0f    /* downward rays start this far above blast   */
-#define F28_MAP_DOWN         4.0f    /* ...and look this far below the blast floor */
-#define F28_WALL_DIRS        72      /* horizontal ray directions                  */
-#define F28_WALL_RANGE       12.0f
-#define F28_MAX_BOXES        1500
+#define F28_MAP_DOWN         4.0f    /* ...down to here; the 2.8 ground plane (a safety net) sits there */
+#define F28_WALL_DIRS        48      /* horizontal ray directions                  */
+#define F28_WALL_RANGE       8.0f
+#define F28_MAP_SYNC_R       1.5f    /* cells mapped up front at creation (m)      */
+#define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
+#define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
+#define F28_SLOPE_MIN_NZ     0.5f    /* ...up to 60 deg (steeper = a step/column)  */
+#define F28_OVERHANG_CHECK   0.25f   /* raised surfaces get checked for open space beneath */
+#define F28_OVERHANG_GAP     1.2f    /* clearance under it that makes it a balcony/overhang */
 
 #pragma pack(push, 4)
 class Box28Desc {                      /* stand-in for the SDK's NxBoxShapeDesc */
@@ -889,25 +901,6 @@ public:
 #pragma pack(pop)
 static Box28Desc g_box28;     /* reused for every box: createActor copies it */
 
-typedef struct { float c[3]; float h[3]; float rot[9]; } Box28;   /* local Y-up frame */
-static Box28 g_boxes28[F28_MAX_BOXES];
-static int   g_nBoxes28;
-
-static void PushBox28(const float c[3], const float h[3], const float* rot) {
-    if (g_nBoxes28 >= F28_MAX_BOXES) return;
-    Box28* b = &g_boxes28[g_nBoxes28++];
-    memcpy(b->c, c, 12); memcpy(b->h, h, 12);
-    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
-    memcpy(b->rot, rot ? rot : I, 36);
-}
-
-typedef struct {
-    float planeZ;             /* world Z of the 2.8 ground plane      */
-    float surfZ;              /* world Z of the surface under the blast */
-    float pushX, pushY;       /* push the spawn ball off a nearby wall  */
-    int   grid, gridHits, walls, columns;
-    double ms;
-} Map28;
 
 /* Ray type / slot mask used for walls/objects (0 = not found -> ctor default). */
 static unsigned __int64 g_mapType = 0;
@@ -989,130 +982,199 @@ static void SurveyRayTypes28(float ox, float oy, float floorZ) {
             g_mapType ? "it" : "the default (nothing better found)");
 }
 
-/* Raycast the area around the blast and fill g_boxes28 (local frame relative
- * to (ox, oy, planeZ)). Main thread only (engine RayQuery). */
-static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, Map28* m) {
-    /* v47f: the ctor-default query (all slots, type 1) hits walls, roofs and
-     * props once cast in centimetres -- no learned/surveyed filter needed. */
-    g_mapType = 0; g_mapSlot = 0;
-    (void)g_surveyDone; (void)g_learned;
-    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
-    ZeroMemory(m, sizeof(*m));
-    g_nBoxes28 = 0;
-    m->planeZ = floorZ; m->surfZ = floorZ;
-    const float top = (oz > floorZ ? oz : floorZ) + F28_MAP_UP;
-    const float bot = floorZ - F28_MAP_DOWN;
-    const int   Rc  = (int)(F28_MAP_RADIUS / F28_MAP_CELL);
-    const int   NG  = 2 * Rc + 1;
-    static float hgt[2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1][2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1];
-    float lowest = 1e30f;
+/* ── Progressive walls/objects/incline mapping (v47g) ────────────────
+ * Cells are mapped nearest-first: those within F28_MAP_SYNC_R at creation,
+ * the rest F28_MAP_RAYS_FRAME engine rays per frame (probe8: static boxes
+ * added while the fluid is already simulating still collide). Each cell:
+ *   - downward ray -> first surface;
+ *   - if that surface is raised (> F28_OVERHANG_CHECK above the blast floor),
+ *     ray again from just under it; if there's real ground well below and an
+ *     upward ray finds the surface's UNDERSIDE (normal pointing down), it's a
+ *     balcony/overhang: keep it as a floating slab, the ground goes below it;
+ *   - inclined ground (normal tilted > ~10 deg) gets a TILTED slab whose top
+ *     face is the surface plane (probe8: particles rest ~2 mm above it), with
+ *     a flat column underneath; flat ground gets a flat-topped column.
+ * The 2.8 ground plane is only a safety net, F28_MAP_DOWN below the floor. */
+#define F28_MAP_RC   ((int)(F28_MAP_RADIUS / F28_MAP_CELL))
+#define F28_MAP_NG   (2 * F28_MAP_RC + 1)
+static short g_cellOrd28[F28_MAP_NG * F28_MAP_NG][2];
+static int   g_nCells28 = 0, g_nSyncCells28 = 0;
 
-    /* 1) grid of downward rays: the surveyed "world" ray type first (kerbs,
-     *    props, walls), then the default ground type where that misses */
-    for (int j = 0; j < NG; j++) for (int i = 0; i < NG; i++) {
-        hgt[j][i] = -1e30f;                                   /* unknown */
-        float dx = (i - Rc) * F28_MAP_CELL, dy = (j - Rc) * F28_MAP_CELL;
-        if (dx * dx + dy * dy > F28_MAP_RADIUS * F28_MAP_RADIUS) continue;
-        float hz; int hit = 0; m->grid++;
-        if (g_mapType || g_mapSlot) {
-            g_rayType = g_mapType; g_slotMask = g_mapSlot;
-            hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
-            g_rayType = 0; g_slotMask = 0;
+static void BuildCellOrder28() {
+    if (g_nCells28) return;
+    const int Rc = F28_MAP_RC;
+    const float rr = (F28_MAP_RADIUS / F28_MAP_CELL) * (F28_MAP_RADIUS / F28_MAP_CELL);
+    int n = 0;
+    for (int j = -Rc; j <= Rc; j++) for (int i = -Rc; i <= Rc; i++) {
+        if ((float)(i * i + j * j) > rr) continue;
+        g_cellOrd28[n][0] = (short)i; g_cellOrd28[n][1] = (short)j; n++;
+    }
+    for (int a = 1; a < n; a++) {                      /* insertion sort by distance */
+        short ci = g_cellOrd28[a][0], cj = g_cellOrd28[a][1];
+        int d = ci * ci + cj * cj, b = a - 1;
+        while (b >= 0 && g_cellOrd28[b][0] * g_cellOrd28[b][0] + g_cellOrd28[b][1] * g_cellOrd28[b][1] > d) {
+            g_cellOrd28[b + 1][0] = g_cellOrd28[b][0]; g_cellOrd28[b + 1][1] = g_cellOrd28[b][1]; b--;
         }
-        if (!hit) hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
-        if (hit) {
-            hgt[j][i] = hz; m->gridHits++;
-            if (hz < lowest) lowest = hz;
-        }
+        g_cellOrd28[b + 1][0] = ci; g_cellOrd28[b + 1][1] = cj;
     }
-    if (m->gridHits > 0) {
-        m->planeZ = lowest < floorZ ? lowest : floorZ;
-        float hb = hgt[Rc][Rc];
-        if (hb > -1e29f && hb <= oz + 0.3f) m->surfZ = hb;
-    }
-
-    /* 2) columns for everything above the plane, merged along X rows */
-    for (int j = 0; j < NG; j++) {
-        int i = 0;
-        while (i < NG) {
-            float h = hgt[j][i];
-            if (h < m->planeZ + 0.03f) { i++; continue; }
-            int i1 = i; float hmax = h;
-            while (i1 + 1 < NG && hgt[j][i1 + 1] >= m->planeZ + 0.03f && fabsf(hgt[j][i1 + 1] - h) < 0.04f) {
-                i1++; if (hgt[j][i1] > hmax) hmax = hgt[j][i1];
-            }
-            float x0 = (i - Rc) * F28_MAP_CELL - F28_MAP_CELL * 0.5f;
-            float x1 = (i1 - Rc) * F28_MAP_CELL + F28_MAP_CELL * 0.5f;
-            float topL = hmax - m->planeZ;                    /* local height of the column top */
-            float c[3] = { (x0 + x1) * 0.5f, (topL - 0.5f) * 0.5f, (j - Rc) * F28_MAP_CELL };
-            float hh[3] = { (x1 - x0) * 0.5f, (topL + 0.5f) * 0.5f, F28_MAP_CELL * 0.5f };
-            PushBox28(c, hh, NULL);
-            m->columns++;
-            i = i1 + 1;
-        }
-    }
-
-#if F28_WALLS
-    /* 3) walls: horizontal rays at three heights above the blast floor */
-    static const float bands[3] = { 0.3f, 1.1f, 2.0f };
-    float nearest = 1e30f;
-    for (int b = 0; b < 3; b++) for (int k = 0; k < F28_WALL_DIRS; k++) {
-        float a = k * (6.2831853f / F28_WALL_DIRS);
-        float ux = cosf(a), uy = sinf(a), z = floorZ + bands[b];
-        float p[3], n[3];
-        g_rayType = g_mapType; g_slotMask = g_mapSlot;
-        int wh = GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n);
-        g_rayType = 0; g_slotMask = 0;
-        if (!wh) continue;
-        float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
-        if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
-        float nx = n[0] / nl, ny = n[1] / nl;
-        float d = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
-        float w = d * 0.0437f * 1.15f + 0.05f; if (w < 0.2f) w = 0.2f;   /* tan(2.5 deg) */
-        /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
-        float lnx = nx, lnz = ny;
-        float rot[9] = { lnx, 0, -lnz,   0, 1, 0,   lnz, 0, lnx };
-        float c[3] = { p[0] - nx * 0.15f - ox, z - m->planeZ, p[1] - ny * 0.15f - oy };
-        float hh[3] = { 0.15f, 0.45f, w };
-        PushBox28(c, hh, rot);
-        m->walls++;
-        if (b < 2 && d < nearest) { nearest = d; m->pushX = nx; m->pushY = ny; }
-    }
-    /* spawn ball touching a wall (rocket on a wall): push it out */
-    float need = ballR + 0.35f;
-    if (nearest < need) { m->pushX *= (need - nearest); m->pushY *= (need - nearest); }
-    else { m->pushX = 0; m->pushY = 0; }
-#endif
-    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-    m->ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    const float sr = (F28_MAP_SYNC_R / F28_MAP_CELL) * (F28_MAP_SYNC_R / F28_MAP_CELL);
+    int s = 0;
+    while (s < n && (float)(g_cellOrd28[s][0] * g_cellOrd28[s][0] + g_cellOrd28[s][1] * g_cellOrd28[s][1]) <= sr) s++;
+    g_nCells28 = n; g_nSyncCells28 = s;
 }
 
-/* Create one static actor per mapped box in the 2.8 scene. Returns count. */
-static int AddBoxes28(void* scene) {
+/* One static box actor in this fluid's scene (local Y-up frame). */
+static int AddBox28(DummyFluid* f, const float c[3], const float h[3], const float* rot) {
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
     Box28Desc* s = &g_box28;
     BYTE ad[0x70];
     void* shapes[1] = { s };
-    int made = 0, failed = 0;
-    for (int i = 0; i < g_nBoxes28; i++) {
-        const Box28* b = &g_boxes28[i];
-        s->type = 2;
-        memcpy(s->localPose, b->rot, 36);
-        s->localPose[9] = b->c[0]; s->localPose[10] = b->c[1]; s->localPose[11] = b->c[2];
-        s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
-        s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
-        ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
-        s->dims[0] = b->h[0]; s->dims[1] = b->h[1]; s->dims[2] = b->h[2];
-        ZeroMemory(ad, sizeof(ad));
-        F28(ad, 0x00) = 1.0f; F28(ad, 0x10) = 1.0f; F28(ad, 0x20) = 1.0f;   /* identity pose */
-        U28(ad, 0x54) = 1;                                                /* shape-list desc */
-        U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[1]; U28(ad, 0x60) = (DWORD)&shapes[1];
-        void* a = NULL;
-        __try { a = ((PFN28_Make)VT28(scene, 7))(scene, NULL, ad); }
-        __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
-        if (a) made++; else failed++;
+    s->type = 2;
+    memcpy(s->localPose, rot ? rot : I, 36);
+    s->localPose[9] = c[0]; s->localPose[10] = c[1]; s->localPose[11] = c[2];
+    s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
+    s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
+    ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
+    s->dims[0] = h[0]; s->dims[1] = h[1]; s->dims[2] = h[2];
+    ZeroMemory(ad, sizeof(ad));
+    F28(ad, 0x00) = 1.0f; F28(ad, 0x10) = 1.0f; F28(ad, 0x20) = 1.0f;   /* identity pose */
+    U28(ad, 0x54) = 1;                                                /* shape-list desc */
+    U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[1]; U28(ad, 0x60) = (DWORD)&shapes[1];
+    void* a = NULL;
+    __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
+    if (a) f->mBoxes28++; else f->mFail28++;
+    return a != NULL;
+}
+
+/* Map one grid cell (offset ci,cj cells from the blast). Returns rays used. */
+static int MapCell28(DummyFluid* f, int ci, int cj) {
+    const float cell = F28_MAP_CELL;
+    const float wx = f->o28x + ci * cell, wy = f->o28y + cj * cell;
+    float p1[3], n1[3];
+    int rays = 1;
+    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) { f->mMiss28++; return rays; }
+    float gz = p1[2], gn[3] = { n1[0], n1[1], n1[2] };
+    if (p1[2] > f->mFloor28 + F28_OVERHANG_CHECK) {
+        float p2[3], n2[3];
+        rays++;
+        if (GrawRaySeg(wx, wy, p1[2] - 0.05f, wx, wy, f->o28z, p2, n2)
+            && n2[2] > 0.3f && p2[2] < p1[2] - F28_OVERHANG_GAP) {
+            float p3[3], n3[3];
+            rays++;
+            if (GrawRaySeg(wx, wy, p2[2] + 0.05f, wx, wy, p1[2] + 0.01f, p3, n3)
+                && n3[2] < -0.3f && p3[2] - p2[2] > F28_OVERHANG_GAP) {
+                float top = p1[2], u = p3[2];
+                if (u > top - 0.05f) u = top - 0.05f;
+                float c[3] = { ci * cell, (top + u) * 0.5f - f->o28z, cj * cell };
+                float h[3] = { cell * 0.5f, (top - u) * 0.5f, cell * 0.5f };
+                AddBox28(f, c, h, NULL);
+                f->mOver28++;
+                gz = p2[2]; gn[0] = n2[0]; gn[1] = n2[1]; gn[2] = n2[2];
+            }
+        }
     }
-    if (failed) ShimLog("  map: %d of %d static boxes FAILED to create", failed, g_nBoxes28);
-    return made;
+    if (ci == 0 && cj == 0) f->mSurf28 = gz <= f->mBlastZ28 + 0.3f ? gz : f->mFloor28;
+
+    float colTop = gz;
+    float nl = sqrtf(gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2]);
+    if (nl > 0.5f) {
+        float u[3] = { gn[0] / nl, gn[2] / nl, gn[1] / nl };     /* world Z-up -> local Y-up */
+        if (u[1] < F28_SLOPE_NZ && u[1] >= F28_SLOPE_MIN_NZ) {
+            /* box axes: ex = local +X projected onto the surface, ey = normal, ez = ex x ey */
+            float ex[3] = { 1.0f - u[0] * u[0], -u[0] * u[1], -u[0] * u[2] };
+            float el = sqrtf(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]);
+            ex[0] /= el; ex[1] /= el; ex[2] /= el;
+            float ez[3] = { ex[1] * u[2] - ex[2] * u[1], ex[2] * u[0] - ex[0] * u[2], ex[0] * u[1] - ex[1] * u[0] };
+            float tanT = sqrtf(1.0f - u[1] * u[1]) / u[1];
+            float drop = cell * 0.71f * tanT;                 /* surface drop to the cell corner */
+            float T = 0.5f * (drop + 0.15f);                  /* slab half thickness */
+            float hw = cell * 0.75f / u[1]; if (hw > cell * 1.5f) hw = cell * 1.5f;   /* covers the cell corners up to 60 deg */
+            float px = ci * cell, py = gz - f->o28z, pz = cj * cell;
+            float c[3] = { px - u[0] * T, py - u[1] * T, pz - u[2] * T };
+            float h[3] = { hw, T, hw };
+            float rot[9] = { ex[0], u[0], ez[0],   ex[1], u[1], ez[1],   ex[2], u[2], ez[2] };
+            AddBox28(f, c, h, rot);
+            f->mSlopes28++;
+            colTop = gz - drop - 0.05f;
+        }
+    }
+    float topL = colTop - f->o28z;
+    if (topL > 0.03f) {
+        float c[3] = { ci * cell, (topL - 0.5f) * 0.5f, cj * cell };
+        float h[3] = { cell * 0.5f, (topL + 0.5f) * 0.5f, cell * 0.5f };
+        AddBox28(f, c, h, NULL);
+        f->mCols28++;
+    }
+    return rays;
+}
+
+/* One horizontal wall ray: w = band * F28_WALL_DIRS + direction. */
+static int IsSyncWall28(int w) { return (w / F28_WALL_DIRS) < 2 && ((w % F28_WALL_DIRS) & 1) == 0; }
+static void MapWall28(DummyFluid* f, int w) {
+    static const float bands[3] = { 0.3f, 1.1f, 2.0f };
+    int b = w / F28_WALL_DIRS, k = w % F28_WALL_DIRS;
+    float a = k * (6.2831853f / F28_WALL_DIRS);
+    float ux = cosf(a), uy = sinf(a), z = f->mFloor28 + bands[b];
+    float ox = f->o28x, oy = f->o28y, p[3], n[3];
+    if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) return;
+    float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
+    if (nl < 0.5f) return;                                    /* floor/ceiling, not a wall */
+    float nx = n[0] / nl, ny = n[1] / nl;
+    float d = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+    float wd = d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f; if (wd < 0.2f) wd = 0.2f;
+    /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
+    float rot[9] = { nx, 0, -ny,   0, 1, 0,   ny, 0, nx };
+    float c[3] = { p[0] - nx * 0.15f - ox, z - f->o28z, p[1] - ny * 0.15f - oy };
+    float h[3] = { 0.15f, 0.45f, wd };
+    AddBox28(f, c, h, rot);
+    f->mWalls28++;
+    if (b < 2 && d < f->mNearest28) { f->mNearest28 = d; f->mPushX28 = nx; f->mPushY28 = ny; }
+}
+
+/* Up-front part of the mapping (creation, before the fluid exists). */
+static void MapBegin28(DummyFluid* f, float ballR) {
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    int rays = 0;
+#if F28_WALLS
+    for (int w = 0; w < 3 * F28_WALL_DIRS; w++) if (IsSyncWall28(w)) { MapWall28(f, w); rays++; }
+#endif
+    for (int c = 0; c < g_nSyncCells28; c++) rays += MapCell28(f, g_cellOrd28[c][0], g_cellOrd28[c][1]);
+    f->mCell28 = g_nSyncCells28; f->mWall28 = 0; f->mRays28 = rays;
+    /* spawn ball touching a wall (rocket on a wall): push it out */
+    float need = ballR + 0.35f;
+    if (f->mNearest28 < need) { f->mPushX28 *= (need - f->mNearest28); f->mPushY28 *= (need - f->mNearest28); }
+    else { f->mPushX28 = 0; f->mPushY28 = 0; }
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    f->mSyncMs28 = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+}
+
+/* Spread part: called each frame before stepping until everything is mapped. */
+static void MapStep28(DummyFluid* f, int budget) {
+    if (f->mDone28) return;
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    const int nW = F28_WALLS ? 3 * F28_WALL_DIRS : 0;
+    while (budget > 0 && f->mWall28 < nW) {
+        int w = f->mWall28++;
+        if (IsSyncWall28(w)) continue;
+        MapWall28(f, w); budget--; f->mRays28++;
+    }
+    while (budget > 0 && f->mCell28 < g_nCells28) {
+        int r = MapCell28(f, g_cellOrd28[f->mCell28][0], g_cellOrd28[f->mCell28][1]);
+        f->mCell28++; budget -= r; f->mRays28 += r;
+    }
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    f->mMs28 += ms; if (ms > f->mMaxMs28) f->mMaxMs28 = ms;
+    f->mFrames28++;
+    if (f->mWall28 >= nW && f->mCell28 >= g_nCells28) {
+        f->mDone28 = 1;
+        ShimLog("  fluid[%d]: map done: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
+                "%d cells (%d no hit): %d columns, %d slopes, %d overhangs, %d wall boxes -> %d static boxes%s",
+                (int)(f - g_fluids), f->mSyncMs28, f->mMs28, f->mFrames28, f->mMaxMs28, f->mRays28,
+                g_nCells28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28, f->mWalls28, f->mBoxes28,
+                f->mFail28 ? " (some FAILED)" : "");
+    }
 }
 
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
@@ -1125,10 +1187,17 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
-    Map28 map;
-    MapArea28(em->ox, em->oy, em->oz, floorZ, ballR, &map);
-    /* local frame: origin at the blast X,Y and at the (possibly lowered) plane */
-    f->o28x = em->ox; f->o28y = em->oy; f->o28z = map.planeZ;
+    BuildCellOrder28();
+    /* local frame: origin at the blast X,Y; local y=0 is the 2.8 ground plane,
+     * a safety net F28_MAP_DOWN below the floor (mapped boxes are the real ground) */
+    f->o28x = em->ox; f->o28y = em->oy; f->o28z = floorZ - F28_MAP_DOWN;
+    f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
+    f->mTop28 = (em->oz > floorZ ? em->oz : floorZ) + F28_MAP_UP;
+    f->mCell28 = f->mWall28 = f->mDone28 = 0;
+    f->mPushX28 = f->mPushY28 = 0.0f; f->mNearest28 = 1e30f;
+    f->mRays28 = f->mFrames28 = f->mBoxes28 = f->mFail28 = 0;
+    f->mCols28 = f->mSlopes28 = f->mOver28 = f->mWalls28 = f->mMiss28 = 0;
+    f->mMs28 = f->mMaxMs28 = f->mSyncMs28 = 0.0;
 
     f->max28 = N;
     f->pos28 = (float*)Alloc28(N * 12);  f->vel28 = (float*)Alloc28(N * 12);
@@ -1144,15 +1213,31 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
         Free28(f); return FALSE;
     }
 
+    /* the scene first: the up-front mapping puts its boxes straight into it */
+    BYTE sd[0xA4]; ZeroMemory(sd, sizeof(sd));
+    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
+    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
+    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
+    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
+    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
+    __try { f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { f->scene28 = NULL; }
+    if (!f->scene28) {
+        ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED -- using built-in debris sim", (int)(f - g_fluids));
+        HeapFree(GetProcessHeap(), 0, ipos); HeapFree(GetProcessHeap(), 0, ivel);
+        Free28(f); return FALSE;
+    }
+    MapBegin28(f, ballR);                     /* walls + nearby cells now, the rest per frame */
+
     /* Spawn the burst as a ball of particles at the fluid's rest spacing
      * (spawning all on one point would make SPH pressure explode). */
     float speed = em->speed * SPEED_SCALE; if (speed <= 0.0f) speed = INITIAL_SPEED;
     float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
     /* spawn just above the surface under the blast, and off any wall it touches */
-    float cy = em->oz - map.planeZ;
-    float cyMin = (map.surfZ - map.planeZ) + ballR + sp;
+    float cy = em->oz - f->o28z;
+    float cyMin = (f->mSurf28 - f->o28z) + ballR + sp;
     if (cy < cyMin) cy = cyMin;
-    const float sx = map.pushX, sz = map.pushY;              /* world X,Y -> local X,Z */
+    const float sx = f->mPushX28, sz = f->mPushY28;          /* world X,Y -> local X,Z */
     int R = (int)(ballR / sp) + 2;
     unsigned k = 0;
     for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
@@ -1178,13 +1263,6 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
         f->maxLife28[i] = life * (0.6f + 0.8f * FastRand()) + LIFETIME_BONUS;
     }
 
-    BYTE sd[0xA4]; ZeroMemory(sd, sizeof(sd));
-    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
-    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
-    U28(sd, 0x44) = 1 /* ground plane at local y=0 = floorZ */; U28(sd, 0x4C) = 0 /* synchronous */;
-    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
-    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
-
     DWORD nIn = k;
     BYTE fd[0x160]; ZeroMemory(fd, sizeof(fd));
     U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
@@ -1201,15 +1279,11 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     U28(fd, 0xF4) = 12; U28(fd, 0xF8) = 12; U28(fd, 0x104) = 4;
     U28(fd, 0x13C) = 0x09;                    /* ENABLED|VISUALIZATION -- NOT hardware (0x10) */
 
-    int boxes = 0;
     __try {
-        f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd);
-        if (f->scene28) {
-            boxes = AddBoxes28(f->scene28);       /* walls & objects before the fluid */
-            f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
-        }
+        f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  PhysX 2.8.3: exception creating scene/fluid");
+        ShimLog("  PhysX 2.8.3: exception creating fluid");
+        f->fluid28 = NULL;
     }
     HeapFree(GetProcessHeap(), 0, ipos);
     HeapFree(GetProcessHeap(), 0, ivel);
@@ -1221,10 +1295,10 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     }
     ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
             (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
-    ShimLog("  fluid[%d]: map %.1f ms: %d/%d floor rays hit, plane=%.2f surface=%.2f, "
-            "%d columns + %d wall boxes -> %d static boxes, spawn push=(%.2f,%.2f)",
-            (int)(f - g_fluids), map.ms, map.gridHits, map.grid, map.planeZ, map.surfZ,
-            map.columns, map.walls, boxes, map.pushX, map.pushY);
+    ShimLog("  fluid[%d]: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
+            "spawn push=(%.2f,%.2f); the rest maps at %d rays/frame",
+            (int)(f - g_fluids), f->mSyncMs28, f->mRays28, g_nSyncCells28, g_nCells28, f->mSurf28,
+            f->mBoxes28, f->mPushX28, f->mPushY28, F28_MAP_RAYS_FRAME);
     return TRUE;
 }
 
@@ -1241,8 +1315,7 @@ static float Ground28(DummyFluid* f, unsigned id, float wx, float wy, int* budge
     (*budget)--;
     float hz;
     q[0] = wx; q[1] = wy;
-    if (GrawFindGround(wx, wy, f->o28z + F28_SNAP_MAX + 0.05f, f->o28z - F28_SNAP_MAX - 0.05f, &hz)
-        && fabsf(hz - f->o28z) <= F28_SNAP_MAX) {
+    if (GrawFindGround(wx, wy, f->mTop28, f->o28z - 0.05f, &hz)) {
         f->gz28[id] = hz; f->gok28[id] = 1;
         return hz;
     }
@@ -1253,6 +1326,7 @@ static float Ground28(DummyFluid* f, unsigned id, float wx, float wy, int* budge
 /* Step the 2.8 fluid and copy its particles into GRAW's render buffer. */
 static void Tick28(DummyFluid* f, float dt) {
     if (f->dead28) { if (f->numOut) __try { *f->numOut = 0; } __except(EXCEPTION_EXECUTE_HANDLER) {} return; }
+    if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
         DWORD es = 0;
@@ -2067,7 +2141,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47f-red for GRAW (walls/objects: engine rays in cm, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47g-red for GRAW (inclines + balconies, progressive mapping, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
