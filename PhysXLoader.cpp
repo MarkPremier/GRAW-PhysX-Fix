@@ -115,11 +115,11 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
-#define DIAG_TINT_RED         1
+#define DIAG_TINT_RED         0   /* v46-diag test confirmed: red = ours (small specks);
+                                   * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
- * rs+0x28, multiplied by the size curve) for our debris only, then restores them.
- * The original PPU fluid used small particles. */
-#define PARTICLE_SIZE_SCALE   0.5f
+ * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
+#define PARTICLE_SIZE_SCALE   1.0f   /* 1.0 = the game's authored size (~9 cm sprites) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -137,6 +137,16 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
                                       * particles >15 cm; <=0.1 re-bounces none, same spread) */
 #define F28_FRICTION         0.9f    /* ground friction (0.9 stops slide ~11 m)     */
 #define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
+/* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
+ * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
+ * drawn at the REAL ground under them, found by an engine raycast (cached
+ * per particle, budgeted per frame). Physics is unchanged; render only. */
+#define F28_GROUND_SNAP      1
+#define F28_SNAP_HEIGHT      0.12f   /* "landed" = within this of the plane        */
+#define F28_SNAP_MAX         0.75f   /* only correct differences up to this (m)    */
+#define F28_SNAP_REQUERY     0.30f   /* re-raycast after moving this far (m)        */
+#define F28_SNAP_BUDGET      64      /* ground raycasts per fluid per frame         */
+#define F28_SNAP_LIFT        0.02f   /* draw this far above the real surface        */
 
 /* ── vtable hook function-pointer types ──────────────────────────── */
 
@@ -237,6 +247,12 @@ struct DummyFluid {
     unsigned*   id28;
     float*      age28;           /* per particle ID                            */
     float*      maxLife28;
+    float*      gz28;            /* ground-snap cache per ID: real ground Z     */
+    float*      gq28;            /* ... and the X,Y where it was queried (2/ID) */
+    BYTE*       gok28;           /* 0 = not queried, 1 = use gz28, 2 = keep plane */
+    unsigned    snapN28;         /* stats over the first 120 frames             */
+    double      snapSum28;
+    float       snapMax28;
     unsigned    frames28;
     double      ms28;
 };
@@ -642,13 +658,19 @@ static BOOL Init28() {
 /* Floor height for the 2.8 ground plane: five vertical engine raycasts
  * (centre + 4 offsets) and a majority vote, so a blast on a wall (whose
  * centre ray can report the impact height) still finds the real floor. */
+static char g_floorRays[128];   /* raw ray results of the last Floor28 call, for the log */
+
 static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
     static const float off[5][2] = { {0,0}, {0.75f,0}, {-0.75f,0}, {0,0.75f}, {0,-0.75f} };
-    float z[5]; int n = 0;
+    float z[5]; int n = 0, pos = 0;
+    g_floorRays[0] = 0;
     for (int i = 0; i < 5; i++) {
         float hz;
-        if (GrawFindGround(ox + off[i][0], oy + off[i][1], oz + 0.5f, oz - 1000.0f, &hz)
-            && hz <= oz + 0.05f)
+        int hit = GrawFindGround(ox + off[i][0], oy + off[i][1], oz + 0.5f, oz - 1000.0f, &hz);
+        if (pos < 100)
+            pos += _snprintf(g_floorRays + pos, sizeof(g_floorRays) - pos,
+                             hit ? "%.2f " : "miss ", hz);
+        if (hit && hz <= oz + 0.05f)
             z[n++] = hz;
     }
     *nHits = n;
@@ -672,9 +694,10 @@ static void Free28(DummyFluid* f) {
         ShimLog("  PhysX 2.8.3: exception releasing fluid/scene");
     }
     f->fluid28 = NULL; f->scene28 = NULL;
-    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28 };
-    for (int i = 0; i < 5; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
-    f->pos28 = f->vel28 = f->age28 = f->maxLife28 = NULL; f->id28 = NULL;
+    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
+    for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
+    f->pos28 = f->vel28 = f->age28 = f->maxLife28 = f->gz28 = f->gq28 = NULL;
+    f->id28 = NULL; f->gok28 = NULL;
 }
 
 static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes); }
@@ -694,9 +717,11 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     f->pos28 = (float*)Alloc28(N * 12);  f->vel28 = (float*)Alloc28(N * 12);
     f->id28 = (unsigned*)Alloc28(N * 4); f->age28 = (float*)Alloc28(N * 4);
     f->maxLife28 = (float*)Alloc28(N * 4);
+    f->gz28 = (float*)Alloc28(N * 4); f->gq28 = (float*)Alloc28(N * 8); f->gok28 = (BYTE*)Alloc28(N);
     float* ipos = (float*)Alloc28(N * 12);
     float* ivel = (float*)Alloc28(N * 12);
-    if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 || !ipos || !ivel) {
+    if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 ||
+        !f->gz28 || !f->gq28 || !f->gok28 || !ipos || !ivel) {
         if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
         if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
         Free28(f); return FALSE;
@@ -771,9 +796,31 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
         Free28(f);
         return FALSE;
     }
-    ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays) speed=%.1f m/s",
-            (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, speed);
+    ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
+            (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
     return TRUE;
+}
+
+/* Real ground Z under a landed particle (world X,Y), or the plane height if
+ * there's no usable hit. Cached per particle ID; *budget limits raycasts. */
+static float Ground28(DummyFluid* f, unsigned id, float wx, float wy, int* budget) {
+    float* q = &f->gq28[id * 2];
+    if (f->gok28[id]) {
+        float dx = wx - q[0], dy = wy - q[1];
+        if (dx * dx + dy * dy < F28_SNAP_REQUERY * F28_SNAP_REQUERY)
+            return f->gok28[id] == 1 ? f->gz28[id] : f->o28z;
+    }
+    if (*budget <= 0) return f->gok28[id] == 1 ? f->gz28[id] : f->o28z;   /* stale, but stable */
+    (*budget)--;
+    float hz;
+    q[0] = wx; q[1] = wy;
+    if (GrawFindGround(wx, wy, f->o28z + F28_SNAP_MAX + 0.05f, f->o28z - F28_SNAP_MAX - 0.05f, &hz)
+        && fabsf(hz - f->o28z) <= F28_SNAP_MAX) {
+        f->gz28[id] = hz; f->gok28[id] = 1;
+        return hz;
+    }
+    f->gok28[id] = 2;              /* nothing within range: leave it on the plane */
+    return f->o28z;
 }
 
 /* Step the 2.8 fluid and copy its particles into GRAW's render buffer. */
@@ -792,9 +839,12 @@ static void Tick28(DummyFluid* f, float dt) {
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->ms28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
     if (++f->frames28 == 120)
-        ShimLog("  fluid[%d]: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles)",
-                (int)(f - g_fluids), f->ms28 / 120.0, f->n28);
+        ShimLog("  fluid[%d]: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles); "
+                "ground snap: %u draws, avg %.3f m, max %.3f m",
+                (int)(f - g_fluids), f->ms28 / 120.0, f->n28, f->snapN28,
+                f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
+    int snapBudget = F28_SNAP_BUDGET;
     unsigned live = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     __try {
         for (unsigned i = 0; i < n; i++) {
@@ -807,9 +857,23 @@ static void Tick28(DummyFluid* f, float dt) {
             const float* lp = &f->pos28[i * 3];
             const float* lv = &f->vel28[i * 3];
             BYTE* dst = f->bufPos + (size_t)live * f->posStride;
-            ((float*)dst)[0] = lp[0] + f->o28x;         /* local Y-up -> world Z-up */
-            ((float*)dst)[1] = lp[2] + f->o28y;
-            ((float*)dst)[2] = lp[1] + f->o28z;
+            float wx = lp[0] + f->o28x;                 /* local Y-up -> world Z-up */
+            float wy = lp[2] + f->o28y;
+            float wz = lp[1] + f->o28z;
+#if F28_GROUND_SNAP
+            if (lp[1] < F28_SNAP_HEIGHT) {              /* landed on the plane: draw it */
+                float gz = Ground28(f, id, wx, wy, &snapBudget);   /* on the REAL ground */
+                float corr = (gz + F28_SNAP_LIFT + lp[1]) - wz;
+                wz += corr;
+                if (f->frames28 <= 120) {
+                    f->snapN28++; f->snapSum28 += fabsf(corr);
+                    if (fabsf(corr) > f->snapMax28) f->snapMax28 = fabsf(corr);
+                }
+            }
+#endif
+            ((float*)dst)[0] = wx;
+            ((float*)dst)[1] = wy;
+            ((float*)dst)[2] = wz;
             if (f->bufVel && f->velStride >= 12) {
                 BYTE* v = f->bufVel + (size_t)live * f->velStride;
                 ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
@@ -1576,7 +1640,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v46-diag for GRAW (2.8.3 fluid, half-size debris, RED tint test) ===");
+        ShimLog("=== PhysX Shim v46 for GRAW (2.8.3 fluid, ground snap, no re-bounce) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
