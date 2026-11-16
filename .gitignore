@@ -9,3 +9,7 @@
 # runtime logs and packages
 PhysXShim.log
 *.zip
+# recordings
+*.mp4
+*.mkv
+*.mov

@@ -113,6 +113,13 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
  * bad (white/black). D3DCOLOR is 0xAARRGGBB; alpha byte is preserved. */
 #define COLOR_OVERRIDE_ENABLE 1            /* base color rs+0x3C is white, so override */
 #define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
+/* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
+ * game's own debris (rigid-body slabs, conventional particle effects). */
+#define DIAG_TINT_RED         1
+/* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
+ * rs+0x28, multiplied by the size curve) for our debris only, then restores them.
+ * The original PPU fluid used small particles. */
+#define PARTICLE_SIZE_SCALE   0.5f
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -126,7 +133,8 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define F28_MOTION_LIMIT     7.0f    /* x spacing per step -> ~21 m/s speed cap     */
 #define F28_STIFFNESS        20.0f
 #define F28_VISCOSITY        6.0f
-#define F28_RESTITUTION      0.3f    /* bounce off the ground plane                 */
+#define F28_RESTITUTION      0.05f   /* bounce off the ground plane (0.3 re-bounced 90/500
+                                      * particles >15 cm; <=0.1 re-bounces none, same spread) */
 #define F28_FRICTION         0.9f    /* ground friction (0.9 stops slide ~11 m)     */
 #define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
 
@@ -416,32 +424,49 @@ static PFN_Render g_realRender = NULL;   /* -> trampoline (resumes at target+6) 
 static int g_renderColorLogged = 0;
 
 static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
-    int ours = 0;
+    int ours = 0, sized = 0;
     DWORD* pCurve = NULL; DWORD* pRGB = NULL;
     DWORD sCurve = 0, sRGB = 0;
+    float* pW = NULL; float* pH = NULL;
+    float sW = 0.0f, sH = 0.0f;
     __try {
         void* buf = *(void**)((char*)FE + 0x0C);   /* effect+0x0C = particle buffer */
         if (IsOurFluidBuffer(buf)) {
             ours   = 1;
             pCurve = (DWORD*)((char*)rs + 0x4C);    /* color curve ptr */
             pRGB   = (DWORD*)((char*)rs + 0x3C);    /* constant color (RGB) */
-            sCurve = *pCurve; sRGB = *pRGB;
+            pW     = (float*)((char*)rs + 0x24);    /* sprite width  (x size curve) */
+            pH     = (float*)((char*)rs + 0x28);    /* sprite height (x size curve) */
+            sCurve = *pCurve; sRGB = *pRGB; sW = *pW; sH = *pH;
             if (!g_renderColorLogged) {
                 g_renderColorLogged = 1;
-                ShimLog("render: our debris base color rs+0x3C=0x%08X (curve nulled)", sRGB);
+                ShimLog("render: our debris base color rs+0x3C=0x%08X (curve nulled), "
+                        "sprite size w=%.4f h=%.4f size-curve=%s -> x%.2f",
+                        sRGB, sW, sH, *(DWORD*)((char*)rs + 0x50) ? "yes" : "no",
+                        PARTICLE_SIZE_SCALE);
             }
             *pCurve = 0;                            /* -> constant-color branch */
-#if COLOR_OVERRIDE_ENABLE
+#if DIAG_TINT_RED
+            *pRGB = (sRGB & 0xFF000000) | 0x00FF0000;
+#elif COLOR_OVERRIDE_ENABLE
             *pRGB = (sRGB & 0xFF000000) | (COLOR_OVERRIDE_RGB & 0x00FFFFFF);
 #endif
+            /* only scale sane float sizes, so a wrong guess can't blow up */
+            if (sW > 0.0f && sW < 1000.0f && sH > 0.0f && sH < 1000.0f) {
+                *pW = sW * PARTICLE_SIZE_SCALE;
+                *pH = sH * PARTICLE_SIZE_SCALE;
+                sized = 1;
+            }
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) { ours = 0; }
 
     g_realRender(rs, edx, FE);                       /* original render (outside SEH) */
 
     if (ours) {
-        __try { *pRGB = sRGB; *pCurve = sCurve; }    /* restore for other effects */
-        __except(EXCEPTION_EXECUTE_HANDLER) {}
+        __try {                                      /* restore for other effects */
+            *pRGB = sRGB; *pCurve = sCurve;
+            if (sized) { *pW = sW; *pH = sH; }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
 
@@ -1551,7 +1576,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v45 for GRAW (experimental: real PhysX 2.8.3 CPU fluid) ===");
+        ShimLog("=== PhysX Shim v46-diag for GRAW (2.8.3 fluid, half-size debris, RED tint test) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
