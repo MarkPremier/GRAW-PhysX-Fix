@@ -385,6 +385,8 @@ static DWORD g_grawBase = 0;   /* graw.exe image base (0x400000) */
  * logs showed every floor ray at 0.00 and no wall hits. The game resolves
  * ray types by NAME at runtime ("camera", "body", "sound", ...), so the
  * right bits are found by an in-game survey (SurveyRayTypes28). */
+#define GRAW_WORLD_SCALE 100.0f   /* engine RayQuery units (cm) per metre */
+#define RAYLEARN_ENABLE  0        /* v47e diagnostic hook on the game's raycasts (off: units were the bug) */
 static unsigned __int64 g_rayType = 0;
 static unsigned __int64 g_slotMask = 0;   /* query +0x00 override; 0 = ctor default */
 static volatile LONG    g_inOurRay = 0;   /* set during our own queries: the learning hook skips them */
@@ -406,10 +408,12 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
         ctor(q, NULL);
         if (g_slotMask) *(unsigned __int64*)(q + 0x00) = g_slotMask;
         if (g_rayType)  *(unsigned __int64*)(q + 0x08) = g_rayType;
+        /* The engine's collision world is in centimetres (v47e learning log:
+         * game rays like (16316.5,-35391.3,31.2)); our callers work in metres. */
         float* from = (float*)(q + 0x48);
         float* to   = (float*)(q + 0x54);
-        from[0] = fx; from[1] = fy; from[2] = fz;
-        to[0]   = tx; to[1]   = ty; to[2]   = tz;
+        from[0] = fx * GRAW_WORLD_SCALE; from[1] = fy * GRAW_WORLD_SCALE; from[2] = fz * GRAW_WORLD_SCALE;
+        to[0]   = tx * GRAW_WORLD_SCALE; to[1]   = ty * GRAW_WORLD_SCALE; to[2]   = tz * GRAW_WORLD_SCALE;
 
         BYTE hit[0x4C];
         ZeroMemory(hit, sizeof(hit));
@@ -417,8 +421,8 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
         exec(q, NULL, hit);
         g_inOurRay = 0;
         if (hit[0]) {                               /* hit byte @+0x00 */
-            if (outP) { outP[0] = *(float*)(hit + 0x34); outP[1] = *(float*)(hit + 0x38);
-                        outP[2] = *(float*)(hit + 0x3C); }
+            if (outP) { outP[0] = *(float*)(hit + 0x34) / GRAW_WORLD_SCALE; outP[1] = *(float*)(hit + 0x38) / GRAW_WORLD_SCALE;
+                        outP[2] = *(float*)(hit + 0x3C) / GRAW_WORLD_SCALE; }
             if (outN) { outN[0] = *(float*)(hit + 0x40); outN[1] = *(float*)(hit + 0x44);
                         outN[2] = *(float*)(hit + 0x48); }
             ok = 1;
@@ -988,11 +992,10 @@ static void SurveyRayTypes28(float ox, float oy, float floorZ) {
 /* Raycast the area around the blast and fill g_boxes28 (local frame relative
  * to (ox, oy, planeZ)). Main thread only (engine RayQuery). */
 static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, Map28* m) {
-    if (g_learned) {                     /* the game's own wall-hitting setup wins */
-        g_mapType = g_learnType; g_mapSlot = g_learnSlot;
-    } else if (!g_surveyDone) {
-        SurveyRayTypes28(ox, oy, floorZ);
-    }
+    /* v47f: the ctor-default query (all slots, type 1) hits walls, roofs and
+     * props once cast in centimetres -- no learned/surveyed filter needed. */
+    g_mapType = 0; g_mapSlot = 0;
+    (void)g_surveyDone; (void)g_learned;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     ZeroMemory(m, sizeof(*m));
     g_nBoxes28 = 0;
@@ -2064,7 +2067,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47e-red for GRAW (learn wall raycast setup from the game, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47f-red for GRAW (walls/objects: engine rays in cm, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -2076,7 +2079,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
          * end-of-life lightening) while keeping the opacity fade. Safe at
          * attach: the render loop hasn't started yet. */
         InstallRenderHook();
-        InstallRayLearnHook();   /* watch the game's own raycasts for a wall-hitting setup */
+#if RAYLEARN_ENABLE
+        InstallRayLearnHook();   /* diagnostic: log the game's own raycast setups */
+#endif
 #endif
         ShimLog("Fluid backend ready (fluid vtable 0x%08X, emitter vtable 0x%08X)",
                 (DWORD)g_fluidVtable, (DWORD)g_emitterVtable);
