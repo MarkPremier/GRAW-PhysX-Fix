@@ -114,6 +114,22 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_OVERRIDE_ENABLE 1            /* base color rs+0x3C is white, so override */
 #define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
 
+/* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
+ * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
+ * genuine software fluid solver. When enabled, each explosion's debris is
+ * simulated as a real 2.8.3 fluid (SPH) in its own small scene, with a
+ * ground plane at the floor height found by engine raycasts. If 2.8.3 can't
+ * load or a fluid can't be created, that explosion falls back to the v44
+ * built-in debris sim. Verified in a standalone probe 2026-11-16. */
+#define ENABLE_PHYSX28_FLUID 1
+#define F28_REST_PPM         20.0f   /* particles per metre (5 cm spacing)          */
+#define F28_MOTION_LIMIT     7.0f    /* x spacing per step -> ~21 m/s speed cap     */
+#define F28_STIFFNESS        20.0f
+#define F28_VISCOSITY        6.0f
+#define F28_RESTITUTION      0.3f    /* bounce off the ground plane                 */
+#define F28_FRICTION         0.9f    /* ground friction (0.9 stops slide ~11 m)     */
+#define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
+
 /* ── vtable hook function-pointer types ──────────────────────────── */
 
 typedef void* (__thiscall *PFN_VT_CreateScene)(void* thisPtr, const void* desc);
@@ -199,6 +215,22 @@ struct DummyFluid {
     unsigned    nParts;
     DummyEmitter emitters[MAX_EMITTERS_PER_FLUID];
     int         emitterCount;
+    /* PhysX 2.8.3 real-fluid backend (v45) */
+    int         tried28;         /* attempted 2.8 creation for this fluid */
+    int         use28;           /* 1 = this fluid is simulated by 2.8.3  */
+    int         dead28;          /* all particles expired: stop stepping  */
+    void*       scene28;
+    void*       fluid28;
+    float       o28x, o28y, o28z;  /* local frame origin = (blastX, blastY, floorZ) */
+    unsigned    max28;
+    unsigned    n28;             /* particle count written by 2.8 fetchResults */
+    float*      pos28;           /* local Y-up positions (2.8 write buffer)    */
+    float*      vel28;
+    unsigned*   id28;
+    float*      age28;           /* per particle ID                            */
+    float*      maxLife28;
+    unsigned    frames28;
+    double      ms28;
 };
 
 static DWORD  g_fluidVtable[FLUID_VTABLE_SLOTS];
@@ -215,6 +247,7 @@ static int    g_sceneCount = 0;
 static DWORD* g_sceneVtblAddr = NULL;
 
 static CRITICAL_SECTION g_fluidLock;
+static char   g_enginePath[MAX_PATH] = "C:\\Program Files (x86)\\NVIDIA Corporation\\PhysX\\Engine";
 static float  g_lastDt = DEFAULT_DT;
 static unsigned g_rngState = 0x1234abcd;
 
@@ -506,9 +539,280 @@ static BOOL EnsureParts(DummyFluid* f, unsigned cap) {
     return TRUE;
 }
 
+/* ── PhysX 2.8.3 real-fluid backend (v45) ───────────────────────────
+ * Verified in a standalone probe: 2.8.3 creates and steps CPU fluids.
+ * ABI (no SDK headers; RE + probe verified):
+ *   NpCreatePhysicsSDK(0x02080300, alloc, stream, desc!=NULL, err!=NULL)
+ *   SDK vt[4] createScene, vt[5] releaseScene
+ *   Scene vt[126] createFluid, [127] releaseFluid, [140] simulate, [142] fetchResults
+ *   NxSceneDesc 0xA4: gravity@0, maxTimestep@0x2C, maxIter@0x30, simType@0x40,
+ *     groundPlane@0x44 (plane y=0, normal +Y), flags@0x4C (0 = synchronous)
+ *   NxFluidDesc 0x15C: initialParticleData@0, maxParticles@0x40, ..., flags@0x13C
+ *   NxParticleData 0x40 (no maxParticles): numPtr@0 pos@4 vel@8 life@0xC dens@0x10
+ *     id@0x14 flag@0x18 normal@0x1C, strides @0x20.. in the same order.
+ * The 2.8 scene is Y-up (its ground plane is y=0); GRAW is Z-up. Local frame:
+ *   local = (worldX - blastX, worldZ - floorZ, worldY - blastY). */
+#define VT28(o,i) ((*(void***)(o))[i])
+#define U28(p,o)  (*(DWORD*)((BYTE*)(p)+(o)))
+#define F28(p,o)  (*(float*)((BYTE*)(p)+(o)))
+typedef void*   (__cdecl    *PFN28_Create)(DWORD, void*, void*, const void*, DWORD*);
+typedef void*   (__fastcall *PFN28_Make)(void*, void*, const void*);
+typedef void    (__fastcall *PFN28_Release)(void*, void*, void*);
+typedef void    (__fastcall *PFN28_Sim)(void*, void*, float);
+typedef BYTE    (__fastcall *PFN28_Fetch)(void*, void*, DWORD, DWORD, DWORD*);
+
+/* NxUserOutputStream for 2.8: routes PhysX messages into PhysXShim.log */
+class Shim28Stream {
+public:
+    virtual void reportError(int code, const char* msg, const char* file, int line) {
+        ShimLog("  [physx28 err %d] %s (%s:%d)", code, msg ? msg : "", file ? file : "", line);
+    }
+    virtual int reportAssertViolation(const char* msg, const char* file, int line) {
+        ShimLog("  [physx28 assert] %s (%s:%d)", msg ? msg : "", file ? file : "", line);
+        return 0;   /* continue */
+    }
+    virtual void print(const char* msg) { ShimLog("  [physx28] %s", msg ? msg : ""); }
+};
+static Shim28Stream g28Stream;
+static HMODULE g28Core  = NULL;
+static void*   g28Sdk   = NULL;
+static int     g28State = 0;    /* 0 untried, 1 ready, -1 unavailable */
+
+/* Load PhysX 2.8.3 alongside GRAW's 2.3.3 core. Called lazily from the game
+ * thread (never from DllMain). */
+static BOOL Init28() {
+    if (g28State) return g28State > 0;
+    g28State = -1;
+    char common[MAX_PATH], core[MAX_PATH];
+    strncpy(common, g_enginePath, MAX_PATH - 1); common[MAX_PATH - 1] = 0;
+    char* slash = strrchr(common, '\\');
+    if (slash) *slash = 0;                                    /* ...\PhysX */
+    strncat(common, "\\Common\\cudart32_65.dll", MAX_PATH - strlen(common) - 1);
+    _snprintf(core, MAX_PATH, "%s\\v2.8.3\\PhysXCore.dll", g_enginePath);
+    core[MAX_PATH - 1] = 0;
+
+    /* 2.8.3 statically imports cudart32_65.dll (even for CPU use); pre-load
+     * it by full path so we don't have to change the process DLL search path. */
+    if (!LoadLibraryA(common))
+        ShimLog("PhysX 2.8.3: could not pre-load %s (%lu)", common, GetLastError());
+    g28Core = LoadLibraryA(core);
+    if (!g28Core || g28Core == g_hPhysXCore) {
+        ShimLog("PhysX 2.8.3: load failed (%lu) -- using built-in debris sim", GetLastError());
+        g28Core = NULL;
+        return FALSE;
+    }
+    PFN28_Create create = (PFN28_Create)GetProcAddress(g28Core, "NpCreatePhysicsSDK");
+    if (!create) { ShimLog("PhysX 2.8.3: no NpCreatePhysicsSDK export"); return FALSE; }
+    DWORD sdkd[16] = { 0x10000, 256, 2048, 0, 1 /* NX_SDKF_NO_HARDWARE */ };
+    DWORD err = 0;
+    __try { g28Sdk = create(0x02080300, NULL, &g28Stream, sdkd, &err); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { g28Sdk = NULL; }
+    if (!g28Sdk) { ShimLog("PhysX 2.8.3: SDK creation failed (err=%lu)", err); return FALSE; }
+    ShimLog("PhysX 2.8.3 loaded at 0x%08X (2.3.3 core at 0x%08X), SDK 0x%08X -- real CPU fluids ON",
+            (DWORD)g28Core, (DWORD)g_hPhysXCore, (DWORD)g28Sdk);
+    g28State = 1;
+    return TRUE;
+}
+
+/* Floor height for the 2.8 ground plane: five vertical engine raycasts
+ * (centre + 4 offsets) and a majority vote, so a blast on a wall (whose
+ * centre ray can report the impact height) still finds the real floor. */
+static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
+    static const float off[5][2] = { {0,0}, {0.75f,0}, {-0.75f,0}, {0,0.75f}, {0,-0.75f} };
+    float z[5]; int n = 0;
+    for (int i = 0; i < 5; i++) {
+        float hz;
+        if (GrawFindGround(ox + off[i][0], oy + off[i][1], oz + 0.5f, oz - 1000.0f, &hz)
+            && hz <= oz + 0.05f)
+            z[n++] = hz;
+    }
+    *nHits = n;
+    if (n == 0) return fallback;
+    int best = 0, bestCount = 0;
+    for (int i = 0; i < n; i++) {
+        int c = 0;
+        for (int j = 0; j < n; j++) if (fabsf(z[j] - z[i]) < 0.25f) c++;
+        if (c > bestCount || (c == bestCount && z[i] > z[best])) { best = i; bestCount = c; }
+    }
+    return z[best];
+}
+
+static void Free28(DummyFluid* f) {
+    __try {
+        if (f->fluid28 && f->scene28)
+            ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
+        if (f->scene28 && g28Sdk)
+            ((PFN28_Release)VT28(g28Sdk, 5))(g28Sdk, NULL, f->scene28);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  PhysX 2.8.3: exception releasing fluid/scene");
+    }
+    f->fluid28 = NULL; f->scene28 = NULL;
+    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28 };
+    for (int i = 0; i < 5; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
+    f->pos28 = f->vel28 = f->age28 = f->maxLife28 = NULL; f->id28 = NULL;
+}
+
+static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes); }
+
+/* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
+static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
+    f->tried28 = 1;
+    if (!Init28()) return FALSE;
+
+    const unsigned N = BURST_COUNT;
+    const float sp = 1.0f / F28_REST_PPM;
+    int nHits = 0;
+    float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
+    f->o28x = em->ox; f->o28y = em->oy; f->o28z = floorZ;
+
+    f->max28 = N;
+    f->pos28 = (float*)Alloc28(N * 12);  f->vel28 = (float*)Alloc28(N * 12);
+    f->id28 = (unsigned*)Alloc28(N * 4); f->age28 = (float*)Alloc28(N * 4);
+    f->maxLife28 = (float*)Alloc28(N * 4);
+    float* ipos = (float*)Alloc28(N * 12);
+    float* ivel = (float*)Alloc28(N * 12);
+    if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 || !ipos || !ivel) {
+        if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
+        if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
+        Free28(f); return FALSE;
+    }
+
+    /* Spawn the burst as a ball of particles at the fluid's rest spacing
+     * (spawning all on one point would make SPH pressure explode). */
+    float speed = em->speed * SPEED_SCALE; if (speed <= 0.0f) speed = INITIAL_SPEED;
+    float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
+    float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
+    float cy = em->oz - floorZ; if (cy < ballR + sp) cy = ballR + sp;
+    int R = (int)(ballR / sp) + 2;
+    unsigned k = 0;
+    for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
+        k = 0;
+        for (int ix = -R * 3; ix <= R * 3 && k < N; ix++)
+        for (int iy = -R * 3; iy <= R * 3 && k < N; iy++)
+        for (int iz = -R * 3; iz <= R * 3 && k < N; iz++) {
+            float lx = ix * sp, ly = iy * sp, lz = iz * sp;
+            if (lx*lx + ly*ly + lz*lz > rr * rr) continue;
+            ipos[k*3+0] = lx; ipos[k*3+1] = cy + ly; ipos[k*3+2] = lz;
+            /* same direction mix as the v44 burst: wide dome, upward pop */
+            float dx = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
+            float dy = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
+            float dz = 0.6f + FastRand() * 0.9f;
+            float len = (float)sqrt(dx*dx + dy*dy + dz*dz); if (len < 1e-4f) len = 1.0f;
+            float s = speed * (0.5f + FastRand());
+            ivel[k*3+0] = dx/len*s;  ivel[k*3+1] = dz/len*s;  ivel[k*3+2] = dy/len*s;   /* Z-up -> Y-up */
+            k++;
+        }
+    }
+    for (unsigned i = 0; i < N; i++) {
+        f->age28[i] = 0.0f;
+        f->maxLife28[i] = life * (0.6f + 0.8f * FastRand()) + LIFETIME_BONUS;
+    }
+
+    BYTE sd[0xA4]; ZeroMemory(sd, sizeof(sd));
+    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
+    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
+    U28(sd, 0x44) = 1 /* ground plane at local y=0 = floorZ */; U28(sd, 0x4C) = 0 /* synchronous */;
+    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
+    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
+
+    DWORD nIn = k;
+    BYTE fd[0x160]; ZeroMemory(fd, sizeof(fd));
+    U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
+    U28(fd, 0x20) = 12; U28(fd, 0x24) = 12;                               /* initialParticleData */
+    U28(fd, 0x40) = N; F28(fd, 0x48) = F28_REST_PPM; F28(fd, 0x4C) = 1000.0f; F28(fd, 0x50) = 1.2f;
+    F28(fd, 0x54) = F28_MOTION_LIMIT; F28(fd, 0x58) = 0.12f; U28(fd, 0x5C) = 16;
+    F28(fd, 0x60) = F28_STIFFNESS; F28(fd, 0x64) = F28_VISCOSITY;
+    F28(fd, 0x84) = 1.0f;                                                 /* projection plane normal +Y */
+    F28(fd, 0x90) = F28_RESTITUTION; F28(fd, 0x94) = F28_FRICTION;        /* static shapes  */
+    F28(fd, 0xA0) = F28_RESTITUTION; F28(fd, 0xA4) = F28_FRICTION;        /* dynamic shapes */
+    F28(fd, 0xB0) = 0.2f; U28(fd, 0xB4) = F28_SIM_METHOD; U28(fd, 0xB8) = 3;
+    U28(fd, 0xD4) = (DWORD)&f->n28; U28(fd, 0xD8) = (DWORD)f->pos28;      /* particlesWriteData */
+    U28(fd, 0xDC) = (DWORD)f->vel28; U28(fd, 0xE8) = (DWORD)f->id28;
+    U28(fd, 0xF4) = 12; U28(fd, 0xF8) = 12; U28(fd, 0x104) = 4;
+    U28(fd, 0x13C) = 0x09;                    /* ENABLED|VISUALIZATION -- NOT hardware (0x10) */
+
+    __try {
+        f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd);
+        if (f->scene28)
+            f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  PhysX 2.8.3: exception creating scene/fluid");
+    }
+    HeapFree(GetProcessHeap(), 0, ipos);
+    HeapFree(GetProcessHeap(), 0, ivel);
+    if (!f->scene28 || !f->fluid28) {
+        ShimLog("  fluid[%d]: 2.8.3 %s creation FAILED -- using built-in debris sim",
+                (int)(f - g_fluids), f->scene28 ? "fluid" : "scene");
+        Free28(f);
+        return FALSE;
+    }
+    ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays) speed=%.1f m/s",
+            (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, speed);
+    return TRUE;
+}
+
+/* Step the 2.8 fluid and copy its particles into GRAW's render buffer. */
+static void Tick28(DummyFluid* f, float dt) {
+    if (f->dead28) { if (f->numOut) __try { *f->numOut = 0; } __except(EXCEPTION_EXECUTE_HANDLER) {} return; }
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    __try {
+        DWORD es = 0;
+        ((PFN28_Sim)VT28(f->scene28, 140))(f->scene28, NULL, dt);
+        ((PFN28_Fetch)VT28(f->scene28, 142))(f->scene28, NULL, 1, 1, &es);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  fluid[%d]: exception stepping 2.8.3 fluid -- stopping it", (int)(f - g_fluids));
+        f->dead28 = 1;
+        return;
+    }
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    f->ms28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    if (++f->frames28 == 120)
+        ShimLog("  fluid[%d]: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles)",
+                (int)(f - g_fluids), f->ms28 / 120.0, f->n28);
+
+    unsigned live = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
+    __try {
+        for (unsigned i = 0; i < n; i++) {
+            unsigned id = f->id28[i];
+            if (id >= f->max28) continue;
+            f->age28[id] += dt;
+            float ml = f->maxLife28[id];
+            if (f->age28[id] >= ml) continue;           /* expired */
+            if (live >= f->cap) continue;               /* clamp to GRAW's current buffer */
+            const float* lp = &f->pos28[i * 3];
+            const float* lv = &f->vel28[i * 3];
+            BYTE* dst = f->bufPos + (size_t)live * f->posStride;
+            ((float*)dst)[0] = lp[0] + f->o28x;         /* local Y-up -> world Z-up */
+            ((float*)dst)[1] = lp[2] + f->o28y;
+            ((float*)dst)[2] = lp[1] + f->o28z;
+            if (f->bufVel && f->velStride >= 12) {
+                BYTE* v = f->bufVel + (size_t)live * f->velStride;
+                ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
+            }
+            if (f->bufLife && f->lifeStride >= 4) {
+                float frac = ml > 0.0f ? f->age28[id] / ml : 1.0f;
+                if (frac > 1.0f) frac = 1.0f;
+                *(float*)(f->bufLife + (size_t)live * f->lifeStride) = f->gameB * frac;
+            }
+            if (f->bufDensity && f->densStride >= 4)
+                *(float*)(f->bufDensity + (size_t)live * f->densStride) = 1.0f;
+            if (f->bufId && f->idStride >= 4)
+                *(unsigned*)(f->bufId + (size_t)live * f->idStride) = id;
+            live++;
+        }
+        if (f->numOut) *f->numOut = live;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  fluid[%d]: exception writing render buffer (2.8 path)", (int)(f - g_fluids));
+        f->dead28 = 1;
+        return;
+    }
+    if (live == 0 && n > 0) f->dead28 = 1;              /* everything faded out */
+}
+
 static void ReleaseFluidState(DummyFluid* f) {
     EnterCriticalSection(&g_fluidLock);
     if (f->inUse) {
+        if (f->scene28 || f->pos28) Free28(f);
         if (f->parts) HeapFree(GetProcessHeap(), 0, f->parts);
         ZeroMemory(f, sizeof(*f));
     }
@@ -564,6 +868,14 @@ static void TickFluid(DummyFluid* f, float dt) {
     for (int e = 0; e < MAX_EMITTERS_PER_FLUID; e++) {
         DummyEmitter* em = &f->emitters[e];
         if (!em->inUse || em->emitted) continue;
+#if ENABLE_PHYSX28_FLUID
+        /* v45: try a REAL 2.8.3 fluid first; fall back to the v44 sim below */
+        if (f->use28) { em->emitted = 1; continue; }     /* one burst per fluid */
+        if (!f->tried28 && Create28(f, em)) {
+            f->use28 = 1; em->emitted = 1;
+            continue;
+        }
+#endif
         int n = (int)target - (int)aliveNow;
         if (n <= 0) continue;
         int sp = EmitBurst(f, em->ox, em->oy, em->oz, em->floorZ, n,
@@ -571,6 +883,10 @@ static void TickFluid(DummyFluid* f, float dt) {
         aliveNow += sp;
         if (sp > 0) em->emitted = 1;
     }
+
+#if ENABLE_PHYSX28_FLUID
+    if (f->use28) { Tick28(f, dt); return; }
+#endif
 
     float damp = 1.0f - PARTICLE_DRAG * dt;
     if (damp < 0.0f) damp = 0.0f;
@@ -1124,6 +1440,8 @@ static BOOL LoadPhysXCore() {
         return FALSE;
     }
     ShimLog("Registry path: %s", corePath);
+    strncpy(g_enginePath, corePath, MAX_PATH - 1);   /* also used to find PhysX 2.8.3 */
+    g_enginePath[MAX_PATH - 1] = 0;
 
     char fullPath[MAX_PATH];
     const char* versions[] = { "v2.3.3", "v2.3.2", "v2.3.1", "v2.4.0", NULL };
@@ -1233,9 +1551,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v44 for GRAW (500 debris) ===");
+        ShimLog("=== PhysX Shim v45 for GRAW (experimental: real PhysX 2.8.3 CPU fluid) ===");
 #else
-        ShimLog("=== PhysX Shim v36-stable for GRAW (crash fix only, sim OFF) ===");
+        ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
         g_grawBase = (DWORD)GetModuleHandleA(NULL);
         ShimLog("graw.exe base = 0x%08X", g_grawBase);
