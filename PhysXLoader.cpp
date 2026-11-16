@@ -259,6 +259,9 @@ struct DummyFluid {
     int         mCell28, mWall28, mDone28;
     float       mFloor28, mTop28, mBlastZ28, mSurf28;
     float       mPushX28, mPushY28, mNearest28;
+    float       mWallNX28, mWallNY28;       /* outward normal of the nearest wall at blast height */
+    float       mBands28[8];                /* wall ray heights (world Z), ascending */
+    int         mNBands28;
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
     double      mMs28, mMaxMs28, mSyncMs28;
@@ -879,6 +882,8 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
                                         there, deep enough for debris falling off a roof to the street */
 #define F28_WALL_DIRS        48      /* horizontal ray directions                  */
 #define F28_WALL_BANDS       4       /* heights 0.3/1.1/2.0/3.0 m, each +-0.5 m -> walls to 3.5 m */
+#define F28_WALL_BANDS_MAX   7       /* + blast height -1/0/+1 m for blasts high on a wall (v47i) */
+#define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_R       1.5f    /* cells mapped up front at creation (m)      */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
@@ -1137,13 +1142,14 @@ static int MapCell28(DummyFluid* f, float dx, float dy, float cell) {
  * also give the spawn push off a wall). Returns rays used. */
 static int IsSyncWall28(int k) { return (k & 3) == 0; }
 static int MapWallDir28(DummyFluid* f, int k) {
-    static const float bands[F28_WALL_BANDS] = { 0.3f, 1.1f, 2.0f, 3.0f };
     float a = k * (6.2831853f / F28_WALL_DIRS);
     float ux = cosf(a), uy = sinf(a), ox = f->o28x, oy = f->o28y;
-    int   hit[F28_WALL_BANDS];
-    float P[F28_WALL_BANDS][3], N[F28_WALL_BANDS][2], D[F28_WALL_BANDS];
-    for (int b = 0; b < F28_WALL_BANDS; b++) {
-        float z = f->mFloor28 + bands[b], p[3], n[3];
+    const int nb = f->mNBands28;
+    const float refZ = f->mBlastZ28 > f->mFloor28 ? f->mBlastZ28 : f->mFloor28;
+    int   hit[F28_WALL_BANDS_MAX];
+    float P[F28_WALL_BANDS_MAX][3], N[F28_WALL_BANDS_MAX][2], D[F28_WALL_BANDS_MAX];
+    for (int b = 0; b < nb; b++) {
+        float z = f->mBands28[b], p[3], n[3];
         hit[b] = 0;
         if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
         float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
@@ -1152,12 +1158,14 @@ static int MapWallDir28(DummyFluid* f, int k) {
         P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
         N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
         D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
-        if (b < 2 && D[b] < f->mNearest28) { f->mNearest28 = D[b]; f->mPushX28 = N[b][0]; f->mPushY28 = N[b][1]; }
+        if (fabsf(z - refZ) <= 1.1f && D[b] < f->mNearest28) {     /* the wall at the blast height */
+            f->mNearest28 = D[b]; f->mPushX28 = f->mWallNX28 = N[b][0]; f->mPushY28 = f->mWallNY28 = N[b][1];
+        }
     }
-    for (int b0 = 0; b0 < F28_WALL_BANDS; ) {
+    for (int b0 = 0; b0 < nb; ) {
         if (!hit[b0]) { b0++; continue; }
         int b1 = b0;
-        while (b1 + 1 < F28_WALL_BANDS && hit[b1 + 1] && fabsf(D[b1 + 1] - D[b0]) < 0.2f
+        while (b1 + 1 < nb && hit[b1 + 1] && fabsf(D[b1 + 1] - D[b0]) < 0.2f
                && N[b1 + 1][0] * N[b0][0] + N[b1 + 1][1] * N[b0][1] > 0.9f) b1++;
         float px = 0, py = 0, d = 0;
         for (int b = b0; b <= b1; b++) { px += P[b][0]; py += P[b][1]; d += D[b]; }
@@ -1174,7 +1182,7 @@ static int MapWallDir28(DummyFluid* f, int k) {
         f->mWalls28++;
         b0 = b1 + 1;
     }
-    return F28_WALL_BANDS;
+    return nb;
 }
 
 /* Up-front part of the mapping (creation, before the fluid exists). */
@@ -1242,6 +1250,17 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     f->mTop28 = (em->oz > floorZ ? em->oz : floorZ) + F28_MAP_UP;
     f->mCell28 = f->mWall28 = f->mDone28 = 0;
     f->mPushX28 = f->mPushY28 = 0.0f; f->mNearest28 = 1e30f;
+    f->mWallNX28 = f->mWallNY28 = 0.0f;
+    {   /* wall ray heights: near the floor, plus around the blast if it is high on a wall */
+        static const float base[F28_WALL_BANDS] = { 0.3f, 1.1f, 2.0f, 3.0f };
+        int nb = 0;
+        for (int b = 0; b < F28_WALL_BANDS; b++) f->mBands28[nb++] = floorZ + base[b];
+        for (int b = -1; b <= 1; b++) {
+            float z = em->oz + b * 1.0f;
+            if (z > floorZ + 3.5f && nb < F28_WALL_BANDS_MAX) f->mBands28[nb++] = z;
+        }
+        f->mNBands28 = nb;
+    }
     f->mRays28 = f->mFrames28 = f->mBoxes28 = f->mFail28 = 0;
     f->mCols28 = f->mSlopes28 = f->mOver28 = f->mWalls28 = f->mMiss28 = 0;
     f->mMs28 = f->mMaxMs28 = f->mSyncMs28 = 0.0;
@@ -1287,6 +1306,8 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     const float sx = f->mPushX28, sz = f->mPushY28;          /* world X,Y -> local X,Z */
     int R = (int)(ballR / sp) + 2;
     unsigned k = 0;
+    const int aimOff = f->mNearest28 < F28_WALL_REFLECT_D;      /* probe10: 390 -> 8 stuck */
+    const float wnx = f->mWallNX28, wny = f->mWallNY28;
     for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
         k = 0;
         for (int ix = -R * 3; ix <= R * 3 && k < N; ix++)
@@ -1301,7 +1322,12 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
             float dz = 0.6f + FastRand() * 0.9f;
             float len = (float)sqrt(dx*dx + dy*dy + dz*dz); if (len < 1e-4f) len = 1.0f;
             float s = speed * (0.5f + FastRand());
-            ivel[k*3+0] = dx/len*s;  ivel[k*3+1] = dz/len*s;  ivel[k*3+2] = dy/len*s;   /* Z-up -> Y-up */
+            float vx = dx/len*s, vy = dy/len*s, vz = dz/len*s;            /* world Z-up */
+            if (aimOff) {           /* reflect the into-wall part: debris sprays out of the wall */
+                float vn = vx * wnx + vy * wny;
+                if (vn < 0.0f) { vx -= 2.0f * vn * wnx; vy -= 2.0f * vn * wny; }
+            }
+            ivel[k*3+0] = vx;  ivel[k*3+1] = vz;  ivel[k*3+2] = vy;   /* Z-up -> Y-up */
             k++;
         }
     }
@@ -1343,9 +1369,10 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
             (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
     ShimLog("  fluid[%d]: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
-            "spawn push=(%.2f,%.2f); the rest maps at %d rays/frame",
+            "spawn push=(%.2f,%.2f), nearest wall %.2f m%s, %d wall heights; the rest maps at %d rays/frame",
             (int)(f - g_fluids), f->mSyncMs28, f->mRays28, g_nSyncCells28, g_nCells28, f->mSurf28,
-            f->mBoxes28, f->mPushX28, f->mPushY28, F28_MAP_RAYS_FRAME);
+            f->mBoxes28, f->mPushX28, f->mPushY28, f->mNearest28 < 1e29f ? f->mNearest28 : -1.0f,
+            f->mNearest28 < F28_WALL_REFLECT_D ? " (burst aimed away from it)" : "", f->mNBands28, F28_MAP_RAYS_FRAME);
     return TRUE;
 }
 
@@ -2188,7 +2215,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47h-red for GRAW (1000 debris, lighter mapping, walls to 3.5 m, roofs, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47i-red for GRAW (wall blasts spray outward, walls mapped at blast height, 1000 debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
