@@ -380,11 +380,17 @@ typedef void* (__fastcall *PFN_RayQExec)(void* self, void* edx, void* out);
 
 static DWORD g_grawBase = 0;   /* graw.exe image base (0x400000) */
 
+/* Ray-type filter for the next GrawRaySeg calls (query object +0x08, u64).
+ * 0 = leave the ctor default (1), which only hits the flat ground -- v47
+ * logs showed every floor ray at 0.00 and no wall hits. The game resolves
+ * ray types by NAME at runtime ("camera", "body", "sound", ...), so the
+ * right bits are found by an in-game survey (SurveyRayTypes28). */
+static unsigned __int64 g_rayType = 0;
+
 /* Cast an arbitrary segment (fx,fy,fz)->(tx,ty,tz) through the game's own
  * collision world. On hit, fills outP[3] = impact point and outN[3] =
  * surface normal (either may be NULL). Returns 1 on hit. Never throws.
- * ray_type stays at the ctor default of 1 (matches the game's own probes;
- * a ~0 mask filters out all geometry). */
+ * A ~0 ray_type mask filters out all geometry (v33). */
 static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz,
                       float* outP, float* outN) {
     int ok = 0;
@@ -396,6 +402,7 @@ static int GrawRaySeg(float fx, float fy, float fz, float tx, float ty, float tz
         __declspec(align(16)) BYTE q[0x78];
         ZeroMemory(q, sizeof(q));
         ctor(q, NULL);
+        if (g_rayType) *(unsigned __int64*)(q + 0x08) = g_rayType;
         float* from = (float*)(q + 0x48);
         float* to   = (float*)(q + 0x54);
         from[0] = fx; from[1] = fy; from[2] = fz;
@@ -769,9 +776,50 @@ typedef struct {
     double ms;
 } Map28;
 
+/* Ray type used for walls/objects (0 = not found yet -> ctor default). */
+static unsigned __int64 g_mapType = 0;
+static int g_surveyDone = 0;
+
+/* One-off survey (first explosion of the session): fire 36 horizontal rays
+ * at 1.1 m for each of the 64 ray-type bits and log which bits hit what.
+ * The bit hitting the most nearby surfaces becomes g_mapType. ~2300 rays,
+ * so ~70 ms once. */
+static void SurveyRayTypes28(float ox, float oy, float floorZ) {
+    g_surveyDone = 1;
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    const float z = floorZ + 1.1f;
+    int bestBit = -1, bestHits = 0; float bestAvg = 1e30f;
+    int defHits = 0;
+    for (int b = -1; b < 64; b++) {                 /* -1 = ctor default */
+        g_rayType = (b < 0) ? 0 : (1ui64 << b);
+        int hits = 0; float sum = 0, mn = 1e30f;
+        for (int k = 0; k < 36; k++) {
+            float a = k * (6.2831853f / 36), p[3];
+            if (GrawRaySeg(ox, oy, z, ox + cosf(a) * F28_WALL_RANGE, oy + sinf(a) * F28_WALL_RANGE, z, p, NULL)) {
+                float d = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+                hits++; sum += d; if (d < mn) mn = d;
+            }
+        }
+        if (b < 0) defHits = hits;
+        if (hits > 0)
+            ShimLog("  raytype survey: %s%2d -> %2d/36 hits, nearest %.2f m, avg %.2f m",
+                    b < 0 ? "default" : "bit ", b < 0 ? 0 : b, hits, mn, sum / hits);
+        if (b >= 0 && (hits > bestHits || (hits == bestHits && hits > 0 && sum / hits < bestAvg))) {
+            bestBit = b; bestHits = hits; bestAvg = hits ? sum / hits : 1e30f;
+        }
+    }
+    g_rayType = 0;
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    if (bestBit >= 0 && bestHits > defHits) g_mapType = 1ui64 << bestBit;
+    ShimLog("  raytype survey done in %.0f ms: default hits %d/36; best bit %d (%d/36) -> walls/objects use %s",
+            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, defHits, bestBit, bestHits,
+            g_mapType ? "that bit" : "the default (nothing better found)");
+}
+
 /* Raycast the area around the blast and fill g_boxes28 (local frame relative
  * to (ox, oy, planeZ)). Main thread only (engine RayQuery). */
 static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, Map28* m) {
+    if (!g_surveyDone) SurveyRayTypes28(ox, oy, floorZ);
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     ZeroMemory(m, sizeof(*m));
     g_nBoxes28 = 0;
@@ -783,13 +831,20 @@ static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, M
     static float hgt[2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1][2 * (int)(F28_MAP_RADIUS / F28_MAP_CELL) + 1];
     float lowest = 1e30f;
 
-    /* 1) grid of downward rays */
+    /* 1) grid of downward rays: the surveyed "world" ray type first (kerbs,
+     *    props, walls), then the default ground type where that misses */
     for (int j = 0; j < NG; j++) for (int i = 0; i < NG; i++) {
         hgt[j][i] = -1e30f;                                   /* unknown */
         float dx = (i - Rc) * F28_MAP_CELL, dy = (j - Rc) * F28_MAP_CELL;
         if (dx * dx + dy * dy > F28_MAP_RADIUS * F28_MAP_RADIUS) continue;
-        float hz; m->grid++;
-        if (GrawFindGround(ox + dx, oy + dy, top, bot, &hz)) {
+        float hz; int hit = 0; m->grid++;
+        if (g_mapType) {
+            g_rayType = g_mapType;
+            hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
+            g_rayType = 0;
+        }
+        if (!hit) hit = GrawFindGround(ox + dx, oy + dy, top, bot, &hz);
+        if (hit) {
             hgt[j][i] = hz; m->gridHits++;
             if (hz < lowest) lowest = hz;
         }
@@ -829,7 +884,10 @@ static void MapArea28(float ox, float oy, float oz, float floorZ, float ballR, M
         float a = k * (6.2831853f / F28_WALL_DIRS);
         float ux = cosf(a), uy = sinf(a), z = floorZ + bands[b];
         float p[3], n[3];
-        if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
+        g_rayType = g_mapType;
+        int wh = GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n);
+        g_rayType = 0;
+        if (!wh) continue;
         float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
         if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
         float nx = n[0] / nl, ny = n[1] / nl;
@@ -1833,7 +1891,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47b-red for GRAW (2.8.3 fluid + walls/objects, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47c-red for GRAW (walls/objects ray-type survey, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
