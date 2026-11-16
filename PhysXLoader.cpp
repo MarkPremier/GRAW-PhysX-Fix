@@ -91,7 +91,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define LIFETIME_BONUS      0.0f    /* extra seconds added to every particle's life (v39: none) */
 #define WORLD_GRAVITY       9.8f    /* m/s^2 along -Z (world is Z-up) */
 #define HORIZONTAL_SPREAD   1.8f
-#define BURST_COUNT         500     /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
+#define BURST_COUNT         1000    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
 
 /* Per-particle world COLLISION (bounce/cascade down stairs & ledges).
  * Each moving particle sweeps an engine raycast along its path per frame;
@@ -812,12 +812,17 @@ static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
     float z[5]; int n = 0, pos = 0;
     g_floorRays[0] = 0;
     for (int i = 0; i < 5; i++) {
-        float hz;
-        int hit = GrawFindGround(ox + off[i][0], oy + off[i][1], oz + 0.5f, oz - 1000.0f, &hz);
+        /* v47h: a blast reported slightly INSIDE a roof/floor (v47g log: blast 10.7 m,
+         * roof 11.17 m) still counts that surface, if it faces up -- otherwise
+         * the debris dropped to the street 10 m below. */
+        float hp[3], hn[3], hz = 0.0f;
+        int hit = GrawRaySeg(ox + off[i][0], oy + off[i][1], oz + 0.6f,
+                             ox + off[i][0], oy + off[i][1], oz - 1000.0f, hp, hn);
+        if (hit) hz = hp[2];
         if (pos < 100)
             pos += _snprintf(g_floorRays + pos, sizeof(g_floorRays) - pos,
                              hit ? "%.2f " : "miss ", hz);
-        if (hit && hz <= oz + 0.05f)
+        if (hit && (hz <= oz + 0.05f || (hz <= oz + 0.55f && hn[2] > 0.5f)))
             z[n++] = hz;
     }
     *nHits = n;
@@ -867,10 +872,13 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
  *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
 #define F28_WALLS            1
 #define F28_MAP_RADIUS       7.0f    /* map this far around the blast (m)          */
-#define F28_MAP_CELL         0.5f    /* grid spacing for floor/object columns (m)  */
-#define F28_MAP_UP           3.0f    /* downward rays start this far above blast   */
-#define F28_MAP_DOWN         4.0f    /* ...down to here; the 2.8 ground plane (a safety net) sits there */
+#define F28_MAP_CELL         0.5f    /* fine grid spacing near the blast (m)       */
+#define F28_MAP_FINE_R       3.0f    /* beyond this, 1 m cells (2x2 fine) -- half the boxes (probe9) */
+#define F28_MAP_UP           6.0f    /* downward rays start this far above blast (balconies up to ~6 m) */
+#define F28_MAP_DOWN        12.0f    /* ...down to here; the 2.8 ground plane (a safety net) sits
+                                        there, deep enough for debris falling off a roof to the street */
 #define F28_WALL_DIRS        48      /* horizontal ray directions                  */
+#define F28_WALL_BANDS       4       /* heights 0.3/1.1/2.0/3.0 m, each +-0.5 m -> walls to 3.5 m */
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_R       1.5f    /* cells mapped up front at creation (m)      */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
@@ -995,31 +1003,45 @@ static void SurveyRayTypes28(float ox, float oy, float floorZ) {
  *     face is the surface plane (probe8: particles rest ~2 mm above it), with
  *     a flat column underneath; flat ground gets a flat-topped column.
  * The 2.8 ground plane is only a safety net, F28_MAP_DOWN below the floor. */
+/* Cell layout (v47h): 0.5 m cells within F28_MAP_FINE_R, 1 m cells (aligned
+ * 2x2 blocks of the fine grid, so no gaps/overlaps) further out; all sorted
+ * nearest-first. */
 #define F28_MAP_RC   ((int)(F28_MAP_RADIUS / F28_MAP_CELL))
-#define F28_MAP_NG   (2 * F28_MAP_RC + 1)
-static short g_cellOrd28[F28_MAP_NG * F28_MAP_NG][2];
-static int   g_nCells28 = 0, g_nSyncCells28 = 0;
+typedef struct { float dx, dy, size; } Cell28;
+static Cell28 g_cells28[(2 * F28_MAP_RC + 4) * (2 * F28_MAP_RC + 4)];
+static int    g_nCells28 = 0, g_nSyncCells28 = 0;
 
 static void BuildCellOrder28() {
     if (g_nCells28) return;
-    const int Rc = F28_MAP_RC;
-    const float rr = (F28_MAP_RADIUS / F28_MAP_CELL) * (F28_MAP_RADIUS / F28_MAP_CELL);
+    const float R = F28_MAP_RADIUS, c = F28_MAP_CELL;
+    const int M = F28_MAP_RC / 2 + 1;
     int n = 0;
-    for (int j = -Rc; j <= Rc; j++) for (int i = -Rc; i <= Rc; i++) {
-        if ((float)(i * i + j * j) > rr) continue;
-        g_cellOrd28[n][0] = (short)i; g_cellOrd28[n][1] = (short)j; n++;
+    for (int mj = -M; mj <= M; mj++) for (int mi = -M; mi <= M; mi++) {
+        /* block = fine cells i in {2mi, 2mi+1}, j in {2mj, 2mj+1} */
+        float bx = (2 * mi + 0.5f) * c, by = (2 * mj + 0.5f) * c;
+        if (bx * bx + by * by > F28_MAP_FINE_R * F28_MAP_FINE_R) {
+            if (bx * bx + by * by > R * R) continue;
+            g_cells28[n].dx = bx; g_cells28[n].dy = by; g_cells28[n].size = 2.0f * c; n++;
+        } else {
+            for (int sj = 0; sj < 2; sj++) for (int si = 0; si < 2; si++) {
+                float x = (2 * mi + si) * c, y = (2 * mj + sj) * c;
+                if (x * x + y * y > R * R) continue;
+                g_cells28[n].dx = x; g_cells28[n].dy = y; g_cells28[n].size = c; n++;
+            }
+        }
     }
     for (int a = 1; a < n; a++) {                      /* insertion sort by distance */
-        short ci = g_cellOrd28[a][0], cj = g_cellOrd28[a][1];
-        int d = ci * ci + cj * cj, b = a - 1;
-        while (b >= 0 && g_cellOrd28[b][0] * g_cellOrd28[b][0] + g_cellOrd28[b][1] * g_cellOrd28[b][1] > d) {
-            g_cellOrd28[b + 1][0] = g_cellOrd28[b][0]; g_cellOrd28[b + 1][1] = g_cellOrd28[b][1]; b--;
+        Cell28 t = g_cells28[a];
+        float d = t.dx * t.dx + t.dy * t.dy;
+        int b = a - 1;
+        while (b >= 0 && g_cells28[b].dx * g_cells28[b].dx + g_cells28[b].dy * g_cells28[b].dy > d) {
+            g_cells28[b + 1] = g_cells28[b]; b--;
         }
-        g_cellOrd28[b + 1][0] = ci; g_cellOrd28[b + 1][1] = cj;
+        g_cells28[b + 1] = t;
     }
-    const float sr = (F28_MAP_SYNC_R / F28_MAP_CELL) * (F28_MAP_SYNC_R / F28_MAP_CELL);
     int s = 0;
-    while (s < n && (float)(g_cellOrd28[s][0] * g_cellOrd28[s][0] + g_cellOrd28[s][1] * g_cellOrd28[s][1]) <= sr) s++;
+    while (s < n && g_cells28[s].dx * g_cells28[s].dx + g_cells28[s].dy * g_cells28[s].dy
+                    <= F28_MAP_SYNC_R * F28_MAP_SYNC_R) s++;
     g_nCells28 = n; g_nSyncCells28 = s;
 }
 
@@ -1047,10 +1069,10 @@ static int AddBox28(DummyFluid* f, const float c[3], const float h[3], const flo
     return a != NULL;
 }
 
-/* Map one grid cell (offset ci,cj cells from the blast). Returns rays used. */
-static int MapCell28(DummyFluid* f, int ci, int cj) {
-    const float cell = F28_MAP_CELL;
-    const float wx = f->o28x + ci * cell, wy = f->o28y + cj * cell;
+/* Map one grid cell centred (dx,dy) from the blast, `cell` metres wide.
+ * Returns rays used. */
+static int MapCell28(DummyFluid* f, float dx, float dy, float cell) {
+    const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
     int rays = 1;
     if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) { f->mMiss28++; return rays; }
@@ -1066,7 +1088,7 @@ static int MapCell28(DummyFluid* f, int ci, int cj) {
                 && n3[2] < -0.3f && p3[2] - p2[2] > F28_OVERHANG_GAP) {
                 float top = p1[2], u = p3[2];
                 if (u > top - 0.05f) u = top - 0.05f;
-                float c[3] = { ci * cell, (top + u) * 0.5f - f->o28z, cj * cell };
+                float c[3] = { dx, (top + u) * 0.5f - f->o28z, dy };
                 float h[3] = { cell * 0.5f, (top - u) * 0.5f, cell * 0.5f };
                 AddBox28(f, c, h, NULL);
                 f->mOver28++;
@@ -1074,7 +1096,7 @@ static int MapCell28(DummyFluid* f, int ci, int cj) {
             }
         }
     }
-    if (ci == 0 && cj == 0) f->mSurf28 = gz <= f->mBlastZ28 + 0.3f ? gz : f->mFloor28;
+    if (dx == 0.0f && dy == 0.0f) f->mSurf28 = gz <= f->mBlastZ28 + 0.55f ? gz : f->mFloor28;
 
     float colTop = gz;
     float nl = sqrtf(gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2]);
@@ -1090,8 +1112,8 @@ static int MapCell28(DummyFluid* f, int ci, int cj) {
             float drop = cell * 0.71f * tanT;                 /* surface drop to the cell corner */
             float T = 0.5f * (drop + 0.15f);                  /* slab half thickness */
             float hw = cell * 0.75f / u[1]; if (hw > cell * 1.5f) hw = cell * 1.5f;   /* covers the cell corners up to 60 deg */
-            float px = ci * cell, py = gz - f->o28z, pz = cj * cell;
-            float c[3] = { px - u[0] * T, py - u[1] * T, pz - u[2] * T };
+            float py = gz - f->o28z;
+            float c[3] = { dx - u[0] * T, py - u[1] * T, dy - u[2] * T };
             float h[3] = { hw, T, hw };
             float rot[9] = { ex[0], u[0], ez[0],   ex[1], u[1], ez[1],   ex[2], u[2], ez[2] };
             AddBox28(f, c, h, rot);
@@ -1101,7 +1123,7 @@ static int MapCell28(DummyFluid* f, int ci, int cj) {
     }
     float topL = colTop - f->o28z;
     if (topL > 0.03f) {
-        float c[3] = { ci * cell, (topL - 0.5f) * 0.5f, cj * cell };
+        float c[3] = { dx, (topL - 0.5f) * 0.5f, dy };
         float h[3] = { cell * 0.5f, (topL + 0.5f) * 0.5f, cell * 0.5f };
         AddBox28(f, c, h, NULL);
         f->mCols28++;
@@ -1109,27 +1131,50 @@ static int MapCell28(DummyFluid* f, int ci, int cj) {
     return rays;
 }
 
-/* One horizontal wall ray: w = band * F28_WALL_DIRS + direction. */
-static int IsSyncWall28(int w) { return (w / F28_WALL_DIRS) < 2 && ((w % F28_WALL_DIRS) & 1) == 0; }
-static void MapWall28(DummyFluid* f, int w) {
-    static const float bands[3] = { 0.3f, 1.1f, 2.0f };
-    int b = w / F28_WALL_DIRS, k = w % F28_WALL_DIRS;
+/* One wall direction k: horizontal rays at F28_WALL_BANDS heights; hits on
+ * the same face (similar distance and normal) at neighbouring heights are
+ * merged into one tall box. Directions k % 4 == 0 are mapped up front (they
+ * also give the spawn push off a wall). Returns rays used. */
+static int IsSyncWall28(int k) { return (k & 3) == 0; }
+static int MapWallDir28(DummyFluid* f, int k) {
+    static const float bands[F28_WALL_BANDS] = { 0.3f, 1.1f, 2.0f, 3.0f };
     float a = k * (6.2831853f / F28_WALL_DIRS);
-    float ux = cosf(a), uy = sinf(a), z = f->mFloor28 + bands[b];
-    float ox = f->o28x, oy = f->o28y, p[3], n[3];
-    if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) return;
-    float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
-    if (nl < 0.5f) return;                                    /* floor/ceiling, not a wall */
-    float nx = n[0] / nl, ny = n[1] / nl;
-    float d = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
-    float wd = d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f; if (wd < 0.2f) wd = 0.2f;
-    /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
-    float rot[9] = { nx, 0, -ny,   0, 1, 0,   ny, 0, nx };
-    float c[3] = { p[0] - nx * 0.15f - ox, z - f->o28z, p[1] - ny * 0.15f - oy };
-    float h[3] = { 0.15f, 0.45f, wd };
-    AddBox28(f, c, h, rot);
-    f->mWalls28++;
-    if (b < 2 && d < f->mNearest28) { f->mNearest28 = d; f->mPushX28 = nx; f->mPushY28 = ny; }
+    float ux = cosf(a), uy = sinf(a), ox = f->o28x, oy = f->o28y;
+    int   hit[F28_WALL_BANDS];
+    float P[F28_WALL_BANDS][3], N[F28_WALL_BANDS][2], D[F28_WALL_BANDS];
+    for (int b = 0; b < F28_WALL_BANDS; b++) {
+        float z = f->mFloor28 + bands[b], p[3], n[3];
+        hit[b] = 0;
+        if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
+        float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
+        if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
+        hit[b] = 1;
+        P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
+        N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
+        D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+        if (b < 2 && D[b] < f->mNearest28) { f->mNearest28 = D[b]; f->mPushX28 = N[b][0]; f->mPushY28 = N[b][1]; }
+    }
+    for (int b0 = 0; b0 < F28_WALL_BANDS; ) {
+        if (!hit[b0]) { b0++; continue; }
+        int b1 = b0;
+        while (b1 + 1 < F28_WALL_BANDS && hit[b1 + 1] && fabsf(D[b1 + 1] - D[b0]) < 0.2f
+               && N[b1 + 1][0] * N[b0][0] + N[b1 + 1][1] * N[b0][1] > 0.9f) b1++;
+        float px = 0, py = 0, d = 0;
+        for (int b = b0; b <= b1; b++) { px += P[b][0]; py += P[b][1]; d += D[b]; }
+        float m = 1.0f / (b1 - b0 + 1);
+        px *= m; py *= m; d *= m;
+        float nx = N[b0][0], ny = N[b0][1];
+        float zlo = P[b0][2] - 0.5f, zhi = P[b1][2] + 0.5f;
+        float wd = d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f; if (wd < 0.2f) wd = 0.2f;
+        /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
+        float rot[9] = { nx, 0, -ny,   0, 1, 0,   ny, 0, nx };
+        float c[3] = { px - nx * 0.15f - ox, (zlo + zhi) * 0.5f - f->o28z, py - ny * 0.15f - oy };
+        float h[3] = { 0.15f, (zhi - zlo) * 0.5f, wd };
+        AddBox28(f, c, h, rot);
+        f->mWalls28++;
+        b0 = b1 + 1;
+    }
+    return F28_WALL_BANDS;
 }
 
 /* Up-front part of the mapping (creation, before the fluid exists). */
@@ -1137,9 +1182,10 @@ static void MapBegin28(DummyFluid* f, float ballR) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     int rays = 0;
 #if F28_WALLS
-    for (int w = 0; w < 3 * F28_WALL_DIRS; w++) if (IsSyncWall28(w)) { MapWall28(f, w); rays++; }
+    for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) rays += MapWallDir28(f, k);
 #endif
-    for (int c = 0; c < g_nSyncCells28; c++) rays += MapCell28(f, g_cellOrd28[c][0], g_cellOrd28[c][1]);
+    for (int c = 0; c < g_nSyncCells28; c++)
+        rays += MapCell28(f, g_cells28[c].dx, g_cells28[c].dy, g_cells28[c].size);
     f->mCell28 = g_nSyncCells28; f->mWall28 = 0; f->mRays28 = rays;
     /* spawn ball touching a wall (rocket on a wall): push it out */
     float need = ballR + 0.35f;
@@ -1153,15 +1199,16 @@ static void MapBegin28(DummyFluid* f, float ballR) {
 static void MapStep28(DummyFluid* f, int budget) {
     if (f->mDone28) return;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
-    const int nW = F28_WALLS ? 3 * F28_WALL_DIRS : 0;
+    const int nW = F28_WALLS ? F28_WALL_DIRS : 0;
     while (budget > 0 && f->mWall28 < nW) {
-        int w = f->mWall28++;
-        if (IsSyncWall28(w)) continue;
-        MapWall28(f, w); budget--; f->mRays28++;
+        int k = f->mWall28++;
+        if (IsSyncWall28(k)) continue;
+        int r = MapWallDir28(f, k); budget -= r; f->mRays28 += r;
     }
     while (budget > 0 && f->mCell28 < g_nCells28) {
-        int r = MapCell28(f, g_cellOrd28[f->mCell28][0], g_cellOrd28[f->mCell28][1]);
-        f->mCell28++; budget -= r; f->mRays28 += r;
+        const Cell28* c = &g_cells28[f->mCell28++];
+        int r = MapCell28(f, c->dx, c->dy, c->size);
+        budget -= r; f->mRays28 += r;
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
@@ -2141,7 +2188,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47g-red for GRAW (inclines + balconies, progressive mapping, 1.5x debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47h-red for GRAW (1000 debris, lighter mapping, walls to 3.5 m, roofs, 1.5x debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
