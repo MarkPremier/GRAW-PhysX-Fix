@@ -780,18 +780,56 @@ typedef struct {
 static unsigned __int64 g_mapType = 0;
 static int g_surveyDone = 0;
 
-/* One-off survey (first explosion of the session): fire 36 horizontal rays
- * at 1.1 m for each of the 64 ray-type bits and log which bits hit what.
- * The bit hitting the most nearby surfaces becomes g_mapType. ~2300 rays,
- * so ~70 ms once. */
+/* Ray-type masks the game itself resolves by name and keeps in globals
+ * (graw.exe, found from the resolver call sites of 0x58A950):
+ *   0xB75768 / 0xB75770 = "camera", 0xB7D864 = "body", 0xBE0E1C = "sound".
+ * The query's 64-bit ray_type is filled from two separately resolved
+ * 32-bit masks (low dword +0x08, high dword +0x0C; see 0x58F7F0/0x58FCB2),
+ * so a single bit can't express what the game uses: v47c's sweep over all
+ * 64 single bits hit nothing horizontally. */
+#define GRAW_VA_MASK_CAMERA  0xB75768
+#define GRAW_VA_MASK_CAMERA2 0xB75770
+#define GRAW_VA_MASK_BODY    0xB7D864
+#define GRAW_VA_MASK_SOUND   0xBE0E1C
+
+static DWORD ReadGameMask(DWORD va) {
+    if (!g_grawBase) return 0;
+    return SafeReadU((const void*)(g_grawBase - 0x400000 + va));   /* VAs assume base 0x400000 */
+}
+
+/* One-off survey (first explosion of the session): try the game's own
+ * named ray-type masks (and combinations, in both halves of the field)
+ * with 36 horizontal rays at 1.1 m; log what each hits, and use the best
+ * one for walls/objects. */
 static void SurveyRayTypes28(float ox, float oy, float floorZ) {
     g_surveyDone = 1;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    DWORD cam = ReadGameMask(GRAW_VA_MASK_CAMERA), cam2 = ReadGameMask(GRAW_VA_MASK_CAMERA2);
+    DWORD body = ReadGameMask(GRAW_VA_MASK_BODY), snd = ReadGameMask(GRAW_VA_MASK_SOUND);
+    ShimLog("  raytype masks from the game: camera=0x%08X camera2=0x%08X body=0x%08X sound=0x%08X",
+            cam, cam2, body, snd);
+    DWORD any = cam | cam2 | body | snd;
+    struct { const char* name; unsigned __int64 v; } cand[] = {
+        { "default",               0 },
+        { "camera",                cam },
+        { "camera2",               cam2 },
+        { "body",                  body },
+        { "sound",                 snd },
+        { "camera|body|sound",     any },
+        { "camera (high)",         (unsigned __int64)cam  << 32 },
+        { "body (high)",           (unsigned __int64)body << 32 },
+        { "sound (high)",          (unsigned __int64)snd  << 32 },
+        { "all (both halves)",     ((unsigned __int64)any << 32) | any },
+        { "sound low|camera high", ((unsigned __int64)cam << 32) | snd },
+        { "camera low|sound high", ((unsigned __int64)snd << 32) | cam },
+        { "0xFFFFFFFF low",        0xFFFFFFFFui64 },
+        { "0xFFFFFFFF high",       0xFFFFFFFF00000000ui64 },
+    };
     const float z = floorZ + 1.1f;
-    int bestBit = -1, bestHits = 0; float bestAvg = 1e30f;
-    int defHits = 0;
-    for (int b = -1; b < 64; b++) {                 /* -1 = ctor default */
-        g_rayType = (b < 0) ? 0 : (1ui64 << b);
+    int best = -1, bestHits = 0, defHits = 0; float bestAvg = 1e30f, bestNear = 0;
+    for (int c = 0; c < (int)(sizeof(cand) / sizeof(cand[0])); c++) {
+        if (c > 0 && cand[c].v == 0) continue;          /* mask not available */
+        g_rayType = cand[c].v;
         int hits = 0; float sum = 0, mn = 1e30f;
         for (int k = 0; k < 36; k++) {
             float a = k * (6.2831853f / 36), p[3];
@@ -800,20 +838,21 @@ static void SurveyRayTypes28(float ox, float oy, float floorZ) {
                 hits++; sum += d; if (d < mn) mn = d;
             }
         }
-        if (b < 0) defHits = hits;
-        if (hits > 0)
-            ShimLog("  raytype survey: %s%2d -> %2d/36 hits, nearest %.2f m, avg %.2f m",
-                    b < 0 ? "default" : "bit ", b < 0 ? 0 : b, hits, mn, sum / hits);
-        if (b >= 0 && (hits > bestHits || (hits == bestHits && hits > 0 && sum / hits < bestAvg))) {
-            bestBit = b; bestHits = hits; bestAvg = hits ? sum / hits : 1e30f;
+        if (c == 0) defHits = hits;
+        if (hits) ShimLog("  raytype survey: %-22s 0x%016I64X -> %2d/36 hits, nearest %.2f m, avg %.2f m",
+                          cand[c].name, cand[c].v, hits, mn, sum / hits);
+        else      ShimLog("  raytype survey: %-22s 0x%016I64X -> no hits", cand[c].name, cand[c].v);
+        if (c > 0 && (hits > bestHits || (hits == bestHits && hits > 0 && sum / hits < bestAvg))) {
+            best = c; bestHits = hits; bestAvg = hits ? sum / hits : 1e30f; bestNear = mn;
         }
     }
     g_rayType = 0;
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-    if (bestBit >= 0 && bestHits > defHits) g_mapType = 1ui64 << bestBit;
-    ShimLog("  raytype survey done in %.0f ms: default hits %d/36; best bit %d (%d/36) -> walls/objects use %s",
-            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, defHits, bestBit, bestHits,
-            g_mapType ? "that bit" : "the default (nothing better found)");
+    if (best > 0 && bestHits > defHits) g_mapType = cand[best].v;
+    ShimLog("  raytype survey done in %.0f ms: default %d/36; best \"%s\" %d/36 (nearest %.2f m) -> walls/objects use %s",
+            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, defHits,
+            best > 0 ? cand[best].name : "-", bestHits, bestNear,
+            g_mapType ? "it" : "the default (nothing better found)");
 }
 
 /* Raycast the area around the blast and fill g_boxes28 (local frame relative
