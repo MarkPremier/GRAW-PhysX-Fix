@@ -154,7 +154,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
  * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
  * drawn at the REAL ground under them, found by an engine raycast (cached
  * per particle, budgeted per frame). Physics is unchanged; render only. */
-#define F28_GROUND_SNAP      1
+#define F28_GROUND_SNAP      0   /* v48h OFF: the plane is at street level now (would re-draw debris on balconies) */
 #define F28_SNAP_HEIGHT      0.12f   /* "landed" = within this of the plane        */
 #define F28_SNAP_MAX         0.75f   /* only correct differences up to this (m)    */
 #define F28_SNAP_REQUERY     0.30f   /* re-raycast after moving this far (m)        */
@@ -307,6 +307,8 @@ typedef struct Burst28 {
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
     int         mLow28, mHigh28;        /* v48g: missed cells recovered by the low / high retry */
+    float       rayBot28;               /* v48h: downward rays end here (the plane is o28z) */
+    int         planeLow28;             /* v48h: ring rays that found ground below the floor */
     double      mMs28, mMaxMs28, mSyncMs28;
     /* v47l */
     int         mSyncCells28;
@@ -1095,7 +1097,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
-#define F28_MISS_HIGH       40.0f    /* v48g: a missed cell is retried from this far higher (roofs) */
+#define F28_PLANE_BELOW      0.03f   /* v48h: 2.8 plane this far under the lowest ground nearby */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
 #define F28_SLOPE_MIN_NZ     0.5f    /* ...up to 60 deg (steeper = a step/column)  */
@@ -1375,7 +1377,7 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
     float p1[3], n1[3];
     int rays = 1;
     g_cell28 = idx;
-    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) {
+    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, p1, n1)) {
         /* v48g: a miss left a HOLE the debris fell through (v48f log: 33-36 of 238 cells
          * for street-level blasts, whose rays start only F28_MAP_UP above the street --
          * inside buildings / thick overhead structures, which report nothing). Retry:
@@ -1387,13 +1389,13 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
         if (GrawRaySeg(wx, wy, f->mFloor28 + 1.0f, wx, wy, f->mFloor28 - 3.0f, p1, n1)) {
             f->mLow28++;
         } else {
-            rays++;
-            if (GrawRaySeg(wx, wy, f->mTop28 + F28_MISS_HIGH, wx, wy, f->o28z, p1, n1)) {
-                f->mHigh28++;
-            } else {
-                f->mMiss28++;                            /* nothing anywhere: fill */
-                p1[0] = wx; p1[1] = wy; p1[2] = f->mFloor28; n1[0] = 0.0f; n1[1] = 0.0f; n1[2] = 1.0f;
-            }
+            /* v48h: NOT a ray from far above -- in v48g that found overhead structures
+             * (29-46 cells a blast) whose space the game's rays treat as solid down to
+             * the street, and built tall columns there: the band debris fell through.
+             * The game's own chunks land there, so there IS a floor: put it at the
+             * blast's floor height. */
+            f->mMiss28++;
+            p1[0] = wx; p1[1] = wy; p1[2] = f->mFloor28; n1[0] = 0.0f; n1[1] = 0.0f; n1[2] = 1.0f;
         }
         f->cellTop28[idx] = p1[2];
     } else {
@@ -1411,12 +1413,12 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
         float p2[3], n2[3], under = 0.0f, nextZ = 0.0f, nn[3] = { 0, 0, 1 };
         int haveUnder = 0, haveNext = 0;
         rays++;
-        if (!GrawRaySeg(wx, wy, top - 0.05f, wx, wy, f->o28z, p2, n2)) break;      /* nothing below */
+        if (!GrawRaySeg(wx, wy, top - 0.05f, wx, wy, f->rayBot28, p2, n2)) break;      /* nothing below */
         if (n2[2] < -0.3f) {                         /* this layer's underside, from inside */
             under = p2[2]; haveUnder = 1;
             float p3[3], n3[3];
             rays++;
-            if (GrawRaySeg(wx, wy, under - 0.05f, wx, wy, f->o28z, p3, n3) && n3[2] > 0.3f) {
+            if (GrawRaySeg(wx, wy, under - 0.05f, wx, wy, f->rayBot28, p3, n3) && n3[2] > 0.3f) {
                 nextZ = p3[2]; nn[0] = n3[0]; nn[1] = n3[1]; nn[2] = n3[2]; haveNext = 1;
             }
         } else if (n2[2] > 0.3f) {                   /* the next surface down */
@@ -1646,7 +1648,7 @@ static void MapBeginCells28(Burst28* f, float bx, float bz, float r) {
             {   /* diag: does the game's ground mask see the same first surface? */
                 float gp[3], gq[3], wx = f->o28x + c->dx, wy = f->o28y + c->dy;
                 g_slotMask = F28_GROUND_SLOT;
-                int gh = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, gp, gq);
+                int gh = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, gp, gq);
                 g_slotMask = 0;
                 f->mRays28++; f->gmCells28++;
                 if (f->cellHas28[i] == 1) {
@@ -1690,10 +1692,10 @@ static void MapStep28(Burst28* f, int budget) {
     if (f->mWall28 >= nW && f->mCell28 >= g_nCells28) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
-                "%d cells (first ray missed: %d found the street lower down, %d found a roof, %d filled at floor height): "
+                "%d cells (first ray missed: %d found the street lower down, %d filled at floor height%s): "
                 "%d columns, %d slopes, %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
-                f->mMaxMs28, f->mRays28, g_nCells28, f->mLow28, f->mHigh28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28,
+                f->mMaxMs28, f->mRays28, g_nCells28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28, f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -1714,7 +1716,7 @@ static void RecheckStep28(Burst28* f, int budget) {
         if (f->cellHas28[i] != 1) continue;
         if (c->dx * c->dx + c->dy * c->dy > F28_RECHECK_R * F28_RECHECK_R) continue;
         float wx = f->o28x + c->dx, wy = f->o28y + c->dy, p[3], n[3];
-        int hit = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p, n);
+        int hit = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, p, n);
         budget--; f->rcRays28++;
         if (hit && p[2] >= f->cellTop28[i] - 0.1f) continue;          /* unchanged (or higher) */
         /* something that was there has moved: rebuild this cell */
@@ -1908,7 +1910,22 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     BuildCellOrder28();
     /* local frame: origin at the blast X,Y; local y=0 is the 2.8 ground plane,
      * a safety net F28_MAP_DOWN below the floor (mapped boxes are the real ground) */
-    f->o28x = em->ox; f->o28y = em->oy; f->o28z = floorZ - F28_MAP_DOWN;
+    f->o28x = em->ox; f->o28y = em->oy;
+    f->rayBot28 = floorZ - F28_MAP_DOWN;
+    {   /* v48h: the plane (local y=0) was a safety net 12 m down, so debris over any spot
+         * the scan got wrong fell out of sight. It now sits just under the lowest ground
+         * found by 16 rays 4.5 m / 9 m out (the street below a roof or balcony blast). */
+        float lowZ = floorZ, top = (em->oz > floorZ ? em->oz : floorZ) + F28_MAP_UP;
+        int nLow = 0;
+        for (int i = 0; i < 16; i++) {
+            float a = i * (6.2831853f / 8.0f) + (i >= 8 ? 0.3927f : 0.0f), r = i < 8 ? 4.5f : 9.0f;
+            float p[3], n[3];
+            if (GrawRaySeg(em->ox + cosf(a) * r, em->oy + sinf(a) * r, top, em->ox + cosf(a) * r, em->oy + sinf(a) * r,
+                           f->rayBot28, p, n) && n[2] > 0.5f && p[2] < lowZ) { lowZ = p[2]; nLow++; }
+        }
+        f->o28z = lowZ - F28_PLANE_BELOW;
+        f->planeLow28 = nLow;
+    }
     f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
     f->srcX28 = em->ox; f->srcY28 = em->oy;
     f->srcZ28 = em->oz > floorZ + 0.05f ? em->oz : floorZ + 0.05f;   /* not under the ground */
@@ -2112,6 +2129,8 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     if (mc)
         ShimLog("  fluid[%d] burst %d: REUSED the scan of burst %d (%.2f m away): %d boxes replayed",
                 f->fidx, f->bidx, f->cacheFrom28, sqrtf(f->covX28 * f->covX28 + f->covY28 * f->covY28), f->mBoxes28);
+    ShimLog("  fluid[%d] burst %d: safety plane at %.2f (floor %.2f; %d of 16 ring rays found lower ground)",
+            f->fidx, f->bidx, f->o28z, floorZ, f->planeLow28);
     ShimLog("  fluid[%d] burst %d: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
             "spawn push=(%.2f,%.2f), nearest wall %.2f m%s, %d wall heights; the rest maps at %d rays/frame",
             f->fidx, f->bidx, f->mSyncMs28, f->mRays28, f->mSyncCells28, g_nCells28, f->mSurf28,
@@ -3003,7 +3022,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48g-red for GRAW (scan holes filled, curves run forwards, impact-point draw, RED test tint) ===");
+        ShimLog("=== PhysX Shim v48h-red for GRAW (holes filled at floor height, safety plane at street level, curves forwards, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
