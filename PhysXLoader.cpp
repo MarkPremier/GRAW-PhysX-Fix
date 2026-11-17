@@ -86,7 +86,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
  * Renderer multiplies buffer positions x100; the game scales its own
  * authored velocities x0.01 into fluid space. velMag 540 = 5.4 m/s;
  * gravity is plain 9.8 m/s^2. */
-#define SPEED_SCALE         0.017f  /* x desc speed: 600 -> ~10 m/s (v48: matches PPU footage, 2-3 m high, 8-10 m out) */
+#define SPEED_SCALE         0.01f   /* x desc speed: 600 -> ~6 m/s (v48b: user prefers the shorter throw over the PPU footage) */
 #define LIFETIME_SCALE      0.7f
 #define LIFETIME_BONUS      0.0f    /* extra seconds added to every particle's life (v39: none) */
 #define WORLD_GRAVITY       9.8f    /* m/s^2 along -Z (world is Z-up) */
@@ -977,7 +977,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
  *   compartment @0x50, type @0x54 (1 = shape list), shapes NxArray @0x58.
  *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
 #define F28_WALLS            1
-#define F28_MAP_RADIUS      10.0f    /* map this far around the blast (m)          */
+#define F28_MAP_RADIUS       7.0f    /* map this far around the blast (m)          */
 #define F28_MAP_CELL         0.5f    /* fine grid spacing near the blast (m)       */
 #define F28_MAP_FINE_R       3.0f    /* beyond this, 1 m cells (2x2 fine) -- half the boxes (probe9) */
 #define F28_MAP_UP           6.0f    /* downward rays start this far above blast (balconies up to ~6 m) */
@@ -987,7 +987,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_BANDS       4       /* heights 0.3/1.1/2.0/3.0 m, each +-0.5 m -> walls to 3.5 m */
 #define F28_WALL_BANDS_MAX   7       /* + blast height -1/0/+1 m for blasts high on a wall (v47i) */
 #define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
-#define F28_WALL_RANGE      11.0f
+#define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
@@ -2768,7 +2768,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48 for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1500 debris, PPU-like throw, per-surface colour, 9 cm) ===");
+        ShimLog("=== PhysX Shim v48b for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1500 debris, 6 m/s throw, per-surface colour, 9 cm) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
