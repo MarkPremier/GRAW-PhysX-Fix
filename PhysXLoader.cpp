@@ -119,7 +119,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
-#define PARTICLE_SIZE_SCALE   1.5f   /* 1.0 = the game's authored size (~9 cm sprites) */
+#define PARTICLE_SIZE_SCALE   1.0f   /* 1.0 = the game's authored size (9 cm sprites; v47o back to authentic) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -2716,7 +2716,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47n for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1000 debris, blackish-brown, 1.5x size) ===");
+        ShimLog("=== PhysX Shim v47o for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1000 debris, blackish-brown, authentic 9 cm size) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
