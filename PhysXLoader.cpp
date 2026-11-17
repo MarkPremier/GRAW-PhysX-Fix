@@ -86,12 +86,12 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
  * Renderer multiplies buffer positions x100; the game scales its own
  * authored velocities x0.01 into fluid space. velMag 540 = 5.4 m/s;
  * gravity is plain 9.8 m/s^2. */
-#define SPEED_SCALE         0.01f   /* x desc speed -> ~5.4 m/s (half of prior throw) */
+#define SPEED_SCALE         0.017f  /* x desc speed: 600 -> ~10 m/s (v48: matches PPU footage, 2-3 m high, 8-10 m out) */
 #define LIFETIME_SCALE      0.7f
 #define LIFETIME_BONUS      0.0f    /* extra seconds added to every particle's life (v39: none) */
 #define WORLD_GRAVITY       9.8f    /* m/s^2 along -Z (world is Z-up) */
 #define HORIZONTAL_SPREAD   1.8f
-#define BURST_COUNT         1000    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
+#define BURST_COUNT         1500    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
 
 /* Per-particle world COLLISION (bounce/cascade down stairs & ledges).
  * Each moving particle sweeps an engine raycast along its path per frame;
@@ -112,7 +112,8 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
  * the real base color; set OVERRIDE to force a specific RGB if the base is
  * bad (white/black). D3DCOLOR is 0xAARRGGBB; alpha byte is preserved. */
 #define COLOR_OVERRIDE_ENABLE 1            /* base color rs+0x3C is white, so override */
-#define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
+#define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB): fallback when the effect has no usable colour */
+#define COLOR_FROM_EFFECT     1            /* v48: hold each effect's own birth colour (per surface material) */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
 #define DIAG_TINT_RED         0   /* OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
@@ -622,6 +623,34 @@ typedef void (__fastcall *PFN_Render)(void* rs, void* edx, void* FE);
 static PFN_Render g_realRender = NULL;   /* -> trampoline (resumes at target+6) */
 static int g_renderColorLogged = 0;
 
+/* v48: the effect's colour curve vt[0x44/4] is __thiscall eval(const float* t, float* rgb)
+ * (RE'd at 0x627096: rgb floats 0..255, ftol'd into the low 24 bits). t comes from the
+ * sampler 0x619DC0 = (B - age) / B, so t = 1 is the particle's BIRTH colour. Each surface
+ * material uses its own effect (dark specks on concrete, tan on sand), so holding the
+ * birth colour keeps the per-material colour without the end-of-life lightening. */
+typedef void (__fastcall *PFN_CurveEval)(void* curve, void* edx, const float* t, float* rgb);
+#define MAX_COLOR_LOG 12
+static DWORD g_colorSeen[MAX_COLOR_LOG]; static int g_nColorSeen = 0;
+
+static int StartColor(void* curve, DWORD* outRGB, DWORD* outEnd) {
+    float t1 = 1.0f, t0 = 0.0f, c1[3] = { -1, -1, -1 }, c0[3] = { -1, -1, -1 };
+    __try {
+        PFN_CurveEval ev = (PFN_CurveEval)((*(void***)curve)[0x44 / 4]);
+        ev(curve, NULL, &t1, c1);
+        ev(curve, NULL, &t0, c0);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    DWORD rgb = 0, end = 0;
+    for (int i = 0; i < 3; i++) {
+        float v = c1[i], e = c0[i];
+        if (!(v >= -1.0f && v <= 1000.0f)) return 0;               /* NaN / garbage */
+        if (v < 0.0f) v = 0.0f; if (v > 255.0f) v = 255.0f;
+        if (!(e >= 0.0f)) e = 0.0f; if (e > 255.0f) e = 255.0f;
+        rgb = (rgb << 8) | (DWORD)v; end = (end << 8) | (DWORD)e;
+    }
+    *outRGB = rgb; *outEnd = end;
+    return 1;
+}
+
 static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
     int ours = 0, sized = 0;
     DWORD* pCurve = NULL; DWORD* pRGB = NULL;
@@ -644,12 +673,35 @@ static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
                         sRGB, sW, sH, *(DWORD*)((char*)rs + 0x50) ? "yes" : "no",
                         PARTICLE_SIZE_SCALE);
             }
-            *pCurve = 0;                            /* -> constant-color branch */
 #if DIAG_TINT_RED
             *pRGB = (sRGB & 0xFF000000) | 0x00FF0000;
-#elif COLOR_OVERRIDE_ENABLE
-            *pRGB = (sRGB & 0xFF000000) | (COLOR_OVERRIDE_RGB & 0x00FFFFFF);
+#else
+            {
+                DWORD rgb = COLOR_OVERRIDE_RGB & 0x00FFFFFF, endRGB = 0;
+                int from = 0;
+#if COLOR_FROM_EFFECT
+                if (sCurve && StartColor((void*)sCurve, &rgb, &endRGB)) {
+                    from = 1;
+                    /* a white/near-white start is an untinted curve: use the fallback */
+                    if (((rgb >> 16) & 0xFF) >= 235 && ((rgb >> 8) & 0xFF) >= 235 && (rgb & 0xFF) >= 235) {
+                        rgb = COLOR_OVERRIDE_RGB & 0x00FFFFFF; from = 2;
+                    }
+                }
 #endif
+                int seen = 0;
+                for (int i = 0; i < g_nColorSeen; i++) if (g_colorSeen[i] == (sCurve ^ rgb)) seen = 1;
+                if (!seen && g_nColorSeen < MAX_COLOR_LOG) {
+                    g_colorSeen[g_nColorSeen++] = sCurve ^ rgb;
+                    ShimLog("render: debris effect colour curve 0x%08X (input mode %d): birth 0x%06X, "
+                            "end of life 0x%06X -> using 0x%06X (%s)",
+                            sCurve, sCurve ? *(int*)((char*)rs + 0x6C) : -1, rgb, endRGB, rgb,
+                            from == 1 ? "the effect's own start colour" :
+                            from == 2 ? "start is white, fallback colour" : "no curve, fallback colour");
+                }
+                *pRGB = (sRGB & 0xFF000000) | rgb;
+            }
+#endif
+            *pCurve = 0;                            /* -> constant-color branch */
             /* only scale sane float sizes, so a wrong guess can't blow up */
             if (sW > 0.0f && sW < 1000.0f && sH > 0.0f && sH < 1000.0f) {
                 *pW = sW * PARTICLE_SIZE_SCALE;
@@ -925,7 +977,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
  *   compartment @0x50, type @0x54 (1 = shape list), shapes NxArray @0x58.
  *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
 #define F28_WALLS            1
-#define F28_MAP_RADIUS       7.0f    /* map this far around the blast (m)          */
+#define F28_MAP_RADIUS      10.0f    /* map this far around the blast (m)          */
 #define F28_MAP_CELL         0.5f    /* fine grid spacing near the blast (m)       */
 #define F28_MAP_FINE_R       3.0f    /* beyond this, 1 m cells (2x2 fine) -- half the boxes (probe9) */
 #define F28_MAP_UP           6.0f    /* downward rays start this far above blast (balconies up to ~6 m) */
@@ -935,7 +987,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_BANDS       4       /* heights 0.3/1.1/2.0/3.0 m, each +-0.5 m -> walls to 3.5 m */
 #define F28_WALL_BANDS_MAX   7       /* + blast height -1/0/+1 m for blasts high on a wall (v47i) */
 #define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
-#define F28_WALL_RANGE       8.0f
+#define F28_WALL_RANGE      11.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
@@ -2716,7 +2768,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47o for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1000 debris, blackish-brown, authentic 9 cm size) ===");
+        ShimLog("=== PhysX Shim v48 for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1500 debris, PPU-like throw, per-surface colour, 9 cm) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
