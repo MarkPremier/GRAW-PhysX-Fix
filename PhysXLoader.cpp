@@ -169,10 +169,12 @@ static volatile LONG        g_sceneVtblPatched  = 0;
 
 /* ── Logging ─────────────────────────────────────────────────────── */
 
+static SRWLOCK g_logLock = SRWLOCK_INIT;   /* v48c: the 2.8 release worker logs too */
 static void ShimLog(const char* fmt, ...) {
     if (!g_logFile) return;
     va_list ap;
     va_start(ap, fmt);
+    AcquireSRWLockExclusive(&g_logLock);
     SYSTEMTIME st;
     GetLocalTime(&st);
     fprintf(g_logFile, "[%02d:%02d:%02d.%03d] ",
@@ -180,6 +182,7 @@ static void ShimLog(const char* fmt, ...) {
     vfprintf(g_logFile, fmt, ap);
     fprintf(g_logFile, "\n");
     fflush(g_logFile);
+    ReleaseSRWLockExclusive(&g_logLock);
     va_end(ap);
 }
 
@@ -856,6 +859,30 @@ static int     g28State = 0;    /* 0 untried, 1 ready, -1 unavailable */
 
 /* Load PhysX 2.8.3 alongside GRAW's 2.3.3 core. Called lazily from the game
  * thread (never from DllMain). */
+/* v48c (probe14/15): the end-of-burst clean-up (fluid release ~1.9 ms, empty scene
+ * ~1.4 ms) runs on a worker thread. PhysX 2.8 lets threads use DIFFERENT scenes at
+ * once, but refuses SDK-level calls (create/releaseScene: "WriteLock is still
+ * acquired") while any scene is busy on another thread. So the worker only releases
+ * the fluid and box actors (holding g28SdkLock, which createScene also takes), and
+ * the empty scene goes into a pool for the next blast instead of being released. */
+#define F28_POOL_MAX   32
+#define F28_RELQ       64
+static CRITICAL_SECTION g28SdkLock, g28PoolLock;
+static void*  g28Pool[F28_POOL_MAX];  static int g28nPool = 0;
+static void*  g28Orphan[F28_POOL_MAX]; static int g28nOrphan = 0;   /* pool full: main releases */
+static struct Burst28* volatile g28Q[F28_RELQ];
+static volatile LONG g28Qh = 0, g28Qt = 0;
+static HANDLE g28Worker = NULL, g28Evt = NULL;
+static volatile LONG g28Created = 0, g28Reused = 0, g28Cleaned = 0;
+static DWORD WINAPI Release28Worker(void*);
+static void Scene28Desc(BYTE* sd) {           /* every burst scene is identical (so they pool) */
+    ZeroMemory(sd, 0xA4);
+    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
+    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
+    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
+    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
+    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
+}
 static BOOL Init28() {
     if (g28State) return g28State > 0;
     g28State = -1;
@@ -887,6 +914,20 @@ static BOOL Init28() {
     ShimLog("PhysX 2.8.3 loaded at 0x%08X (2.3.3 core at 0x%08X), SDK 0x%08X -- real CPU fluids ON",
             (DWORD)g28Core, (DWORD)g_hPhysXCore, (DWORD)g28Sdk);
     g28State = 1;
+    InitializeCriticalSection(&g28SdkLock); InitializeCriticalSection(&g28PoolLock);
+    g28Evt = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g28Worker = g28Evt ? CreateThread(NULL, 0, Release28Worker, NULL, 0, NULL) : NULL;
+    if (g28Worker) SetThreadPriority(g28Worker, THREAD_PRIORITY_BELOW_NORMAL);
+    {   /* pre-warm the pool: the first blasts never wait on the worker for createScene */
+        BYTE sd[0xA4];
+        for (int i = 0; i < 3; i++) {
+            Scene28Desc(sd);
+            void* sc = NULL;
+            __try { sc = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); } __except(EXCEPTION_EXECUTE_HANDLER) { sc = NULL; }
+            if (sc) g28Pool[g28nPool++] = sc;
+        }
+    }
+    ShimLog("PhysX 2.8.3: clean-up worker %s, scene pool up to %d", g28Worker ? "started" : "FAILED (staged release on the game thread)", F28_POOL_MAX);
     return TRUE;
 }
 
@@ -941,6 +982,7 @@ static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHit
 }
 
 static void Free28(Burst28* f) {
+    if (f->fluid28 || f->scene28) EnterCriticalSection(&g28SdkLock);
     __try {
         if (f->fluid28 && f->scene28)
             ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
@@ -949,6 +991,7 @@ static void Free28(Burst28* f) {
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  PhysX 2.8.3: exception releasing fluid/scene");
     }
+    if (f->fluid28 || f->scene28) LeaveCriticalSection(&g28SdkLock);
     f->fluid28 = NULL; f->scene28 = NULL;
     void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
     for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
@@ -1683,6 +1726,74 @@ static int StepRelease28(Burst28* f) {
     return done;
 }
 
+/* v48c: background clean-up of a finished burst (see g28SdkLock). */
+static DWORD WINAPI Release28Worker(void*) {
+    for (;;) {
+        WaitForSingleObject(g28Evt, 100);
+        while (g28Qh != g28Qt) {
+            Burst28* f = g28Q[g28Qh % F28_RELQ];
+            LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+            int ok = 1, nAct = 0;
+            EnterCriticalSection(&g28SdkLock);
+            __try {
+                if (f->fluid28) ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
+                f->fluid28 = NULL;
+                for (int i = 0; i < f->nRec28; i++) {
+                    void* a = f->rec28[i].actor;
+                    if (a) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); nAct++; }
+                    f->rec28[i].actor = NULL;
+                }
+            } __except(EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+            LeaveCriticalSection(&g28SdkLock);
+            void* scene = f->scene28; f->scene28 = NULL; f->fluid28 = NULL;
+            Free28(f);                                       /* buffers only now */
+            EnterCriticalSection(&g28PoolLock);
+            const char* where = "pooled";
+            if (ok && g28nPool < F28_POOL_MAX) g28Pool[g28nPool++] = scene;
+            else if (g28nOrphan < F28_POOL_MAX) { g28Orphan[g28nOrphan++] = scene; where = ok ? "pool full" : "after an EXCEPTION"; }
+            else where = "LEAKED (pool and orphan list full)";
+            LeaveCriticalSection(&g28PoolLock);
+            QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+            LONG n = InterlockedIncrement(&g28Cleaned);
+            if (n <= 5 || strcmp(where, "pooled") != 0)
+                ShimLog("  fluid[%d] burst %d: cleaned up in the background: fluid + %d boxes in %.2f ms, scene %s",
+                        f->fidx, f->bidx, nAct, (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, where);
+            HeapFree(GetProcessHeap(), 0, f);
+            InterlockedIncrement(&g28Qh);
+        }
+    }
+#pragma warning(suppress: 4702)
+    return 0;
+}
+
+/* Game thread: hand a finished burst to the worker. 0 = queue full / no worker. */
+static int Handoff28(Burst28* f) {
+    if (!g28Worker || g28Qt - g28Qh >= F28_RELQ - 1 || !f->scene28) return 0;
+    g28Q[g28Qt % F28_RELQ] = f;
+    InterlockedIncrement(&g28Qt);
+    SetEvent(g28Evt);
+    return 1;
+}
+
+/* Game thread: a scene from the pool, else a new one. */
+static void* GetScene28(const void* sd, int* reused) {
+    void* sc = NULL, *orphan = NULL;
+    EnterCriticalSection(&g28PoolLock);
+    if (g28nPool) sc = g28Pool[--g28nPool];
+    if (g28nOrphan) orphan = g28Orphan[--g28nOrphan];
+    LeaveCriticalSection(&g28PoolLock);
+    *reused = sc != NULL;
+    if (sc && !orphan) { InterlockedIncrement(&g28Reused); return sc; }
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        if (orphan) ((PFN28_Release)VT28(g28Sdk, 5))(g28Sdk, NULL, orphan);   /* rare: pool overflow */
+        if (!sc) sc = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { if (!*reused) sc = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    if (sc) InterlockedIncrement(*reused ? &g28Reused : &g28Created);
+    return sc;
+}
+
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
 static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     fl->tried28 = 1;
@@ -1739,14 +1850,9 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     }
 
     /* the scene first: the up-front mapping puts its boxes straight into it */
-    BYTE sd[0xA4]; ZeroMemory(sd, sizeof(sd));
-    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
-    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
-    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
-    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
-    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
-    __try { f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { f->scene28 = NULL; }
+    BYTE sd[0xA4]; Scene28Desc(sd);
+    int sceneReused = 0;
+    f->scene28 = GetScene28(sd, &sceneReused);              /* v48c: pooled scenes */
     if (!f->scene28) {
         ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED", f->fidx);
         HeapFree(GetProcessHeap(), 0, ipos); HeapFree(GetProcessHeap(), 0, ivel);
@@ -2017,10 +2123,14 @@ static void Tick28(DummyFluid* fl, float dt) {
     unsigned live = 0;
     for (int i = 0; i < fl->nB28; i++) TickBurst28(fl, fl->b28[i], dt, &live);
     for (int i = 0; i < fl->nB28; ) {             /* finished bursts: staged release (v47l) */
-        if (fl->b28[i]->dead28 && StepRelease28(fl->b28[i])) {
-            HeapFree(GetProcessHeap(), 0, fl->b28[i]);
-            fl->b28[i] = fl->b28[--fl->nB28]; fl->b28[fl->nB28] = NULL;
-        } else i++;
+        Burst28* b = fl->b28[i];
+        int gone = 0;
+        if (b->dead28) {                          /* v48c: the worker cleans it up (and frees it) */
+            if (!b->relFrames28 && Handoff28(b)) gone = 1;
+            else if (StepRelease28(b)) { HeapFree(GetProcessHeap(), 0, b); gone = 1; }
+        }
+        if (gone) { fl->b28[i] = fl->b28[--fl->nB28]; fl->b28[fl->nB28] = NULL; }
+        else i++;
     }
     if (fl->numOut) __try { *fl->numOut = live; } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -2768,7 +2878,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48b for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1500 debris, 6 m/s throw, per-surface colour, 9 cm) ===");
+        ShimLog("=== PhysX Shim v48d for GRAW (v48b scan + background clean-up / scene pool, 1500 debris, 6 m/s throw, per-surface colour, 9 cm) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
