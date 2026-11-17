@@ -115,7 +115,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_OVERRIDE_RGB    0x00201810   /* blackish brown (0xRRGGBB); tints the sprite */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
-#define DIAG_TINT_RED         1   /* ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
+#define DIAG_TINT_RED         0   /* OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
@@ -2716,7 +2716,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47m-red for GRAW (ignore the blast's flying chunks when mapping, scan reuse, slopes slide, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47n for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1000 debris, blackish-brown, 1.5x size) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
