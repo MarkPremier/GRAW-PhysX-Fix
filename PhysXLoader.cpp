@@ -308,6 +308,7 @@ typedef struct Burst28 {
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
     int         mLow28, mHigh28;        /* v48g: missed cells recovered by the low / high retry */
     float       rayBot28;               /* v48h: downward rays end here (the plane is o28z) */
+    int         mSplit28;               /* v48i: object cells scanned at half size */
     int         planeLow28;             /* v48h: ring rays that found ground below the floor */
     double      mMs28, mMaxMs28, mSyncMs28;
     /* v47l */
@@ -1098,6 +1099,15 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
 #define F28_PLANE_BELOW      0.03f   /* v48h: 2.8 plane this far under the lowest ground nearby */
+/* v48i: objects (car, crate: top F28_OBJ_MIN..F28_OBJ_MAX above the floor, within
+ * F28_OBJ_R of the blast) are scanned at half the cell size, so their boxes follow the
+ * body instead of sticking out past a sloped bonnet; raised columns and wall boxes are
+ * kinematic (dynamic collision params, adhesion F28_SLOPE_ADHESION) so debris slides
+ * down their sides instead of sticking to them in mid-air. */
+#define F28_OBJ_MIN          0.30f
+#define F28_OBJ_MAX          3.00f
+#define F28_OBJ_R            6.0f
+#define F28_RAISED_KINEMATIC 1
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
 #define F28_SLOPE_MIN_NZ     0.5f    /* ...up to 60 deg (steeper = a step/column)  */
@@ -1308,6 +1318,7 @@ static void InitBody28() {
 }
 
 /* One box actor in this burst's scene (local Y-up frame); kind = g_kind28. */
+static int g_raised28 = 0;   /* v48i: the column being added stands above the floor (an object) */
 static int AddBox28(Burst28* f, const float c[3], const float h[3], const float* rot) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
     Box28Desc* s = &g_box28;
@@ -1325,7 +1336,9 @@ static int AddBox28(Burst28* f, const float c[3], const float h[3], const float*
     U28(ad, 0x54) = 1;                                                /* shape-list desc */
     U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[1]; U28(ad, 0x60) = (DWORD)&shapes[1];
 #if F28_SLOPE_KINEMATIC
-    if (g_kind28 == 1) { InitBody28(); U28(ad, 0x30) = (DWORD)g_body28; }
+    if (g_kind28 == 1 || (F28_RAISED_KINEMATIC && (g_kind28 == 3 || (g_kind28 == 0 && g_raised28)))) {
+        InitBody28(); U28(ad, 0x30) = (DWORD)g_body28;
+    }
 #endif
     void* a = NULL;
     __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
@@ -1372,7 +1385,11 @@ static int SlopeFrame28(const float gn[3], float cell, float rot[9], float u[3],
 
 /* Map one grid cell centred (dx,dy) from the blast, `cell` metres wide.
  * Returns rays used. */
+static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int allowSplit);
 static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
+    return MapCellOne28(f, dx, dy, cell, idx, 1);
+}
+static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int allowSplit) {
     const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
     int rays = 1;
@@ -1400,6 +1417,18 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
         f->cellTop28[idx] = p1[2];
     } else {
         f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
+        /* v48i: an object (car, crate...) near the blast: four half-size cells instead */
+        const float rise = p1[2] - f->mFloor28;
+        if (allowSplit && rise > F28_OBJ_MIN && rise < F28_OBJ_MAX && dx * dx + dy * dy < F28_OBJ_R * F28_OBJ_R) {
+            const BYTE has = f->cellHas28[idx]; const float topSave = f->cellTop28[idx];
+            const float q = cell * 0.25f;
+            for (int k = 0; k < 4; k++)
+                rays += MapCellOne28(f, dx + ((k & 1) ? q : -q), dy + ((k & 2) ? q : -q), cell * 0.5f, idx, 0);
+            f->cellHas28[idx] = has; f->cellTop28[idx] = topSave;   /* recheck keeps the centre ray */
+            f->mSplit28++;
+            g_cell28 = -1;
+            return rays;
+        }
     }
     float gz = p1[2], gn[3] = { n1[0], n1[1], n1[2] };
     /* v47k: walk down through STACKED layers (roof, a block hanging under it,
@@ -1461,12 +1490,14 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
         }
     }
     float topL = colTop - f->o28z;
+    g_raised28 = colTop > f->mFloor28 + F28_OBJ_MIN;       /* v48i: kinematic (slides) */
     if (topL > 0.03f) {
         float c[3] = { dx, (topL - 0.5f) * 0.5f, dy };
         float h[3] = { cell * 0.5f, (topL + 0.5f) * 0.5f, cell * 0.5f };
         g_kind28 = 0; AddBox28(f, c, h, NULL);
         f->mCols28++;
     }
+    g_raised28 = 0;
     g_cell28 = -1;
     return rays;
 }
@@ -1594,7 +1625,10 @@ static void CacheReplay28(Burst28* f, MapCache28* c) {
     for (int i = 0; i < c->n; i++) {
         const SBox28* b = &c->box[i];
         float cc[3] = { b->c[0] + sx, b->c[1] + sy, b->c[2] + sz };
-        g_kind28 = b->kind; AddBox28(f, cc, b->h, b->r);
+        g_kind28 = b->kind;
+        g_raised28 = b->kind == 0 && cc[1] + b->h[1] + f->o28z > f->mFloor28 + F28_OBJ_MIN;   /* v48i */
+        AddBox28(f, cc, b->h, b->r);
+        g_raised28 = 0;
         if (b->kind == 0) f->mCols28++; else if (b->kind == 1) f->mSlopes28++;
         else if (b->kind == 2) f->mOver28++; else f->mWalls28++;
     }
@@ -1692,10 +1726,10 @@ static void MapStep28(Burst28* f, int budget) {
     if (f->mWall28 >= nW && f->mCell28 >= g_nCells28) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
-                "%d cells (first ray missed: %d found the street lower down, %d filled at floor height%s): "
+                "%d cells (%d objects scanned finer; first ray missed: %d found the street lower down, %d filled at floor height%s): "
                 "%d columns, %d slopes, %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
-                f->mMaxMs28, f->mRays28, g_nCells28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28, f->mOver28,
+                f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28, f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -3022,7 +3056,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48h-red for GRAW (holes filled at floor height, safety plane at street level, curves forwards, RED test tint) ===");
+        ShimLog("=== PhysX Shim v48i-red for GRAW (objects scanned finer, debris slides off raised sides, street-level plane, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
