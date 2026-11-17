@@ -116,7 +116,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_FROM_EFFECT     1            /* v48: hold each effect's own birth colour (per surface material) */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
-#define DIAG_TINT_RED         0   /* OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
+#define DIAG_TINT_RED         1   /* ON (v48e test: point-source look). Was OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
@@ -147,6 +147,13 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define F28_SNAP_MAX         0.75f   /* only correct differences up to this (m)    */
 #define F28_SNAP_REQUERY     0.30f   /* re-raycast after moving this far (m)        */
 #define F28_SNAP_BUDGET      64      /* ground raycasts per fluid per frame         */
+/* v48e: the burst is simulated as a ~0.7 m ball (SPH needs rest spacing) pushed off
+ * any wall, but it should LOOK like it comes out of the impact point. For the first
+ * F28_SRC_RAMP s each particle is drawn between the exact impact point and its real
+ * position (ease-out), then exactly where it is. Drawing only: physics untouched. */
+#define F28_SRC_RAMP         0.15f
+#define F28_RADIAL           0.7f    /* share of each launch direction taken from its spot in the
+                                        ball (outward from the centre); the rest stays random */
 #define F28_SNAP_LIFT        0.02f   /* draw this far above the real surface        */
 
 /* ── vtable hook function-pointer types ──────────────────────────── */
@@ -306,6 +313,7 @@ typedef struct Burst28 {
     int         nWhit28;
     int         relCur28, relFrames28;  /* staged release */
     double      relMs28, relMaxMs28;
+    float       t28, srcX28, srcY28, srcZ28; /* v48e: burst age, impact point (world) */
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -1817,6 +1825,9 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
      * a safety net F28_MAP_DOWN below the floor (mapped boxes are the real ground) */
     f->o28x = em->ox; f->o28y = em->oy; f->o28z = floorZ - F28_MAP_DOWN;
     f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
+    f->srcX28 = em->ox; f->srcY28 = em->oy;
+    f->srcZ28 = em->oz > floorZ + 0.05f ? em->oz : floorZ + 0.05f;   /* not under the ground */
+    f->t28 = 0.0f;
     f->mTop28 = (em->oz > floorZ ? em->oz : floorZ) + F28_MAP_UP;
     f->mCell28 = f->mWall28 = f->mDone28 = 0;
     f->mPushX28 = f->mPushY28 = 0.0f; f->mNearest28 = 1e30f;
@@ -1936,10 +1947,14 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
                 if (bi) { skipped++; blockK[g_sbox28[bi - 1].kind & 3]++; lastBlock = bi - 1; continue; }
             }
             ipos[k*3+0] = sx + lx; ipos[k*3+1] = cy + ly; ipos[k*3+2] = sz + lz;
-            /* same direction mix as the v44 burst: wide dome, upward pop */
-            float dx = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
-            float dy = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
-            float dz = 0.6f + FastRand() * 0.9f;
+            /* same dome as the v44 burst (wide, upward pop), but v48e: mostly OUTWARD from
+             * the ball centre (its spot in the ball, -1..1 per axis), so the spray reads as
+             * coming from one point; F28_RADIAL of it is positional, the rest random */
+            const float inv = 1.0f / rr;
+            float rxn = lx * inv, ryn = lz * inv, rzn = ly * inv;          /* world x, y, up */
+            float dx = (F28_RADIAL * rxn + (1.0f - F28_RADIAL) * (FastRand() * 2.0f - 1.0f)) * HORIZONTAL_SPREAD;
+            float dy = (F28_RADIAL * ryn + (1.0f - F28_RADIAL) * (FastRand() * 2.0f - 1.0f)) * HORIZONTAL_SPREAD;
+            float dz = 0.6f + 0.9f * (F28_RADIAL * (0.5f + 0.5f * rzn) + (1.0f - F28_RADIAL) * FastRand());
             float len = (float)sqrt(dx*dx + dy*dy + dz*dz); if (len < 1e-4f) len = 1.0f;
             float s = speed * (0.5f + FastRand());
             float vx = dx/len*s, vy = dy/len*s, vz = dz/len*s;            /* world Z-up */
@@ -2065,6 +2080,10 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
 
     int snapBudget = F28_SNAP_BUDGET;
     unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
+    f->t28 += dt;
+    float ramp = f->t28 / F28_SRC_RAMP;                 /* v48e: 0 -> 1 over the first 0.15 s */
+    if (ramp > 1.0f) ramp = 1.0f;
+    ramp = 1.0f - (1.0f - ramp) * (1.0f - ramp);       /* ease-out */
     __try {
         for (unsigned i = 0; i < n; i++) {
             unsigned id = f->id28[i];
@@ -2091,6 +2110,11 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 }
             }
 #endif
+            if (ramp < 1.0f) {                          /* drawn out of the impact point */
+                wx = f->srcX28 + (wx - f->srcX28) * ramp;
+                wy = f->srcY28 + (wy - f->srcY28) * ramp;
+                wz = f->srcZ28 + (wz - f->srcZ28) * ramp;
+            }
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
             ((float*)dst)[2] = wz;
@@ -2878,7 +2902,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48d for GRAW (v48b scan + background clean-up / scene pool, 1500 debris, 6 m/s throw, per-surface colour, 9 cm) ===");
+        ShimLog("=== PhysX Shim v48e-red for GRAW (debris drawn out of the impact point, outward burst, background clean-up, 1500 debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
