@@ -185,7 +185,7 @@ static void ShimLog(const char* fmt, ...) {
 /* ── Software fluid backend ──────────────────────────────────────── */
 
 #define MAX_FLUIDS             24
-#define MAX_EMITTERS_PER_FLUID 8
+#define MAX_EMITTERS_PER_FLUID 32   /* rapid rockets add emitters to the live fluid without releasing (v47j) */
 #define FLUID_VTABLE_SLOTS     128
 #define EMITTER_VTABLE_SLOTS   64
 #define THUNK_SIZE             8
@@ -201,6 +201,8 @@ typedef struct {
 } SimParticle;
 
 typedef struct DummyFluid DummyFluid;
+#define MAX_BURSTS28 6        /* simultaneous 2.8 bursts per game fluid (rapid rockets add emitters) */
+struct Burst28;
 
 typedef struct {
     DWORD*      vtable;   /* MUST be first -- emitter vtable */
@@ -236,6 +238,20 @@ struct DummyFluid {
     /* PhysX 2.8.3 real-fluid backend (v45) */
     int         tried28;         /* attempted 2.8 creation for this fluid */
     int         use28;           /* 1 = this fluid is simulated by 2.8.3  */
+    struct Burst28* b28[MAX_BURSTS28];  /* one real 2.8.3 fluid per explosion (v47j) */
+    int         nB28;
+    unsigned    burstSeq28;
+};
+
+static DWORD  g_fluidVtable[FLUID_VTABLE_SLOTS];
+static DWORD  g_emitterVtable[EMITTER_VTABLE_SLOTS];
+static BYTE*  g_fluidThunks   = NULL;
+static BYTE*  g_emitterThunks = NULL;
+/* One explosion's real 2.8.3 fluid (v47j: a game fluid can carry several --
+ * rapid rockets reuse the live fluid and just add emitters). */
+typedef struct Burst28 {
+    int         fidx, bidx;      /* for the log: game fluid index, burst number */
+    unsigned    idBase;          /* particle IDs written to GRAW are offset by this */
     int         dead28;          /* all particles expired: stop stepping  */
     void*       scene28;
     void*       fluid28;
@@ -265,12 +281,8 @@ struct DummyFluid {
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
     double      mMs28, mMaxMs28, mSyncMs28;
-};
+} Burst28;
 
-static DWORD  g_fluidVtable[FLUID_VTABLE_SLOTS];
-static DWORD  g_emitterVtable[EMITTER_VTABLE_SLOTS];
-static BYTE*  g_fluidThunks   = NULL;
-static BYTE*  g_emitterThunks = NULL;
 static DummyFluid g_fluids[MAX_FLUIDS];
 
 /* Every scene the game creates. World collision is NOT in PhysX (verified),
@@ -839,7 +851,7 @@ static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
     return z[best];
 }
 
-static void Free28(DummyFluid* f) {
+static void Free28(Burst28* f) {
     __try {
         if (f->fluid28 && f->scene28)
             ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
@@ -1051,8 +1063,21 @@ static void BuildCellOrder28() {
 }
 
 /* One static box actor in this fluid's scene (local Y-up frame). */
-static int AddBox28(DummyFluid* f, const float c[3], const float h[3], const float* rot) {
+#define SBOX28_MAX 256
+typedef struct { float c[3], h[3], r[9]; } SBox28;
+static SBox28 g_sbox28[SBOX28_MAX];        /* boxes made up front (Create28 only) */
+static int    g_nSBox28 = 0, g_recSBox28 = 0;
+#define WHIT28_MAX 64
+typedef struct { float px, py, nx, ny, d; } WallHit28;
+static WallHit28 g_whit28[WHIT28_MAX];     /* walls at the blast height, found up front */
+static int       g_nWHit28 = 0;
+
+static int AddBox28(Burst28* f, const float c[3], const float h[3], const float* rot) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    if (g_recSBox28 && g_nSBox28 < SBOX28_MAX) {
+        SBox28* r = &g_sbox28[g_nSBox28++];
+        memcpy(r->c, c, 12); memcpy(r->h, h, 12); memcpy(r->r, rot ? rot : I, 36);
+    }
     Box28Desc* s = &g_box28;
     BYTE ad[0x70];
     void* shapes[1] = { s };
@@ -1076,7 +1101,7 @@ static int AddBox28(DummyFluid* f, const float c[3], const float h[3], const flo
 
 /* Map one grid cell centred (dx,dy) from the blast, `cell` metres wide.
  * Returns rays used. */
-static int MapCell28(DummyFluid* f, float dx, float dy, float cell) {
+static int MapCell28(Burst28* f, float dx, float dy, float cell) {
     const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
     int rays = 1;
@@ -1141,7 +1166,7 @@ static int MapCell28(DummyFluid* f, float dx, float dy, float cell) {
  * merged into one tall box. Directions k % 4 == 0 are mapped up front (they
  * also give the spawn push off a wall). Returns rays used. */
 static int IsSyncWall28(int k) { return (k & 3) == 0; }
-static int MapWallDir28(DummyFluid* f, int k) {
+static int MapWallDir28(Burst28* f, int k) {
     float a = k * (6.2831853f / F28_WALL_DIRS);
     float ux = cosf(a), uy = sinf(a), ox = f->o28x, oy = f->o28y;
     const int nb = f->mNBands28;
@@ -1158,8 +1183,12 @@ static int MapWallDir28(DummyFluid* f, int k) {
         P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
         N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
         D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
-        if (fabsf(z - refZ) <= 1.1f && D[b] < f->mNearest28) {     /* the wall at the blast height */
-            f->mNearest28 = D[b]; f->mPushX28 = f->mWallNX28 = N[b][0]; f->mPushY28 = f->mWallNY28 = N[b][1];
+        if (fabsf(z - refZ) <= 1.1f) {                              /* a wall at the blast height */
+            if (D[b] < f->mNearest28) { f->mNearest28 = D[b]; f->mWallNX28 = N[b][0]; f->mWallNY28 = N[b][1]; }
+            if (g_recSBox28 && g_nWHit28 < WHIT28_MAX) {
+                WallHit28* w = &g_whit28[g_nWHit28++];
+                w->px = p[0]; w->py = p[1]; w->nx = N[b][0]; w->ny = N[b][1]; w->d = D[b];
+            }
         }
     }
     for (int b0 = 0; b0 < nb; ) {
@@ -1186,25 +1215,24 @@ static int MapWallDir28(DummyFluid* f, int k) {
 }
 
 /* Up-front part of the mapping (creation, before the fluid exists). */
-static void MapBegin28(DummyFluid* f, float ballR) {
+static void MapBegin28(Burst28* f, float ballR) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     int rays = 0;
+    (void)ballR;
+    g_nSBox28 = 0; g_nWHit28 = 0; g_recSBox28 = 1;
 #if F28_WALLS
     for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) rays += MapWallDir28(f, k);
 #endif
     for (int c = 0; c < g_nSyncCells28; c++)
         rays += MapCell28(f, g_cells28[c].dx, g_cells28[c].dy, g_cells28[c].size);
     f->mCell28 = g_nSyncCells28; f->mWall28 = 0; f->mRays28 = rays;
-    /* spawn ball touching a wall (rocket on a wall): push it out */
-    float need = ballR + 0.35f;
-    if (f->mNearest28 < need) { f->mPushX28 *= (need - f->mNearest28); f->mPushY28 *= (need - f->mNearest28); }
-    else { f->mPushX28 = 0; f->mPushY28 = 0; }
+    g_recSBox28 = 0;
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->mSyncMs28 = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
 }
 
 /* Spread part: called each frame before stepping until everything is mapped. */
-static void MapStep28(DummyFluid* f, int budget) {
+static void MapStep28(Burst28* f, int budget) {
     if (f->mDone28) return;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     const int nW = F28_WALLS ? F28_WALL_DIRS : 0;
@@ -1224,18 +1252,40 @@ static void MapStep28(DummyFluid* f, int budget) {
     f->mFrames28++;
     if (f->mWall28 >= nW && f->mCell28 >= g_nCells28) {
         f->mDone28 = 1;
-        ShimLog("  fluid[%d]: map done: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
+        ShimLog("  fluid[%d] burst %d: map done: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
                 "%d cells (%d no hit): %d columns, %d slopes, %d overhangs, %d wall boxes -> %d static boxes%s",
-                (int)(f - g_fluids), f->mSyncMs28, f->mMs28, f->mFrames28, f->mMaxMs28, f->mRays28,
+                f->fidx, f->bidx, f->mSyncMs28, f->mMs28, f->mFrames28, f->mMaxMs28, f->mRays28,
                 g_nCells28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28, f->mWalls28, f->mBoxes28,
                 f->mFail28 ? " (some FAILED)" : "");
     }
 }
 
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
-static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
-    f->tried28 = 1;
+/* Inside one of the boxes made up front? (local Y-up frame) */
+static int InSBox28(const float p[3], float margin) {
+    for (int i = 0; i < g_nSBox28; i++) {
+        const SBox28* b = &g_sbox28[i];
+        float d[3] = { p[0] - b->c[0], p[1] - b->c[1], p[2] - b->c[2] };
+        int in = 1;
+        for (int a = 0; a < 3 && in; a++) {            /* project on box axis a (column a of r) */
+            float l = d[0] * b->r[a] + d[1] * b->r[3 + a] + d[2] * b->r[6 + a];
+            if (fabsf(l) > b->h[a] + margin) in = 0;
+        }
+        if (in) return 1;
+    }
+    return 0;
+}
+
+static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
+    fl->tried28 = 1;
     if (!Init28()) return FALSE;
+    if (fl->nB28 >= MAX_BURSTS28) {
+        ShimLog("  fluid[%d]: %d bursts already live -- this explosion is skipped", (int)(fl - g_fluids), fl->nB28);
+        return FALSE;
+    }
+    Burst28* f = (Burst28*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Burst28));
+    if (!f) return FALSE;
+    f->fidx = (int)(fl - g_fluids); f->bidx = (int)(++fl->burstSeq28);
 
     const unsigned N = BURST_COUNT;
     const float sp = 1.0f / F28_REST_PPM;
@@ -1276,7 +1326,7 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
         !f->gz28 || !f->gq28 || !f->gok28 || !ipos || !ivel) {
         if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
         if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
-        Free28(f); return FALSE;
+        Free28(f); HeapFree(GetProcessHeap(), 0, f); return FALSE;
     }
 
     /* the scene first: the up-front mapping puts its boxes straight into it */
@@ -1289,9 +1339,9 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     __try { f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); }
     __except(EXCEPTION_EXECUTE_HANDLER) { f->scene28 = NULL; }
     if (!f->scene28) {
-        ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED -- using built-in debris sim", (int)(f - g_fluids));
+        ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED", f->fidx);
         HeapFree(GetProcessHeap(), 0, ipos); HeapFree(GetProcessHeap(), 0, ivel);
-        Free28(f); return FALSE;
+        Free28(f); HeapFree(GetProcessHeap(), 0, f); return FALSE;
     }
     MapBegin28(f, ballR);                     /* walls + nearby cells now, the rest per frame */
 
@@ -1303,18 +1353,40 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     float cy = em->oz - f->o28z;
     float cyMin = (f->mSurf28 - f->o28z) + ballR + sp;
     if (cy < cyMin) cy = cyMin;
+    float bcx = em->ox, bcy = em->oy;                        /* ball centre, world X,Y */
+    {
+        const float need = ballR + 0.35f;
+        for (int it = 0; it < 4; it++)
+            for (int w = 0; w < g_nWHit28; w++) {
+                const WallHit28* h = &g_whit28[w];
+                float sd = (bcx - h->px) * h->nx + (bcy - h->py) * h->ny;
+                if (sd < need && sd > -0.5f) { bcx += h->nx * (need - sd); bcy += h->ny * (need - sd); }
+            }
+        float pl = sqrtf((bcx - em->ox) * (bcx - em->ox) + (bcy - em->oy) * (bcy - em->oy));
+        if (pl > 1.2f) { bcx = em->ox + (bcx - em->ox) * 1.2f / pl; bcy = em->oy + (bcy - em->oy) * 1.2f / pl; }
+    }
+    f->mPushX28 = bcx - em->ox; f->mPushY28 = bcy - em->oy;
     const float sx = f->mPushX28, sz = f->mPushY28;          /* world X,Y -> local X,Z */
+    /* walls the burst must spray away from (distance from the pushed centre) */
+    float aimN[WHIT28_MAX][2]; int nAim = 0;
+    for (int w = 0; w < g_nWHit28; w++) {
+        const WallHit28* h = &g_whit28[w];
+        float sd = (bcx - h->px) * h->nx + (bcy - h->py) * h->ny;
+        if (sd < F28_WALL_REFLECT_D && sd > -0.5f) { aimN[nAim][0] = h->nx; aimN[nAim][1] = h->ny; nAim++; }
+    }
     int R = (int)(ballR / sp) + 2;
-    unsigned k = 0;
-    const int aimOff = f->mNearest28 < F28_WALL_REFLECT_D;      /* probe10: 390 -> 8 stuck */
-    const float wnx = f->mWallNX28, wny = f->mWallNY28;
+    unsigned k = 0, skipped = 0;
     for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
-        k = 0;
+        k = 0; skipped = 0;
         for (int ix = -R * 3; ix <= R * 3 && k < N; ix++)
         for (int iy = -R * 3; iy <= R * 3 && k < N; iy++)
         for (int iz = -R * 3; iz <= R * 3 && k < N; iz++) {
             float lx = ix * sp, ly = iy * sp, lz = iz * sp;
             if (lx*lx + ly*ly + lz*lz > rr * rr) continue;
+            {   /* never start inside a wall/column/slab (v47i clump: trapped, motionless) */
+                float lp3[3] = { sx + lx, cy + ly, sz + lz };
+                if (InSBox28(lp3, sp * 0.5f)) { skipped++; continue; }
+            }
             ipos[k*3+0] = sx + lx; ipos[k*3+1] = cy + ly; ipos[k*3+2] = sz + lz;
             /* same direction mix as the v44 burst: wide dome, upward pop */
             float dx = (FastRand() * 2.0f - 1.0f) * HORIZONTAL_SPREAD;
@@ -1323,9 +1395,9 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
             float len = (float)sqrt(dx*dx + dy*dy + dz*dz); if (len < 1e-4f) len = 1.0f;
             float s = speed * (0.5f + FastRand());
             float vx = dx/len*s, vy = dy/len*s, vz = dz/len*s;            /* world Z-up */
-            if (aimOff) {           /* reflect the into-wall part: debris sprays out of the wall */
-                float vn = vx * wnx + vy * wny;
-                if (vn < 0.0f) { vx -= 2.0f * vn * wnx; vy -= 2.0f * vn * wny; }
+            for (int w = 0; w < nAim; w++) {   /* reflect into-wall parts: debris sprays out (probe10) */
+                float vn = vx * aimN[w][0] + vy * aimN[w][1];
+                if (vn < 0.0f) { vx -= 2.0f * vn * aimN[w][0]; vy -= 2.0f * vn * aimN[w][1]; }
             }
             ivel[k*3+0] = vx;  ivel[k*3+1] = vz;  ivel[k*3+2] = vy;   /* Z-up -> Y-up */
             k++;
@@ -1361,24 +1433,32 @@ static BOOL Create28(DummyFluid* f, DummyEmitter* em) {
     HeapFree(GetProcessHeap(), 0, ipos);
     HeapFree(GetProcessHeap(), 0, ivel);
     if (!f->scene28 || !f->fluid28) {
-        ShimLog("  fluid[%d]: 2.8.3 %s creation FAILED -- using built-in debris sim",
-                (int)(f - g_fluids), f->scene28 ? "fluid" : "scene");
-        Free28(f);
+        ShimLog("  fluid[%d]: 2.8.3 %s creation FAILED", f->fidx, f->scene28 ? "fluid" : "scene");
+        Free28(f); HeapFree(GetProcessHeap(), 0, f);
         return FALSE;
     }
-    ShimLog("  fluid[%d]: REAL 2.8.3 fluid, %u particles, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
-            (int)(f - g_fluids), k, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
-    ShimLog("  fluid[%d]: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
+    f->idBase = (unsigned)fl->nB28 * N;  /* placeholder, fixed below */
+    {   /* lowest free ID block among the live bursts */
+        unsigned used = 0;
+        for (int i = 0; i < fl->nB28; i++) used |= 1u << (fl->b28[i]->idBase / N);
+        unsigned blk = 0; while (used & (1u << blk)) blk++;
+        f->idBase = blk * N;
+    }
+    fl->b28[fl->nB28++] = f;
+    ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, %u particles (%u spawn spots inside boxes skipped), "
+            "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
+            f->fidx, f->bidx, fl->nB28, k, skipped, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
+    ShimLog("  fluid[%d] burst %d: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
             "spawn push=(%.2f,%.2f), nearest wall %.2f m%s, %d wall heights; the rest maps at %d rays/frame",
-            (int)(f - g_fluids), f->mSyncMs28, f->mRays28, g_nSyncCells28, g_nCells28, f->mSurf28,
+            f->fidx, f->bidx, f->mSyncMs28, f->mRays28, g_nSyncCells28, g_nCells28, f->mSurf28,
             f->mBoxes28, f->mPushX28, f->mPushY28, f->mNearest28 < 1e29f ? f->mNearest28 : -1.0f,
-            f->mNearest28 < F28_WALL_REFLECT_D ? " (burst aimed away from it)" : "", f->mNBands28, F28_MAP_RAYS_FRAME);
+            nAim ? " (burst aimed away from walls)" : "", f->mNBands28, F28_MAP_RAYS_FRAME);
     return TRUE;
 }
 
 /* Real ground Z under a landed particle (world X,Y), or the plane height if
  * there's no usable hit. Cached per particle ID; *budget limits raycasts. */
-static float Ground28(DummyFluid* f, unsigned id, float wx, float wy, int* budget) {
+static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) {
     float* q = &f->gq28[id * 2];
     if (f->gok28[id]) {
         float dx = wx - q[0], dy = wy - q[1];
@@ -1397,9 +1477,9 @@ static float Ground28(DummyFluid* f, unsigned id, float wx, float wy, int* budge
     return f->o28z;
 }
 
-/* Step the 2.8 fluid and copy its particles into GRAW's render buffer. */
-static void Tick28(DummyFluid* f, float dt) {
-    if (f->dead28) { if (f->numOut) __try { *f->numOut = 0; } __except(EXCEPTION_EXECUTE_HANDLER) {} return; }
+/* Step one burst and append its particles to GRAW's render buffer at *liveIo. */
+static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) {
+    if (f->dead28) return;
     if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
@@ -1407,20 +1487,20 @@ static void Tick28(DummyFluid* f, float dt) {
         ((PFN28_Sim)VT28(f->scene28, 140))(f->scene28, NULL, dt);
         ((PFN28_Fetch)VT28(f->scene28, 142))(f->scene28, NULL, 1, 1, &es);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  fluid[%d]: exception stepping 2.8.3 fluid -- stopping it", (int)(f - g_fluids));
+        ShimLog("  fluid[%d] burst %d: exception stepping 2.8.3 fluid -- stopping it", f->fidx, f->bidx);
         f->dead28 = 1;
         return;
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->ms28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
     if (++f->frames28 == 120)
-        ShimLog("  fluid[%d]: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles); "
+        ShimLog("  fluid[%d] burst %d: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles); "
                 "ground snap: %u draws, avg %.3f m, max %.3f m",
-                (int)(f - g_fluids), f->ms28 / 120.0, f->n28, f->snapN28,
+                f->fidx, f->bidx, f->ms28 / 120.0, f->n28, f->snapN28,
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
     int snapBudget = F28_SNAP_BUDGET;
-    unsigned live = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
+    unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     __try {
         for (unsigned i = 0; i < n; i++) {
             unsigned id = f->id28[i];
@@ -1428,10 +1508,11 @@ static void Tick28(DummyFluid* f, float dt) {
             f->age28[id] += dt;
             float ml = f->maxLife28[id];
             if (f->age28[id] >= ml) continue;           /* expired */
-            if (live >= f->cap) continue;               /* clamp to GRAW's current buffer */
+            mine++;
+            if (live >= fl->cap) continue;              /* clamp to GRAW's current buffer */
             const float* lp = &f->pos28[i * 3];
             const float* lv = &f->vel28[i * 3];
-            BYTE* dst = f->bufPos + (size_t)live * f->posStride;
+            BYTE* dst = fl->bufPos + (size_t)live * fl->posStride;
             float wx = lp[0] + f->o28x;                 /* local Y-up -> world Z-up */
             float wy = lp[2] + f->o28y;
             float wz = lp[1] + f->o28z;
@@ -1449,34 +1530,47 @@ static void Tick28(DummyFluid* f, float dt) {
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
             ((float*)dst)[2] = wz;
-            if (f->bufVel && f->velStride >= 12) {
-                BYTE* v = f->bufVel + (size_t)live * f->velStride;
+            if (fl->bufVel && fl->velStride >= 12) {
+                BYTE* v = fl->bufVel + (size_t)live * fl->velStride;
                 ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
             }
-            if (f->bufLife && f->lifeStride >= 4) {
+            if (fl->bufLife && fl->lifeStride >= 4) {
                 float frac = ml > 0.0f ? f->age28[id] / ml : 1.0f;
                 if (frac > 1.0f) frac = 1.0f;
-                *(float*)(f->bufLife + (size_t)live * f->lifeStride) = f->gameB * frac;
+                *(float*)(fl->bufLife + (size_t)live * fl->lifeStride) = fl->gameB * frac;
             }
-            if (f->bufDensity && f->densStride >= 4)
-                *(float*)(f->bufDensity + (size_t)live * f->densStride) = 1.0f;
-            if (f->bufId && f->idStride >= 4)
-                *(unsigned*)(f->bufId + (size_t)live * f->idStride) = id;
+            if (fl->bufDensity && fl->densStride >= 4)
+                *(float*)(fl->bufDensity + (size_t)live * fl->densStride) = 1.0f;
+            if (fl->bufId && fl->idStride >= 4)
+                *(unsigned*)(fl->bufId + (size_t)live * fl->idStride) = id + f->idBase;
             live++;
         }
-        if (f->numOut) *f->numOut = live;
+        *liveIo = live;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  fluid[%d]: exception writing render buffer (2.8 path)", (int)(f - g_fluids));
+        ShimLog("  fluid[%d] burst %d: exception writing render buffer (2.8 path)", f->fidx, f->bidx);
         f->dead28 = 1;
         return;
     }
-    if (live == 0 && n > 0) f->dead28 = 1;              /* everything faded out */
+    if (mine == 0 && n > 0) f->dead28 = 1;              /* everything faded out */
+}
+
+/* Step every live burst of this game fluid; release the finished ones. */
+static void Tick28(DummyFluid* fl, float dt) {
+    unsigned live = 0;
+    for (int i = 0; i < fl->nB28; i++) TickBurst28(fl, fl->b28[i], dt, &live);
+    for (int i = 0; i < fl->nB28; ) {
+        if (fl->b28[i]->dead28) {
+            Free28(fl->b28[i]); HeapFree(GetProcessHeap(), 0, fl->b28[i]);
+            fl->b28[i] = fl->b28[--fl->nB28]; fl->b28[fl->nB28] = NULL;
+        } else i++;
+    }
+    if (fl->numOut) __try { *fl->numOut = live; } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 static void ReleaseFluidState(DummyFluid* f) {
     EnterCriticalSection(&g_fluidLock);
     if (f->inUse) {
-        if (f->scene28 || f->pos28) Free28(f);
+        for (int i = 0; i < f->nB28; i++) { Free28(f->b28[i]); HeapFree(GetProcessHeap(), 0, f->b28[i]); }
         if (f->parts) HeapFree(GetProcessHeap(), 0, f->parts);
         ZeroMemory(f, sizeof(*f));
     }
@@ -1534,10 +1628,11 @@ static void TickFluid(DummyFluid* f, float dt) {
         if (!em->inUse || em->emitted) continue;
 #if ENABLE_PHYSX28_FLUID
         /* v45: try a REAL 2.8.3 fluid first; fall back to the v44 sim below */
-        if (f->use28) { em->emitted = 1; continue; }     /* one burst per fluid */
-        if (!f->tried28 && Create28(f, em)) {
-            f->use28 = 1; em->emitted = 1;
-            continue;
+        /* v47j: every emitter (rapid rockets reuse the live fluid) gets its own burst */
+        if (f->use28 || !f->tried28) {
+            BOOL ok = Create28(f, em);
+            if (ok) f->use28 = 1;
+            if (f->use28) { em->emitted = 1; continue; }
         }
 #endif
         int n = (int)target - (int)aliveNow;
@@ -2215,7 +2310,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47i-red for GRAW (wall blasts spray outward, walls mapped at blast height, 1000 debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47j-red for GRAW (every rocket gets debris, spawn clear of walls/corners, 1000 debris, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
