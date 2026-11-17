@@ -120,6 +120,18 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
+/* v48f: the life field is the REMAINING life (PhysX lifeBuffer semantics). The renderer's
+ * sampler t = (B - life) / B then runs 0 at birth -> 1 at death, as the effect XML is
+ * authored (GrenadeLauncherExplo_physx opacity: 220 from t=0, fading out at t=0.88-0.97;
+ * colour 68 grey -> 26 by t=0.14). v21-v48e wrote ELAPSED age, which ran every curve
+ * backwards: debris faded IN after launch and its colour lightened at the end.
+ * frac = share of the particle's life used (0 birth .. 1 death). */
+#define LIFE_REMAINING        1
+#if LIFE_REMAINING
+#define LIFE_VALUE(B, frac)   ((B) * (1.0f - (frac)))
+#else
+#define LIFE_VALUE(B, frac)   ((B) * (frac))
+#endif
 #define PARTICLE_SIZE_SCALE   1.0f   /* 1.0 = the game's authored size (9 cm sprites; v47o back to authentic) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
@@ -314,6 +326,7 @@ typedef struct Burst28 {
     int         relCur28, relFrames28;  /* staged release */
     double      relMs28, relMaxMs28;
     float       t28, srcX28, srcY28, srcZ28; /* v48e: burst age, impact point (world) */
+    int         diag28;                 /* v48f: log early-flight stats for this burst */
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -643,6 +656,45 @@ typedef void (__fastcall *PFN_CurveEval)(void* curve, void* edx, const float* t,
 #define MAX_COLOR_LOG 12
 static DWORD g_colorSeen[MAX_COLOR_LOG]; static int g_nColorSeen = 0;
 
+/* v48f diag: an effect's curves are driven by an input (sampler 0x619DC0 on the
+ * descriptor {mode, lo, hi}): 0 = age, 1 = density (+0x1C), 2 = speed (|vel +0x0C|),
+ * 3 = height (pos z x100). Debris invisible in flight but visible once landed would
+ * mean the opacity curve is speed- or height-driven. Logs each distinct effect once. */
+#define MAX_RS_LOG 8
+static void* g_rsSeen[MAX_RS_LOG]; static int g_nRsSeen = 0;
+static void LogEffectCurves(void* rs) {
+    for (int i = 0; i < g_nRsSeen; i++) if (g_rsSeen[i] == rs) return;
+    if (g_nRsSeen >= MAX_RS_LOG) return;
+    g_rsSeen[g_nRsSeen++] = rs;
+    static const char* nm[4] = { "rotation", "opacity", "colour", "size" };
+    static const char* md[5] = { "age", "density", "speed", "height", "?" };
+    char line[700]; int pos = 0;
+    for (int c = 0; c < 4; c++) {
+        DWORD cv = *(DWORD*)((char*)rs + 0x44 + 4 * c);
+        const int* in = (const int*)((char*)rs + 0x54 + 12 * c);
+        int m = in[0]; if (m < 0 || m > 3) m = 4;
+        pos += _snprintf(line + pos, sizeof(line) - pos, "%s%s=%s", c ? ", " : "", nm[c],
+                         cv ? md[m] : "none");
+        if (cv && in[0] != 0)
+            pos += _snprintf(line + pos, sizeof(line) - pos, "[%.2f..%.2f]",
+                             ((const float*)in)[1], ((const float*)in)[2]);
+        if (pos > 600) break;
+    }
+    char op[200] = "";
+    DWORD oc = *(DWORD*)((char*)rs + 0x48);
+    if (oc) {
+        int q = _snprintf(op, sizeof(op), "; opacity at u=0/.25/.5/.75/1:");
+        for (int k = 0; k <= 4; k++) {
+            float u = k * 0.25f, out[4] = { -1, -1, -1, -1 };
+            __try { ((PFN_CurveEval)((*(void***)oc)[0x44 / 4]))((void*)oc, NULL, &u, out); }
+            __except(EXCEPTION_EXECUTE_HANDLER) {}
+            q += _snprintf(op + q, sizeof(op) - q, " %.0f", out[0]);
+        }
+    }
+    ShimLog("render diag: debris effect rs=0x%08X curves: %s; const alpha %u%s",
+            (DWORD)rs, line, *(DWORD*)((char*)rs + 0x34) & 0xFF, op);
+}
+
 static int StartColor(void* curve, DWORD* outRGB, DWORD* outEnd) {
     float t1 = 1.0f, t0 = 0.0f, c1[3] = { -1, -1, -1 }, c0[3] = { -1, -1, -1 };
     __try {
@@ -677,6 +729,7 @@ static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
             pW     = (float*)((char*)rs + 0x24);    /* sprite width  (x size curve) */
             pH     = (float*)((char*)rs + 0x28);    /* sprite height (x size curve) */
             sCurve = *pCurve; sRGB = *pRGB; sW = *pW; sH = *pH;
+            LogEffectCurves(rs);
             if (!g_renderColorLogged) {
                 g_renderColorLogged = 1;
                 ShimLog("render: our debris base color rs+0x3C=0x%08X (curve nulled), "
@@ -2084,6 +2137,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     float ramp = f->t28 / F28_SRC_RAMP;                 /* v48e: 0 -> 1 over the first 0.15 s */
     if (ramp > 1.0f) ramp = 1.0f;
     ramp = 1.0f - (1.0f - ramp) * (1.0f - ramp);       /* ease-out */
+    float eZmin = 1e30f, eZmax = -1e30f, eSpd = 0.0f; unsigned eN = 0;   /* v48f diag */
     __try {
         for (unsigned i = 0; i < n; i++) {
             unsigned id = f->id28[i];
@@ -2118,6 +2172,9 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
             ((float*)dst)[2] = wz;
+            if (wz < eZmin) eZmin = wz;
+            if (wz > eZmax) eZmax = wz;
+            eSpd += sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]); eN++;
             if (fl->bufVel && fl->velStride >= 12) {
                 BYTE* v = fl->bufVel + (size_t)live * fl->velStride;
                 ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
@@ -2125,7 +2182,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             if (fl->bufLife && fl->lifeStride >= 4) {
                 float frac = ml > 0.0f ? f->age28[id] / ml : 1.0f;
                 if (frac > 1.0f) frac = 1.0f;
-                *(float*)(fl->bufLife + (size_t)live * fl->lifeStride) = fl->gameB * frac;
+                *(float*)(fl->bufLife + (size_t)live * fl->lifeStride) = LIFE_VALUE(fl->gameB, frac);
             }
             if (fl->bufDensity && fl->densStride >= 4)
                 *(float*)(fl->bufDensity + (size_t)live * fl->densStride) = 1.0f;
@@ -2134,6 +2191,17 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             live++;
         }
         *liveIo = live;
+        {   /* v48f diag: is the debris drawn while it flies? (first 6 bursts of a session) */
+            static int s_diagBursts = 0;
+            static Burst28* s_last = NULL;
+            if (f != s_last && f->frames28 == 1) { s_last = f; s_diagBursts++; f->diag28 = s_diagBursts <= 6; }
+            const unsigned fr = f->frames28;
+            if (f->diag28 && (fr == 1 || fr == 5 || fr == 10 || fr == 20 || fr == 35 || fr == 50 || fr == 70 || fr == 90))
+                ShimLog("  fluid[%d] burst %d: frame %u (%.2f s): %u drawn of %u (game buffer cap %u, %u live in it), "
+                        "drawn z %.2f..%.2f (impact z %.2f, floor %.2f), mean speed %.1f m/s",
+                        f->fidx, f->bidx, fr, f->t28, eN, n, fl->cap, live, eN ? eZmin : 0.0f, eN ? eZmax : 0.0f,
+                        f->srcZ28, f->mFloor28, eN ? eSpd / eN : 0.0f);
+        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  fluid[%d] burst %d: exception writing render buffer (2.8 path)", f->fidx, f->bidx);
         f->dead28 = 1;
@@ -2344,7 +2412,7 @@ static void TickFluid(DummyFluid* f, float dt) {
                      * the size/opacity curves. Map progress onto [0, B]. */
                     float frac = (p->maxLife > 0.0f) ? (1.0f - p->life / p->maxLife) : 1.0f;
                     if (frac < 0.0f) frac = 0.0f; else if (frac > 1.0f) frac = 1.0f;
-                    *(float*)(f->bufLife + (size_t)live * f->lifeStride) = f->gameB * frac;
+                    *(float*)(f->bufLife + (size_t)live * f->lifeStride) = LIFE_VALUE(f->gameB, frac);
                 }
                 if (f->bufDensity && f->densStride >= 4) {
                     *(float*)(f->bufDensity + (size_t)live * f->densStride) = 1.0f;
@@ -2902,7 +2970,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48e-red for GRAW (debris drawn out of the impact point, outward burst, background clean-up, 1500 debris, RED test tint) ===");
+        ShimLog("=== PhysX Shim v48f-red for GRAW (v48e + render/flight diagnostics, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
