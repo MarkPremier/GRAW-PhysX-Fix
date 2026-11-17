@@ -306,6 +306,7 @@ typedef struct Burst28 {
     int         mNBands28;
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
+    int         mLow28, mHigh28;        /* v48g: missed cells recovered by the low / high retry */
     double      mMs28, mMaxMs28, mSyncMs28;
     /* v47l */
     int         mSyncCells28;
@@ -1081,7 +1082,8 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
  *   compartment @0x50, type @0x54 (1 = shape list), shapes NxArray @0x58.
  *   NxShapeDesc is a C++ object (SDK calls isValid via vtable [2]). */
 #define F28_WALLS            1
-#define F28_MAP_RADIUS       7.0f    /* map this far around the blast (m)          */
+#define F28_MAP_MID_R        7.0f    /* v48g: 1 m cells to here, then 2 m cells out to the radius */
+#define F28_MAP_RADIUS      10.0f    /* map this far around the blast (m)          */
 #define F28_MAP_CELL         0.5f    /* fine grid spacing near the blast (m)       */
 #define F28_MAP_FINE_R       3.0f    /* beyond this, 1 m cells (2x2 fine) -- half the boxes (probe9) */
 #define F28_MAP_UP           6.0f    /* downward rays start this far above blast (balconies up to ~6 m) */
@@ -1093,6 +1095,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
+#define F28_MISS_HIGH       40.0f    /* v48g: a missed cell is retried from this far higher (roofs) */
 #define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
 #define F28_SLOPE_MIN_NZ     0.5f    /* ...up to 60 deg (steeper = a step/column)  */
@@ -1235,19 +1238,27 @@ static int    g_nCells28 = 0;
 static void BuildCellOrder28() {
     if (g_nCells28) return;
     const float R = F28_MAP_RADIUS, c = F28_MAP_CELL;
-    const int M = F28_MAP_RC / 2 + 1;
+    const int MS = F28_MAP_RC / 4 + 1;
     int n = 0;
-    for (int mj = -M; mj <= M; mj++) for (int mi = -M; mi <= M; mi++) {
-        /* block = fine cells i in {2mi, 2mi+1}, j in {2mj, 2mj+1} */
-        float bx = (2 * mi + 0.5f) * c, by = (2 * mj + 0.5f) * c;
-        if (bx * bx + by * by > F28_MAP_FINE_R * F28_MAP_FINE_R) {
-            if (bx * bx + by * by > R * R) continue;
-            g_cells28[n].dx = bx; g_cells28[n].dy = by; g_cells28[n].size = 2.0f * c; n++;
-        } else {
-            for (int sj = 0; sj < 2; sj++) for (int si = 0; si < 2; si++) {
-                float x = (2 * mi + si) * c, y = (2 * mj + sj) * c;
-                if (x * x + y * y > R * R) continue;
-                g_cells28[n].dx = x; g_cells28[n].dy = y; g_cells28[n].size = c; n++;
+    /* v48g: 2 m cells (4x4 fine, aligned) beyond F28_MAP_MID_R out to F28_MAP_RADIUS */
+    for (int Mj = -MS; Mj <= MS; Mj++) for (int Mi = -MS; Mi <= MS; Mi++) {
+        float Bx = (4 * Mi + 1.5f) * c, By = (4 * Mj + 1.5f) * c;
+        if (Bx * Bx + By * By > F28_MAP_MID_R * F28_MAP_MID_R) {
+            if (Bx * Bx + By * By > R * R) continue;
+            g_cells28[n].dx = Bx; g_cells28[n].dy = By; g_cells28[n].size = 4.0f * c; n++;
+            continue;
+        }
+        for (int bj = 0; bj < 2; bj++) for (int bi = 0; bi < 2; bi++) {
+            const int mi = 2 * Mi + bi, mj = 2 * Mj + bj;
+            /* block = fine cells i in {2mi, 2mi+1}, j in {2mj, 2mj+1} */
+            float bx = (2 * mi + 0.5f) * c, by = (2 * mj + 0.5f) * c;
+            if (bx * bx + by * by > F28_MAP_FINE_R * F28_MAP_FINE_R) {
+                g_cells28[n].dx = bx; g_cells28[n].dy = by; g_cells28[n].size = 2.0f * c; n++;
+            } else {
+                for (int sj = 0; sj < 2; sj++) for (int si = 0; si < 2; si++) {
+                    float x = (2 * mi + si) * c, y = (2 * mj + sj) * c;
+                    g_cells28[n].dx = x; g_cells28[n].dy = y; g_cells28[n].size = c; n++;
+                }
             }
         }
     }
@@ -1365,9 +1376,29 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
     int rays = 1;
     g_cell28 = idx;
     if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) {
-        f->mMiss28++; f->cellHas28[idx] = 2; f->cellTop28[idx] = -1e30f; g_cell28 = -1; return rays;
+        /* v48g: a miss left a HOLE the debris fell through (v48f log: 33-36 of 238 cells
+         * for street-level blasts, whose rays start only F28_MAP_UP above the street --
+         * inside buildings / thick overhead structures, which report nothing). Retry:
+         * (1) a short ray from just above the floor (the street under an overhead
+         * structure), (2) one from far above (a roof: the cell is inside a building),
+         * (3) else fill the hole with ground at the floor height. Never rechecked. */
+        f->cellHas28[idx] = 3;
+        rays++;
+        if (GrawRaySeg(wx, wy, f->mFloor28 + 1.0f, wx, wy, f->mFloor28 - 3.0f, p1, n1)) {
+            f->mLow28++;
+        } else {
+            rays++;
+            if (GrawRaySeg(wx, wy, f->mTop28 + F28_MISS_HIGH, wx, wy, f->o28z, p1, n1)) {
+                f->mHigh28++;
+            } else {
+                f->mMiss28++;                            /* nothing anywhere: fill */
+                p1[0] = wx; p1[1] = wy; p1[2] = f->mFloor28; n1[0] = 0.0f; n1[1] = 0.0f; n1[2] = 1.0f;
+            }
+        }
+        f->cellTop28[idx] = p1[2];
+    } else {
+        f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
     }
-    f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
     float gz = p1[2], gn[3] = { n1[0], n1[1], n1[2] };
     /* v47k: walk down through STACKED layers (roof, a block hanging under it,
      * balconies...). Every layer with open space beneath becomes a floating
@@ -1659,9 +1690,10 @@ static void MapStep28(Burst28* f, int budget) {
     if (f->mWall28 >= nW && f->mCell28 >= g_nCells28) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
-                "%d cells (%d no hit): %d columns, %d slopes, %d overhangs, %d wall boxes -> %d boxes%s",
+                "%d cells (first ray missed: %d found the street lower down, %d found a roof, %d filled at floor height): "
+                "%d columns, %d slopes, %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
-                f->mMaxMs28, f->mRays28, g_nCells28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28,
+                f->mMaxMs28, f->mRays28, g_nCells28, f->mLow28, f->mHigh28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -1897,6 +1929,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     }
     f->mRays28 = f->mFrames28 = f->mBoxes28 = f->mFail28 = 0;
     f->mCols28 = f->mSlopes28 = f->mOver28 = f->mWalls28 = f->mMiss28 = 0;
+    f->mLow28 = f->mHigh28 = 0;
     f->mMs28 = f->mMaxMs28 = f->mSyncMs28 = 0.0;
 
     f->max28 = N;
@@ -2970,7 +3003,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48f-red for GRAW (v48e + render/flight diagnostics, RED test tint) ===");
+        ShimLog("=== PhysX Shim v48g-red for GRAW (scan holes filled, curves run forwards, impact-point draw, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
