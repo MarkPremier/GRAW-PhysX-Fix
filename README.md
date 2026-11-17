@@ -2,11 +2,10 @@
 
 A drop-in replacement `PhysXLoader.dll` that lets **Ghost Recon Advanced
 Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
-PhysX PPU card, and without crashing on explosions.
+PhysX PPU card. It stops the game crashing on explosions and brings back the
+PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v45 (experimental)**, which runs explosion debris on NVIDIA's
-real PhysX 2.8.3 CPU fluid solver, falling back to v44's built-in debris
-simulation if 2.8.3 isn't available.
+Current version: **v49**.
 
 ## Why this is needed
 
@@ -15,7 +14,8 @@ Most of its physics (rigid bodies) exists in both hardware and software form, so
 NVIDIA's legacy PhysX runtime can run it on the CPU once the game is told a PPU
 is present. **Fluids are different.** In SDK 2.3.3 the particle-fluid solver
 existed only on the PPU, so `createFluid()` returns NULL on a software scene and
-the game crashes on the first grenade.
+the game crashes on the first grenade. The fluid is what draws the cloud of
+small debris flecks thrown out by every grenade and rocket.
 
 ## What the shim does
 
@@ -23,40 +23,67 @@ the game crashes on the first grenade.
    `Nx*`/`Np*` calls.
 2. **Fakes PPU presence** (`getHWVersion`) so the game enables its PhysX effects.
 3. **Redirects hardware scenes to software** (CPU physics).
-4. **Replaces the PPU-only fluid**, returning a stand-in fluid object and
-   filling the game's particle render buffer itself, in the format GRAW's
-   renderer expects (positions in metres, particle *age* driving the size and
-   opacity curves).
-5. **Simulates the debris in one of two ways:**
-   - **v45: real PhysX 2.8.3 fluid.** Loads NVIDIA's 2.8.3 runtime alongside
-     2.3.3 and simulates each explosion as a genuine CPU fluid (SPH) in its own
-     small scene. It has a ground plane at the real floor height, found by
-     casting rays through GRAW's own collision engine.
-   - **v44 fallback: built-in debris sim.** A one-shot burst of ballistic
-     particles that bounce off level geometry using per-particle engine
-     raycasts and cascade down stairs and ledges.
-6. **Holds the debris colour constant**, using an inline hook on GRAW's particle
-   renderer so the debris doesn't lighten as it fades.
-7. **Guards against faults** (vectored exception handler plus abort handler) and
-   logs to `PhysXShim.log` in the game folder.
+4. **Simulates the debris on NVIDIA's PhysX 2.8.3 CPU fluid solver.** Each
+   explosion gets its own small 2.8.3 fluid scene, and the shim fills the
+   game's particle render buffer from it.
+5. **Rebuilds the surroundings for the debris to collide with.** GRAW's level
+   geometry isn't in any PhysX scene, so the shim scans the area around each
+   blast with the game's own ray tests, out to 10 m:
+   - ground, steps and kerbs become boxes;
+   - slopes and sloped roofs become tilted slabs;
+   - balconies and overhangs become floating slabs, with open space kept underneath;
+   - walls are found with horizontal rays;
+   - objects such as cars are scanned at a finer size.
+
+   The scan is spread over the first few frames, rechecked once the blast's
+   own flying chunks have moved away, and reused for repeat hits on the same
+   spot. A safety floor at street level catches anything the scan misses.
+6. **Draws debris the way the game's effect files describe it.** It uses the
+   effect's own opacity and colour curves, which run from birth to death as
+   authored. It also draws each burst coming out of the exact impact point.
+7. **Cleans up finished bursts on a background thread**, and reuses their
+   physics scenes, so debris disappearing doesn't cause a stutter.
+8. **Guards against faults** with a vectored exception handler and an abort
+   handler, and logs to `PhysXShim.log` in the game folder.
+
+If PhysX 2.8.3 isn't installed, debris falls back to a simpler built-in
+simulation (v44): ballistic particles that bounce off level geometry using
+engine ray tests.
 
 ## Requirements
 
-- **NVIDIA PhysX Legacy System Software**, which provides
-  `...\NVIDIA Corporation\PhysX\Engine\v2.3.3\PhysXCore.dll` and, for the v45
-  fluid path, `...\Engine\v2.8.3\PhysXCore.dll` plus
-  `...\PhysX\Common\cudart32_65.dll`.
-- A 32-bit game. The shim builds as 32-bit x86.
+- **NVIDIA PhysX Legacy System Software**, which provides:
+  - `...\NVIDIA Corporation\PhysX\Engine\v2.3.3\PhysXCore.dll` (required);
+  - `...\Engine\v2.8.3\PhysXCore.dll` and `...\PhysX\Common\cudart32_65.dll`
+    (for the 2.8.3 debris).
+- GRAW 1 (32-bit). The shim is a 32-bit DLL.
 
 ## Install
 
 1. In the GRAW folder, back up the original `PhysXLoader.dll` by renaming it to
    `PhysXLoader.dll.original`.
-2. Copy the built `PhysXLoader.dll` into the game folder.
+2. Copy `PhysXLoader.dll` and `PhysXShim.ini` into the game folder, next to
+   `graw.exe`.
 3. In `context.xml`, make sure the physics line has `novodex="hardware"`.
-4. Launch the game. `PhysXShim.log` will appear in the game folder.
+4. Launch the game. `PhysXShim.log` appears in the game folder.
 
-To revert, delete the shim and rename `PhysXLoader.dll.original` back.
+**To roll back**, delete the shim `PhysXLoader.dll` and `PhysXShim.ini`, then
+rename `PhysXLoader.dll.original` back to `PhysXLoader.dll`.
+
+## Settings (`PhysXShim.ini`)
+
+Edit it in Notepad. Changes take effect the next time the game starts. If the
+file is missing, the shim writes one with the defaults. The log's `settings:`
+line shows the values in use.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `DebrisCount` | 1500 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
+| `SizeScale` | 1.0 | Fleck size. 1.0 is the game's own 9 cm flecks. |
+| `ThrowScale` | 1.0 | Launch speed. 1.0 is the game's own speed, about 6 m/s. |
+| `Color` | game | `game` uses the effect's own colour (grey darkening to near-black); `red` is a test tint; `RRGGBB` holds a fixed colour, e.g. `201810`. |
+| `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
+| `SlideStickiness` | 0.1 | Stickiness on cars, walls and slopes (0–1). A low value lets debris slide off instead of hanging on the sides. |
 
 ## Build
 
@@ -68,35 +95,19 @@ cl /nologo /O2 /MT /W3 /LD /D _CRT_SECURE_NO_WARNINGS ^
    /link /DEF:PhysXLoader.def advapi32.lib /MACHINE:X86
 ```
 
-It must be built as 32-bit (`/MACHINE:X86`).
+It must be built as 32-bit (`/MACHINE:X86`). Deeper tuning constants
+(`F28_*` for the scan and fluid, `ENABLE_PHYSX28_FLUID` to force the v44
+fallback) are at the top of `PhysXLoader.cpp`.
 
-## Tuning (top of `PhysXLoader.cpp`; rebuild after changing)
+## Notes
 
-| Setting | Effect |
-|---|---|
-| `ENABLE_PHYSX28_FLUID` | 1 = real 2.8.3 fluid (v45), 0 = v44 built-in sim |
-| `F28_REST_PPM` | fluid particle spacing (particles per metre) |
-| `F28_MOTION_LIMIT` | 2.8 speed cap, as a multiple of spacing per step |
-| `F28_STIFFNESS`, `F28_VISCOSITY` | how the fluid holds together |
-| `F28_RESTITUTION`, `F28_FRICTION` | bounce and slide on the ground plane |
-| `F28_SIM_METHOD` | 1 = SPH (particles interact), 2 = no interaction |
-| `BURST_COUNT` | debris particles per explosion (default 500) |
-| `SPEED_SCALE`, `WORLD_GRAVITY`, `HORIZONTAL_SPREAD` | throw speed, fall speed, spray width |
-| `LIFETIME_SCALE`, `LIFETIME_BONUS` | how long debris lasts |
-| `ENABLE_COLLISION`, `COLLIDE_BUDGET`, `RESTITUTION`, `TANGENT_KEEP` | v44 sim's bounce physics |
-| `COLOR_OVERRIDE_RGB` | debris tint (0xRRGGBB) |
-| `ENABLE_PARTICLE_SIM` | 0 = crash fix only, no debris |
-
-## Limitations
-
-- **v45 floor only.** GRAW's level geometry isn't in any PhysX scene, so the
-  2.8.3 fluid only knows about a flat ground plane at the floor height under
-  the blast. It doesn't collide with walls or flow down stairs; the v44 sim
-  does, via engine raycasts.
-- **Units.** PhysX fluid space is metres and GRAW renders in centimetres (the
-  renderer scales positions by 100). Wrong units make debris cross the screen
-  in a frame or two, so it's invisible.
-- **No GPU PhysX** for the 2.3.3 path: SDK 2.3.3 predates CUDA PhysX entirely.
+- **Units.** GRAW's world and ray tests use centimetres, Z up. PhysX fluid
+  space is metres, and the renderer scales positions by 100.
+- **Curve time.** The renderer samples each effect curve at
+  t = (B − life) / B, so the life field holds the *remaining* life, as PhysX
+  fluids report it. Writing the elapsed age instead runs every curve backwards.
+- **No GPU PhysX.** SDK 2.3.3 predates CUDA PhysX, and the debris runs on the
+  CPU.
 
 ## Layout
 
@@ -104,5 +115,6 @@ It must be built as 32-bit (`/MACHINE:X86`).
 |---|---|
 | `PhysXLoader.cpp` | Full annotated source of the shim |
 | `PhysXLoader.def` | Export definitions (must match the original loader) |
+| `PhysXShim.ini` | Default settings file |
 | `build.bat` | One-step MSVC build |
-| `tools/physx28-probe/` | Standalone test programs that proved PhysX 2.8.3 can create and step CPU fluids, including alongside 2.3.3 in one process |
+| `tools/physx28-probe/` | Standalone test programs behind each design decision (2.8.3 fluids alongside 2.3.3, box collision, costs, adhesion, kinematic slopes, background clean-up) |

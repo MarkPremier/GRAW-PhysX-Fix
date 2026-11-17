@@ -116,7 +116,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define COLOR_FROM_EFFECT     1            /* v48: hold each effect's own birth colour (per surface material) */
 /* DIAGNOSTIC: tint OUR particles bright red so they can be told apart from the
  * game's own debris (rigid-body slabs, conventional particle effects). */
-#define DIAG_TINT_RED         1   /* ON (v48e test: point-source look). Was OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
+#define DIAG_TINT_RED         0   /* v49 OFF (PhysXShim.ini Color=red turns it on). Was ON (v48e test: point-source look). Was OFF (v47n): blackish brown again. Was ON while testing walls/objects. v46-diag test confirmed: red = ours (small specks);
                                    * large chunks/slabs are the game's rigid-body debris */
 /* Debris sprite size: the render hook scales the effect's width/height (rs+0x24 /
  * rs+0x28, multiplied by the size curve) for our debris only, then restores them. */
@@ -133,6 +133,16 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define LIFE_VALUE(B, frac)   ((B) * (frac))
 #endif
 #define PARTICLE_SIZE_SCALE   1.0f   /* 1.0 = the game's authored size (9 cm sprites; v47o back to authentic) */
+
+/* ── v49: user settings (PhysXShim.ini next to graw.exe; written with defaults if missing) ──
+ * Defaults are the compiled values above; LoadConfig() logs what is in effect. */
+static unsigned g_cfgCount     = BURST_COUNT;        /* DebrisCount       */
+static float    g_cfgSize      = PARTICLE_SIZE_SCALE;/* SizeScale         */
+static float    g_cfgThrow     = 1.0f;               /* ThrowScale (x SPEED_SCALE) */
+static int      g_cfgColorMode = DIAG_TINT_RED ? 2 : 0; /* Color: 0 game, 1 fixed RRGGBB, 2 red */
+static DWORD    g_cfgColorRGB  = COLOR_OVERRIDE_RGB;
+static float    g_cfgGroundStick = -1.0f;            /* GroundStickiness (-1 = compiled F28_FRICTION) */
+static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = compiled F28_SLOPE_ADHESION) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -651,14 +661,8 @@ typedef void (__fastcall *PFN_Render)(void* rs, void* edx, void* FE);
 static PFN_Render g_realRender = NULL;   /* -> trampoline (resumes at target+6) */
 static int g_renderColorLogged = 0;
 
-/* v48: the effect's colour curve vt[0x44/4] is __thiscall eval(const float* t, float* rgb)
- * (RE'd at 0x627096: rgb floats 0..255, ftol'd into the low 24 bits). t comes from the
- * sampler 0x619DC0 = (B - age) / B, so t = 1 is the particle's BIRTH colour. Each surface
- * material uses its own effect (dark specks on concrete, tan on sand), so holding the
- * birth colour keeps the per-material colour without the end-of-life lightening. */
+/* the effect's curve vt[0x44/4]: __thiscall eval(const float* t, float* out) (RE'd at 0x627096) */
 typedef void (__fastcall *PFN_CurveEval)(void* curve, void* edx, const float* t, float* rgb);
-#define MAX_COLOR_LOG 12
-static DWORD g_colorSeen[MAX_COLOR_LOG]; static int g_nColorSeen = 0;
 
 /* v48f diag: an effect's curves are driven by an input (sampler 0x619DC0 on the
  * descriptor {mode, lo, hi}): 0 = age, 1 = density (+0x1C), 2 = speed (|vel +0x0C|),
@@ -699,24 +703,6 @@ static void LogEffectCurves(void* rs) {
             (DWORD)rs, line, *(DWORD*)((char*)rs + 0x34) & 0xFF, op);
 }
 
-static int StartColor(void* curve, DWORD* outRGB, DWORD* outEnd) {
-    float t1 = 1.0f, t0 = 0.0f, c1[3] = { -1, -1, -1 }, c0[3] = { -1, -1, -1 };
-    __try {
-        PFN_CurveEval ev = (PFN_CurveEval)((*(void***)curve)[0x44 / 4]);
-        ev(curve, NULL, &t1, c1);
-        ev(curve, NULL, &t0, c0);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-    DWORD rgb = 0, end = 0;
-    for (int i = 0; i < 3; i++) {
-        float v = c1[i], e = c0[i];
-        if (!(v >= -1.0f && v <= 1000.0f)) return 0;               /* NaN / garbage */
-        if (v < 0.0f) v = 0.0f; if (v > 255.0f) v = 255.0f;
-        if (!(e >= 0.0f)) e = 0.0f; if (e > 255.0f) e = 255.0f;
-        rgb = (rgb << 8) | (DWORD)v; end = (end << 8) | (DWORD)e;
-    }
-    *outRGB = rgb; *outEnd = end;
-    return 1;
-}
 
 static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
     int ours = 0, sized = 0;
@@ -736,44 +722,23 @@ static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
             LogEffectCurves(rs);
             if (!g_renderColorLogged) {
                 g_renderColorLogged = 1;
-                ShimLog("render: our debris base color rs+0x3C=0x%08X (curve nulled), "
+                ShimLog("render: our debris colour = %s (base rs+0x3C=0x%08X), "
                         "sprite size w=%.4f h=%.4f size-curve=%s -> x%.2f",
-                        sRGB, sW, sH, *(DWORD*)((char*)rs + 0x50) ? "yes" : "no",
-                        PARTICLE_SIZE_SCALE);
+                        g_cfgColorMode == 0 ? "the effect's own colour curve" : g_cfgColorMode == 2 ? "RED (test)" : "fixed",
+                        sRGB, sW, sH, *(DWORD*)((char*)rs + 0x50) ? "yes" : "no", g_cfgSize);
             }
-#if DIAG_TINT_RED
-            *pRGB = (sRGB & 0xFF000000) | 0x00FF0000;
-#else
-            {
-                DWORD rgb = COLOR_OVERRIDE_RGB & 0x00FFFFFF, endRGB = 0;
-                int from = 0;
-#if COLOR_FROM_EFFECT
-                if (sCurve && StartColor((void*)sCurve, &rgb, &endRGB)) {
-                    from = 1;
-                    /* a white/near-white start is an untinted curve: use the fallback */
-                    if (((rgb >> 16) & 0xFF) >= 235 && ((rgb >> 8) & 0xFF) >= 235 && (rgb & 0xFF) >= 235) {
-                        rgb = COLOR_OVERRIDE_RGB & 0x00FFFFFF; from = 2;
-                    }
-                }
-#endif
-                int seen = 0;
-                for (int i = 0; i < g_nColorSeen; i++) if (g_colorSeen[i] == (sCurve ^ rgb)) seen = 1;
-                if (!seen && g_nColorSeen < MAX_COLOR_LOG) {
-                    g_colorSeen[g_nColorSeen++] = sCurve ^ rgb;
-                    ShimLog("render: debris effect colour curve 0x%08X (input mode %d): birth 0x%06X, "
-                            "end of life 0x%06X -> using 0x%06X (%s)",
-                            sCurve, sCurve ? *(int*)((char*)rs + 0x6C) : -1, rgb, endRGB, rgb,
-                            from == 1 ? "the effect's own start colour" :
-                            from == 2 ? "start is white, fallback colour" : "no curve, fallback colour");
-                }
+            /* v49: the colour curve runs forwards since v48f (remaining life), so the
+             * game's own curve (grey 68 -> dark 26 early in life) is used as authored.
+             * Color=RRGGBB or Color=red in PhysXShim.ini holds a fixed colour instead. */
+            if (g_cfgColorMode != 0) {
+                DWORD rgb = g_cfgColorMode == 2 ? 0x00FF0000 : (g_cfgColorRGB & 0x00FFFFFF);
                 *pRGB = (sRGB & 0xFF000000) | rgb;
+                *pCurve = 0;                        /* -> constant-color branch */
             }
-#endif
-            *pCurve = 0;                            /* -> constant-color branch */
             /* only scale sane float sizes, so a wrong guess can't blow up */
             if (sW > 0.0f && sW < 1000.0f && sH > 0.0f && sH < 1000.0f) {
-                *pW = sW * PARTICLE_SIZE_SCALE;
-                *pH = sH * PARTICLE_SIZE_SCALE;
+                *pW = sW * g_cfgSize;
+                *pH = sH * g_cfgSize;
                 sized = 1;
             }
         }
@@ -1650,20 +1615,8 @@ static void MapBeginWalls28(Burst28* f) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     unsigned nearM = NearBands28(f);
 #if F28_WALLS
-    for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) {
-        f->mRays28 += MapWallDir28(f, k, nearM);
-        float a = k * (6.2831853f / F28_WALL_DIRS), ux = cosf(a), uy = sinf(a);
-        for (int b = 0; b < f->mNBands28 && b < 8; b++) {     /* diag: AI line-of-sight mask */
-            if (!(nearM & (1u << b))) continue;
-            float z = f->mBands28[b], p[3], n[3];
-            g_slotMask = F28_LOS_SLOT;
-            int h = GrawRaySeg(f->o28x, f->o28y, z, f->o28x + ux * F28_WALL_RANGE, f->o28y + uy * F28_WALL_RANGE, z, p, n);
-            g_slotMask = 0;
-            f->mRays28++; f->losRays28++;
-            float d = h ? sqrtf((p[0] - f->o28x) * (p[0] - f->o28x) + (p[1] - f->o28y) * (p[1] - f->o28y)) : 99.0f;
-            if (f->wallD28[k][b] > 0.0f && d > f->wallD28[k][b] + 0.2f) f->losDiff28++;
-        }
-    }
+    for (int k = 0; k < F28_WALL_DIRS; k++)          /* (v49: sight-mask diag rays removed) */
+        if (IsSyncWall28(k)) f->mRays28 += MapWallDir28(f, k, nearM);
 #endif
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->mSyncMs28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
@@ -1679,17 +1632,6 @@ static void MapBeginCells28(Burst28* f, float bx, float bz, float r) {
         if ((c->dx == 0.0f && c->dy == 0.0f) || ddx * ddx + ddz * ddz <= (r + c->size * 0.5f) * (r + c->size * 0.5f)) {
             f->mRays28 += MapCell28(f, c->dx, c->dy, c->size, i);
             f->cellDone28[i] = 1; f->mSyncCells28++;
-            {   /* diag: does the game's ground mask see the same first surface? */
-                float gp[3], gq[3], wx = f->o28x + c->dx, wy = f->o28y + c->dy;
-                g_slotMask = F28_GROUND_SLOT;
-                int gh = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, gp, gq);
-                g_slotMask = 0;
-                f->mRays28++; f->gmCells28++;
-                if (f->cellHas28[i] == 1) {
-                    float d = gh ? f->cellTop28[i] - gp[2] : 99.0f;
-                    if (d > 0.15f) { f->gmDiff28++; if (d > f->gmMax28) f->gmMax28 = d; }
-                }
-            }
         }
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
@@ -1797,10 +1739,8 @@ static void RecheckStep28(Burst28* f, int budget) {
         f->rcPass28++; f->rcCur28 = 0;
         if (f->rcPass28 >= F28_RECHECK_PASSES) {
             ShimLog("  fluid[%d] burst %d: recheck done: %d cells + %d wall directions rebuilt (moving objects, "
-                    "e.g. the blast's own chunks), %d rays; diag: up-front cells vs game ground mask %d/%d differ "
-                    "(max %.2f m), up-front wall rays vs game sight mask %d/%d see nearer hits",
-                    f->fidx, f->bidx, f->rcFixed28, f->wrFixed28, f->rcRays28, f->gmDiff28, f->gmCells28,
-                    f->gmMax28, f->losDiff28, f->losRays28);
+                    "e.g. the blast's own chunks), %d rays",
+                    f->fidx, f->bidx, f->rcFixed28, f->wrFixed28, f->rcRays28);
             CacheStore28(f);
         }
     }
@@ -1935,7 +1875,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     if (!f) return FALSE;
     f->fidx = (int)(fl - g_fluids); f->bidx = (int)(++fl->burstSeq28);
 
-    const unsigned N = BURST_COUNT;
+    const unsigned N = g_cfgCount;
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
@@ -2020,7 +1960,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
 
     /* Spawn the burst as a ball of particles at the fluid's rest spacing
      * (spawning all on one point would make SPH pressure explode). */
-    float speed = em->speed * SPEED_SCALE; if (speed <= 0.0f) speed = INITIAL_SPEED;
+    float speed = em->speed * SPEED_SCALE * g_cfgThrow; if (speed <= 0.0f) speed = INITIAL_SPEED;
     float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
     /* spawn just above the surface under the blast, and off any wall it touches */
     float bcx = em->ox, bcy = em->oy;                        /* ball centre, world X,Y */
@@ -2117,8 +2057,10 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     F28(fd, 0x54) = F28_MOTION_LIMIT; F28(fd, 0x58) = 0.12f; U28(fd, 0x5C) = 16;
     F28(fd, 0x60) = F28_STIFFNESS; F28(fd, 0x64) = F28_VISCOSITY;
     F28(fd, 0x84) = 1.0f;                                                 /* projection plane normal +Y */
-    F28(fd, 0x90) = F28_RESTITUTION; F28(fd, 0x94) = F28_FRICTION;        /* static shapes  */
-    F28(fd, 0xA0) = F28_RESTITUTION; F28(fd, 0xA4) = F28_SLOPE_ADHESION;  /* dynamic = kinematic slope pieces */
+    F28(fd, 0x90) = F28_RESTITUTION;                                      /* static shapes  */
+    F28(fd, 0x94) = g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION;
+    F28(fd, 0xA0) = F28_RESTITUTION;                                      /* dynamic = kinematic pieces */
+    F28(fd, 0xA4) = g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION;
     F28(fd, 0xB0) = 0.2f; U28(fd, 0xB4) = F28_SIM_METHOD; U28(fd, 0xB8) = 3;
     U28(fd, 0xD4) = (DWORD)&f->n28; U28(fd, 0xD8) = (DWORD)f->pos28;      /* particlesWriteData */
     U28(fd, 0xDC) = (DWORD)f->vel28; U28(fd, 0xE8) = (DWORD)f->id28;
@@ -2223,7 +2165,6 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     float ramp = f->t28 / F28_SRC_RAMP;                 /* v48e: 0 -> 1 over the first 0.15 s */
     if (ramp > 1.0f) ramp = 1.0f;
     ramp = 1.0f - (1.0f - ramp) * (1.0f - ramp);       /* ease-out */
-    float eZmin = 1e30f, eZmax = -1e30f, eSpd = 0.0f; unsigned eN = 0;   /* v48f diag */
     __try {
         for (unsigned i = 0; i < n; i++) {
             unsigned id = f->id28[i];
@@ -2258,9 +2199,6 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
             ((float*)dst)[2] = wz;
-            if (wz < eZmin) eZmin = wz;
-            if (wz > eZmax) eZmax = wz;
-            eSpd += sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]); eN++;
             if (fl->bufVel && fl->velStride >= 12) {
                 BYTE* v = fl->bufVel + (size_t)live * fl->velStride;
                 ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
@@ -2277,17 +2215,6 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             live++;
         }
         *liveIo = live;
-        {   /* v48f diag: is the debris drawn while it flies? (first 6 bursts of a session) */
-            static int s_diagBursts = 0;
-            static Burst28* s_last = NULL;
-            if (f != s_last && f->frames28 == 1) { s_last = f; s_diagBursts++; f->diag28 = s_diagBursts <= 6; }
-            const unsigned fr = f->frames28;
-            if (f->diag28 && (fr == 1 || fr == 5 || fr == 10 || fr == 20 || fr == 35 || fr == 50 || fr == 70 || fr == 90))
-                ShimLog("  fluid[%d] burst %d: frame %u (%.2f s): %u drawn of %u (game buffer cap %u, %u live in it), "
-                        "drawn z %.2f..%.2f (impact z %.2f, floor %.2f), mean speed %.1f m/s",
-                        f->fidx, f->bidx, fr, f->t28, eN, n, fl->cap, live, eN ? eZmin : 0.0f, eN ? eZmax : 0.0f,
-                        f->srcZ28, f->mFloor28, eN ? eSpd / eN : 0.0f);
-        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  fluid[%d] burst %d: exception writing render buffer (2.8 path)", f->fidx, f->bidx);
         f->dead28 = 1;
@@ -2361,7 +2288,7 @@ static void TickFluid(DummyFluid* f, float dt) {
     }
     if (dt <= 0.0f || dt > 0.25f) dt = DEFAULT_DT;
 
-    unsigned target = BURST_COUNT;
+    unsigned target = g_cfgCount;
 
     /* Emission pass: ONE burst per emitter (a single debris shower, not a
      * sustained fountain). We still integrate + write every frame, so the
@@ -2384,7 +2311,7 @@ static void TickFluid(DummyFluid* f, float dt) {
         int n = (int)target - (int)aliveNow;
         if (n <= 0) continue;
         int sp = EmitBurst(f, em->ox, em->oy, em->oz, em->floorZ, n,
-                           em->speed * SPEED_SCALE, em->life * LIFETIME_SCALE);
+                           em->speed * SPEED_SCALE * g_cfgThrow, em->life * LIFETIME_SCALE);
         aliveNow += sp;
         if (sp > 0) em->emitted = 1;
     }
@@ -2692,7 +2619,7 @@ static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const
         ok = 0;
     }
     if (ok) {
-        unsigned simCap = f->cap > BURST_COUNT ? f->cap : BURST_COUNT;
+        unsigned simCap = f->cap > g_cfgCount ? f->cap : g_cfgCount;
         ok = EnsureParts(f, simCap);
     }
 #if ENABLE_PARTICLE_SIM
@@ -3043,6 +2970,57 @@ __declspec(dllexport) void  __cdecl NpReleasePhysicsSDK(void* s) { NxReleasePhys
 
 } /* extern "C" */
 
+/* ── v49: PhysXShim.ini ───────────────────────────────────────────── */
+static const char* k_iniTemplate =
+    "; PhysX Shim settings for GRAW. Delete this file to get the defaults back.\n"
+    "; Changes take effect the next time the game starts.\n"
+    "[Debris]\n"
+    "; particles per explosion (100-3000). More = denser but costs more CPU.\n"
+    "DebrisCount=1500\n"
+    "; sprite size, 1.0 = the game's own 9 cm flecks\n"
+    "SizeScale=1.0\n"
+    "; launch speed multiplier, 1.0 = the game's own speed (~6 m/s)\n"
+    "ThrowScale=1.0\n"
+    "; game = the effect's own colour (grey darkening to near-black), red = test tint,\n"
+    "; or a fixed colour as RRGGBB hex, e.g. 201810 for blackish brown\n"
+    "Color=game\n"
+    "; how much debris sticks where it lands on flat ground (0-1); lower slides further\n"
+    "GroundStickiness=0.9\n"
+    "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
+    "SlideStickiness=0.1\n";
+
+static void LoadConfig(const char* exeDir) {
+    char ini[MAX_PATH], v[64];
+    _snprintf(ini, sizeof(ini), "%sPhysXShim.ini", exeDir); ini[MAX_PATH - 1] = 0;
+    if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES) {
+        FILE* f = fopen(ini, "w");
+        if (f) { fputs(k_iniTemplate, f); fclose(f); ShimLog("settings: wrote default %s", ini); }
+    }
+    GetPrivateProfileStringA("Debris", "DebrisCount", "", v, sizeof(v), ini);
+    if (v[0]) { int n = atoi(v); if (n < 100) n = 100; if (n > 3000) n = 3000; g_cfgCount = (unsigned)n; }
+    GetPrivateProfileStringA("Debris", "SizeScale", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 5.0f) g_cfgSize = x; }
+    GetPrivateProfileStringA("Debris", "ThrowScale", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 3.0f) g_cfgThrow = x; }
+    GetPrivateProfileStringA("Debris", "Color", "", v, sizeof(v), ini);
+    if (v[0]) {
+        if (!_stricmp(v, "game")) g_cfgColorMode = 0;
+        else if (!_stricmp(v, "red")) g_cfgColorMode = 2;
+        else { char* e = NULL; unsigned long c = strtoul(v[0] == '#' ? v + 1 : v, &e, 16);
+               if (e && *e == 0) { g_cfgColorMode = 1; g_cfgColorRGB = (DWORD)(c & 0xFFFFFF); } }
+    }
+    GetPrivateProfileStringA("Debris", "GroundStickiness", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgGroundStick = x; }
+    GetPrivateProfileStringA("Debris", "SlideStickiness", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgSlideStick = x; }
+    ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f",
+            g_cfgCount, g_cfgSize, g_cfgThrow,
+            g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
+            g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
+            g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
+            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION);
+}
+
 /* ── DLL entry point ─────────────────────────────────────────────── */
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
@@ -3054,12 +3032,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         char* s = strrchr(logPath, '\\');
         if (s) strcpy(s + 1, "PhysXShim.log"); else strcpy(logPath, "PhysXShim.log");
         g_logFile = fopen(logPath, "w");
+        char exeDir[MAX_PATH];
+        strcpy(exeDir, logPath);
+        { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48i-red for GRAW (objects scanned finer, debris slides off raised sides, street-level plane, RED test tint) ===");
+        ShimLog("=== PhysX Shim v49 for GRAW (real 2.8.3 debris: walls/objects/slopes, game colours, PhysXShim.ini settings) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
+        LoadConfig(exeDir);
         g_grawBase = (DWORD)GetModuleHandleA(NULL);
         ShimLog("graw.exe base = 0x%08X", g_grawBase);
         InitFluidBackend();
