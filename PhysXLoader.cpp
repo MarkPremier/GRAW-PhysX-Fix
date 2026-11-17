@@ -169,12 +169,10 @@ static volatile LONG        g_sceneVtblPatched  = 0;
 
 /* ── Logging ─────────────────────────────────────────────────────── */
 
-static SRWLOCK g_logLock = SRWLOCK_INIT;   /* v48c: the 2.8 release worker logs too */
 static void ShimLog(const char* fmt, ...) {
     if (!g_logFile) return;
     va_list ap;
     va_start(ap, fmt);
-    AcquireSRWLockExclusive(&g_logLock);
     SYSTEMTIME st;
     GetLocalTime(&st);
     fprintf(g_logFile, "[%02d:%02d:%02d.%03d] ",
@@ -182,7 +180,6 @@ static void ShimLog(const char* fmt, ...) {
     vfprintf(g_logFile, fmt, ap);
     fprintf(g_logFile, "\n");
     fflush(g_logFile);
-    ReleaseSRWLockExclusive(&g_logLock);
     va_end(ap);
 }
 
@@ -859,30 +856,6 @@ static int     g28State = 0;    /* 0 untried, 1 ready, -1 unavailable */
 
 /* Load PhysX 2.8.3 alongside GRAW's 2.3.3 core. Called lazily from the game
  * thread (never from DllMain). */
-/* v48c (probe14/15): the end-of-burst clean-up (fluid release ~1.9 ms, empty scene
- * ~1.4 ms) runs on a worker thread. PhysX 2.8 lets threads use DIFFERENT scenes at
- * once, but refuses SDK-level calls (create/releaseScene: "WriteLock is still
- * acquired") while any scene is busy on another thread. So the worker only releases
- * the fluid and box actors (holding g28SdkLock, which createScene also takes), and
- * the empty scene goes into a pool for the next blast instead of being released. */
-#define F28_POOL_MAX   32
-#define F28_RELQ       64
-static CRITICAL_SECTION g28SdkLock, g28PoolLock;
-static void*  g28Pool[F28_POOL_MAX];  static int g28nPool = 0;
-static void*  g28Orphan[F28_POOL_MAX]; static int g28nOrphan = 0;   /* pool full: main releases */
-static struct Burst28* volatile g28Q[F28_RELQ];
-static volatile LONG g28Qh = 0, g28Qt = 0;
-static HANDLE g28Worker = NULL, g28Evt = NULL;
-static volatile LONG g28Created = 0, g28Reused = 0, g28Cleaned = 0;
-static DWORD WINAPI Release28Worker(void*);
-static void Scene28Desc(BYTE* sd) {           /* every burst scene is identical (so they pool) */
-    ZeroMemory(sd, 0xA4);
-    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
-    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
-    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
-    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
-    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
-}
 static BOOL Init28() {
     if (g28State) return g28State > 0;
     g28State = -1;
@@ -914,20 +887,6 @@ static BOOL Init28() {
     ShimLog("PhysX 2.8.3 loaded at 0x%08X (2.3.3 core at 0x%08X), SDK 0x%08X -- real CPU fluids ON",
             (DWORD)g28Core, (DWORD)g_hPhysXCore, (DWORD)g28Sdk);
     g28State = 1;
-    InitializeCriticalSection(&g28SdkLock); InitializeCriticalSection(&g28PoolLock);
-    g28Evt = CreateEventA(NULL, FALSE, FALSE, NULL);
-    g28Worker = g28Evt ? CreateThread(NULL, 0, Release28Worker, NULL, 0, NULL) : NULL;
-    if (g28Worker) SetThreadPriority(g28Worker, THREAD_PRIORITY_BELOW_NORMAL);
-    {   /* pre-warm the pool: the first blasts never wait on the worker for createScene */
-        BYTE sd[0xA4];
-        for (int i = 0; i < 3; i++) {
-            Scene28Desc(sd);
-            void* sc = NULL;
-            __try { sc = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); } __except(EXCEPTION_EXECUTE_HANDLER) { sc = NULL; }
-            if (sc) g28Pool[g28nPool++] = sc;
-        }
-    }
-    ShimLog("PhysX 2.8.3: clean-up worker %s, scene pool up to %d", g28Worker ? "started" : "FAILED (staged release on the game thread)", F28_POOL_MAX);
     return TRUE;
 }
 
@@ -982,7 +941,6 @@ static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHit
 }
 
 static void Free28(Burst28* f) {
-    if (f->fluid28 || f->scene28) EnterCriticalSection(&g28SdkLock);
     __try {
         if (f->fluid28 && f->scene28)
             ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
@@ -991,7 +949,6 @@ static void Free28(Burst28* f) {
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  PhysX 2.8.3: exception releasing fluid/scene");
     }
-    if (f->fluid28 || f->scene28) LeaveCriticalSection(&g28SdkLock);
     f->fluid28 = NULL; f->scene28 = NULL;
     void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
     for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
@@ -1032,7 +989,7 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_WALL_REFLECT_D   1.5f    /* burst aimed away from a wall closer than this (probe10) */
 #define F28_WALL_RANGE       8.0f
 #define F28_MAP_SYNC_PAD     0.8f    /* up front: cells within ballR + this of the spawn ball (v47l) */
-#define F28_MAP_RAYS_FRAME   30      /* engine rays per frame for the rest (~2 ms; v48c, was 48 = ~3.4 ms) */
+#define F28_MAP_RAYS_FRAME   48      /* engine rays per frame for the rest (~3 ms) */
 #define F28_SLOPE_NZ         0.985f  /* ground tilted more than ~10 deg -> tilted slab */
 #define F28_SLOPE_MIN_NZ     0.5f    /* ...up to 60 deg (steeper = a step/column)  */
 #define F28_OVERHANG_CHECK   0.25f   /* raised surfaces get checked for open space beneath */
@@ -1298,30 +1255,12 @@ static int SlopeFrame28(const float gn[3], float cell, float rot[9], float u[3],
 
 /* Map one grid cell centred (dx,dy) from the blast, `cell` metres wide.
  * Returns rays used. */
-/* v48c: cell rays use the game's own ground-probe slot mask, which skips the
- * blast's flying rigid chunks (v48 log: 5/23 cells differed = the ones the recheck
- * rebuilt); a miss retries with all slots so nothing the mask lacks falls through. */
-static int g_cellFallback28 = 0;
-static int CellRayM28(float x0, float y0, float z0, float x1, float y1, float z1, float* p, float* n) {
-    g_slotMask = F28_GROUND_SLOT;                 /* layer walk: the mask only */
-    int h = GrawRaySeg(x0, y0, z0, x1, y1, z1, p, n);
-    g_slotMask = 0;
-    return h;
-}
-static int CellRay28(float x0, float y0, float z0, float x1, float y1, float z1, float* p, float* n) {
-    g_slotMask = F28_GROUND_SLOT;
-    int h = GrawRaySeg(x0, y0, z0, x1, y1, z1, p, n);
-    g_slotMask = 0;
-    if (h) return 1;
-    g_cellFallback28++;
-    return GrawRaySeg(x0, y0, z0, x1, y1, z1, p, n);
-}
 static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
     const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
     int rays = 1;
     g_cell28 = idx;
-    if (!CellRay28(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) {
+    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) {
         f->mMiss28++; f->cellHas28[idx] = 2; f->cellTop28[idx] = -1e30f; g_cell28 = -1; return rays;
     }
     f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
@@ -1337,19 +1276,19 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
         float p2[3], n2[3], under = 0.0f, nextZ = 0.0f, nn[3] = { 0, 0, 1 };
         int haveUnder = 0, haveNext = 0;
         rays++;
-        if (!CellRayM28(wx, wy, top - 0.05f, wx, wy, f->o28z, p2, n2)) break;      /* nothing below */
+        if (!GrawRaySeg(wx, wy, top - 0.05f, wx, wy, f->o28z, p2, n2)) break;      /* nothing below */
         if (n2[2] < -0.3f) {                         /* this layer's underside, from inside */
             under = p2[2]; haveUnder = 1;
             float p3[3], n3[3];
             rays++;
-            if (CellRayM28(wx, wy, under - 0.05f, wx, wy, f->o28z, p3, n3) && n3[2] > 0.3f) {
+            if (GrawRaySeg(wx, wy, under - 0.05f, wx, wy, f->o28z, p3, n3) && n3[2] > 0.3f) {
                 nextZ = p3[2]; nn[0] = n3[0]; nn[1] = n3[1]; nn[2] = n3[2]; haveNext = 1;
             }
         } else if (n2[2] > 0.3f) {                   /* the next surface down */
             nextZ = p2[2]; nn[0] = n2[0]; nn[1] = n2[1]; nn[2] = n2[2]; haveNext = 1;
             float p3[3], n3[3];
             rays++;
-            if (CellRayM28(wx, wy, nextZ + 0.05f, wx, wy, top + 0.01f, p3, n3) && n3[2] < -0.3f) {
+            if (GrawRaySeg(wx, wy, nextZ + 0.05f, wx, wy, top + 0.01f, p3, n3) && n3[2] < -0.3f) {
                 under = p3[2]; haveUnder = 1;
             }
         }
@@ -1540,8 +1479,20 @@ static void MapBeginWalls28(Burst28* f) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     unsigned nearM = NearBands28(f);
 #if F28_WALLS
-    for (int k = 0; k < F28_WALL_DIRS; k++)          /* (v48c: sight-mask diag removed: 0 differences) */
-        if (IsSyncWall28(k)) f->mRays28 += MapWallDir28(f, k, nearM);
+    for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) {
+        f->mRays28 += MapWallDir28(f, k, nearM);
+        float a = k * (6.2831853f / F28_WALL_DIRS), ux = cosf(a), uy = sinf(a);
+        for (int b = 0; b < f->mNBands28 && b < 8; b++) {     /* diag: AI line-of-sight mask */
+            if (!(nearM & (1u << b))) continue;
+            float z = f->mBands28[b], p[3], n[3];
+            g_slotMask = F28_LOS_SLOT;
+            int h = GrawRaySeg(f->o28x, f->o28y, z, f->o28x + ux * F28_WALL_RANGE, f->o28y + uy * F28_WALL_RANGE, z, p, n);
+            g_slotMask = 0;
+            f->mRays28++; f->losRays28++;
+            float d = h ? sqrtf((p[0] - f->o28x) * (p[0] - f->o28x) + (p[1] - f->o28y) * (p[1] - f->o28y)) : 99.0f;
+            if (f->wallD28[k][b] > 0.0f && d > f->wallD28[k][b] + 0.2f) f->losDiff28++;
+        }
+    }
 #endif
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->mSyncMs28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
@@ -1557,6 +1508,17 @@ static void MapBeginCells28(Burst28* f, float bx, float bz, float r) {
         if ((c->dx == 0.0f && c->dy == 0.0f) || ddx * ddx + ddz * ddz <= (r + c->size * 0.5f) * (r + c->size * 0.5f)) {
             f->mRays28 += MapCell28(f, c->dx, c->dy, c->size, i);
             f->cellDone28[i] = 1; f->mSyncCells28++;
+            {   /* diag: does the game's ground mask see the same first surface? */
+                float gp[3], gq[3], wx = f->o28x + c->dx, wy = f->o28y + c->dy;
+                g_slotMask = F28_GROUND_SLOT;
+                int gh = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, gp, gq);
+                g_slotMask = 0;
+                f->mRays28++; f->gmCells28++;
+                if (f->cellHas28[i] == 1) {
+                    float d = gh ? f->cellTop28[i] - gp[2] : 99.0f;
+                    if (d > 0.15f) { f->gmDiff28++; if (d > f->gmMax28) f->gmMax28 = d; }
+                }
+            }
         }
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
@@ -1616,7 +1578,7 @@ static void RecheckStep28(Burst28* f, int budget) {
         if (f->cellHas28[i] != 1) continue;
         if (c->dx * c->dx + c->dy * c->dy > F28_RECHECK_R * F28_RECHECK_R) continue;
         float wx = f->o28x + c->dx, wy = f->o28y + c->dy, p[3], n[3];
-        int hit = CellRay28(wx, wy, f->mTop28, wx, wy, f->o28z, p, n);
+        int hit = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p, n);
         budget--; f->rcRays28++;
         if (hit && p[2] >= f->cellTop28[i] - 0.1f) continue;          /* unchanged (or higher) */
         /* something that was there has moved: rebuild this cell */
@@ -1663,10 +1625,10 @@ static void RecheckStep28(Burst28* f, int budget) {
         f->rcPass28++; f->rcCur28 = 0;
         if (f->rcPass28 >= F28_RECHECK_PASSES) {
             ShimLog("  fluid[%d] burst %d: recheck done: %d cells + %d wall directions rebuilt (moving objects, "
-                    "e.g. the blast's own chunks), %d rays; ground-mask misses retried with all slots so far: %d; "
-                    "scenes: %ld created, %ld reused",
-                    f->fidx, f->bidx, f->rcFixed28, f->wrFixed28, f->rcRays28, g_cellFallback28,
-                    g28Created, g28Reused);
+                    "e.g. the blast's own chunks), %d rays; diag: up-front cells vs game ground mask %d/%d differ "
+                    "(max %.2f m), up-front wall rays vs game sight mask %d/%d see nearer hits",
+                    f->fidx, f->bidx, f->rcFixed28, f->wrFixed28, f->rcRays28, f->gmDiff28, f->gmCells28,
+                    f->gmMax28, f->losDiff28, f->losRays28);
             CacheStore28(f);
         }
     }
@@ -1719,74 +1681,6 @@ static int StepRelease28(Burst28* f) {
         ShimLog("  fluid[%d] burst %d: released over %d frames, %.2f ms total (max %.2f ms/frame)",
                 f->fidx, f->bidx, f->relFrames28, f->relMs28, f->relMaxMs28);
     return done;
-}
-
-/* v48c: background clean-up of a finished burst (see g28SdkLock). */
-static DWORD WINAPI Release28Worker(void*) {
-    for (;;) {
-        WaitForSingleObject(g28Evt, 100);
-        while (g28Qh != g28Qt) {
-            Burst28* f = g28Q[g28Qh % F28_RELQ];
-            LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
-            int ok = 1, nAct = 0;
-            EnterCriticalSection(&g28SdkLock);
-            __try {
-                if (f->fluid28) ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
-                f->fluid28 = NULL;
-                for (int i = 0; i < f->nRec28; i++) {
-                    void* a = f->rec28[i].actor;
-                    if (a) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); nAct++; }
-                    f->rec28[i].actor = NULL;
-                }
-            } __except(EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
-            LeaveCriticalSection(&g28SdkLock);
-            void* scene = f->scene28; f->scene28 = NULL; f->fluid28 = NULL;
-            Free28(f);                                       /* buffers only now */
-            EnterCriticalSection(&g28PoolLock);
-            const char* where = "pooled";
-            if (ok && g28nPool < F28_POOL_MAX) g28Pool[g28nPool++] = scene;
-            else if (g28nOrphan < F28_POOL_MAX) { g28Orphan[g28nOrphan++] = scene; where = ok ? "pool full" : "after an EXCEPTION"; }
-            else where = "LEAKED (pool and orphan list full)";
-            LeaveCriticalSection(&g28PoolLock);
-            QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-            LONG n = InterlockedIncrement(&g28Cleaned);
-            if (n <= 5 || strcmp(where, "pooled") != 0)
-                ShimLog("  fluid[%d] burst %d: cleaned up in the background: fluid + %d boxes in %.2f ms, scene %s",
-                        f->fidx, f->bidx, nAct, (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, where);
-            HeapFree(GetProcessHeap(), 0, f);
-            InterlockedIncrement(&g28Qh);
-        }
-    }
-#pragma warning(suppress: 4702)
-    return 0;
-}
-
-/* Game thread: hand a finished burst to the worker. 0 = queue full / no worker. */
-static int Handoff28(Burst28* f) {
-    if (!g28Worker || g28Qt - g28Qh >= F28_RELQ - 1 || !f->scene28) return 0;
-    g28Q[g28Qt % F28_RELQ] = f;
-    InterlockedIncrement(&g28Qt);
-    SetEvent(g28Evt);
-    return 1;
-}
-
-/* Game thread: a scene from the pool, else a new one. */
-static void* GetScene28(const void* sd, int* reused) {
-    void* sc = NULL, *orphan = NULL;
-    EnterCriticalSection(&g28PoolLock);
-    if (g28nPool) sc = g28Pool[--g28nPool];
-    if (g28nOrphan) orphan = g28Orphan[--g28nOrphan];
-    LeaveCriticalSection(&g28PoolLock);
-    *reused = sc != NULL;
-    if (sc && !orphan) { InterlockedIncrement(&g28Reused); return sc; }
-    EnterCriticalSection(&g28SdkLock);
-    __try {
-        if (orphan) ((PFN28_Release)VT28(g28Sdk, 5))(g28Sdk, NULL, orphan);   /* rare: pool overflow */
-        if (!sc) sc = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { if (!*reused) sc = NULL; }
-    LeaveCriticalSection(&g28SdkLock);
-    if (sc) InterlockedIncrement(*reused ? &g28Reused : &g28Created);
-    return sc;
 }
 
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
@@ -1845,9 +1739,14 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     }
 
     /* the scene first: the up-front mapping puts its boxes straight into it */
-    BYTE sd[0xA4]; Scene28Desc(sd);
-    int sceneReused = 0;
-    f->scene28 = GetScene28(sd, &sceneReused);              /* v48c: pooled scenes */
+    BYTE sd[0xA4]; ZeroMemory(sd, sizeof(sd));
+    F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
+    F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
+    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
+    U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
+    U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
+    __try { f->scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, NULL, sd); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { f->scene28 = NULL; }
     if (!f->scene28) {
         ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED", f->fidx);
         HeapFree(GetProcessHeap(), 0, ipos); HeapFree(GetProcessHeap(), 0, ivel);
@@ -2118,14 +2017,10 @@ static void Tick28(DummyFluid* fl, float dt) {
     unsigned live = 0;
     for (int i = 0; i < fl->nB28; i++) TickBurst28(fl, fl->b28[i], dt, &live);
     for (int i = 0; i < fl->nB28; ) {             /* finished bursts: staged release (v47l) */
-        Burst28* b = fl->b28[i];
-        int gone = 0;
-        if (b->dead28) {                          /* v48c: the worker cleans it up (and frees it) */
-            if (!b->relFrames28 && Handoff28(b)) gone = 1;
-            else if (StepRelease28(b)) { HeapFree(GetProcessHeap(), 0, b); gone = 1; }
-        }
-        if (gone) { fl->b28[i] = fl->b28[--fl->nB28]; fl->b28[fl->nB28] = NULL; }
-        else i++;
+        if (fl->b28[i]->dead28 && StepRelease28(fl->b28[i])) {
+            HeapFree(GetProcessHeap(), 0, fl->b28[i]);
+            fl->b28[i] = fl->b28[--fl->nB28]; fl->b28[fl->nB28] = NULL;
+        } else i++;
     }
     if (fl->numOut) __try { *fl->numOut = live; } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -2873,7 +2768,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v48c for GRAW (ground-mask scan, background clean-up + scene pool, 2 ms scan slice, 1500 debris, per-surface colour) ===");
+        ShimLog("=== PhysX Shim v48b for GRAW (walls/objects/slopes, scan reuse, chunk filter, 1500 debris, 6 m/s throw, per-surface colour, 9 cm) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
