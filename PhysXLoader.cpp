@@ -203,7 +203,7 @@ typedef struct {
 typedef struct DummyFluid DummyFluid;
 #define MAX_BURSTS28 8        /* simultaneous 2.8 bursts per game fluid (rapid rockets add emitters) */
 struct Burst28;
-typedef struct { float c[3], h[3], r[9]; int kind; void* actor; } SBox28;   /* a box actor (local Y-up) */
+typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; } SBox28;   /* a box actor (local Y-up) */
 #define WHIT28_MAX 64
 typedef struct { float px, py, nx, ny, d; } WallHit28;                     /* wall at blast height (world) */
 
@@ -292,6 +292,13 @@ typedef struct Burst28 {
     int         fromCache28, cacheFrom28;
     float       covX28, covY28, covR28; /* cells within covR of (covX,covY) came with the cache */
     WallHit28   whit28[WHIT28_MAX];     /* walls at blast height, for this map's cache entry */
+    float       cellTop28[1024];        /* first surface hit per cell (v47m recheck) */
+    BYTE        cellHas28[1024];        /* 1 = cell mapped by this burst (2 = and its ray missed) */
+    int         rcPass28, rcCur28, rcFixed28, rcRays28, rcAt28;
+    int         gmDiff28, gmCells28;    /* up-front cells disagreeing with the ground mask (diag) */
+    float       wallD28[48][8];         /* first-pass wall distance per direction/height (0 = not cast, -1 = miss) */
+    int         wrFixed28, losDiff28, losRays28;
+    float       gmMax28;
     int         nWhit28;
     int         relCur28, relFrames28;  /* staged release */
     double      relMs28, relMaxMs28;
@@ -836,7 +843,21 @@ static BOOL Init28() {
  * centre ray can report the impact height) still finds the real floor. */
 static char g_floorRays[128];   /* raw ray results of the last Floor28 call, for the log */
 
+/* v47m: the game's own vertical ground probes use this slot mask (raylearn log,
+ * v47e); with the all-slots default, the floor rays hit the explosion's flying
+ * rigid chunks (v47l log: 0.95 0.35 0.20 1.03 1.54 on a road at -0.1). */
+#define F28_GROUND_SLOT 0x0000000800208002ui64
+#define F28_LOS_SLOT    0x000000080333A000ui64   /* the game's horizontal (AI sight) rays */
+static int g_floorMask28 = 0;     /* 1 = the last Floor28 used the ground mask */
+static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHits, unsigned __int64 mask);
 static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
+    float z = Floor28Mask(ox, oy, oz, fallback, nHits, F28_GROUND_SLOT);
+    g_floorMask28 = 1;
+    if (*nHits >= 3) return z;
+    g_floorMask28 = 0;
+    return Floor28Mask(ox, oy, oz, fallback, nHits, 0);
+}
+static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHits, unsigned __int64 mask) {
     static const float off[5][2] = { {0,0}, {0.75f,0}, {-0.75f,0}, {0,0.75f}, {0,-0.75f} };
     float z[5]; int n = 0, pos = 0;
     g_floorRays[0] = 0;
@@ -845,8 +866,10 @@ static float Floor28(float ox, float oy, float oz, float fallback, int* nHits) {
          * roof 11.17 m) still counts that surface, if it faces up -- otherwise
          * the debris dropped to the street 10 m below. */
         float hp[3], hn[3], hz = 0.0f;
+        g_slotMask = mask;
         int hit = GrawRaySeg(ox + off[i][0], oy + off[i][1], oz + 0.6f,
                              ox + off[i][0], oy + off[i][1], oz - 1000.0f, hp, hn);
+        g_slotMask = 0;
         if (hit) hz = hp[2];
         if (pos < 100)
             pos += _snprintf(g_floorRays + pos, sizeof(g_floorRays) - pos,
@@ -925,7 +948,9 @@ static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZER
 #define F28_CACHE_SLOTS      4       /* recent scans kept for repeat hits (v47l)                    */
 #define F28_CACHE_SECS       20.0f
 #define F28_CACHE_DIST       2.0f    /* reuse a scan for a blast this close to it (m)               */
-#define F28_RELEASE_PER_FRAME 150    /* box actors released per frame when a burst ends             */
+#define F28_RELEASE_PER_FRAME 100    /* box actors released per frame when a burst ends             */
+#define F28_RECHECK_PASSES   2       /* re-ray cells near the blast at ~0.3 s / ~0.75 s (v47m)        */
+#define F28_RECHECK_R        3.5f
 
 #pragma pack(push, 4)
 class Box28Desc {                      /* stand-in for the SDK's NxBoxShapeDesc */
@@ -1086,6 +1111,7 @@ static void BuildCellOrder28() {
  * at the blast height (spawn push / burst aim). */
 #define SBOX28_MAX 256
 static int    g_kind28 = 0;                /* 0 column, 1 slope (kinematic), 2 slab, 3 wall */
+static int    g_cell28 = -1;               /* cell index of the boxes being made (-1 = walls/replay) */
 static SBox28 g_sbox28[SBOX28_MAX];
 static int    g_nSBox28 = 0, g_recSBox28 = 0;
 static WallHit28 g_whit28[WHIT28_MAX];
@@ -1139,7 +1165,7 @@ static int AddBox28(Burst28* f, const float c[3], const float h[3], const float*
     f->mBoxes28++;
     SBox28 r;
     memcpy(r.c, c, 12); memcpy(r.h, h, 12); memcpy(r.r, rot ? rot : I, 36);
-    r.kind = g_kind28; r.actor = a;
+    r.kind = g_kind28; r.actor = a; r.cell = g_cell28;
     if (f->nRec28 >= f->capRec28) {                  /* every box: scan cache + staged release */
         int nc = f->capRec28 ? f->capRec28 * 2 : 512;
         SBox28* nr = f->rec28 ? (SBox28*)HeapReAlloc(GetProcessHeap(), 0, f->rec28, nc * sizeof(SBox28))
@@ -1177,11 +1203,15 @@ static int SlopeFrame28(const float gn[3], float cell, float rot[9], float u[3],
 
 /* Map one grid cell centred (dx,dy) from the blast, `cell` metres wide.
  * Returns rays used. */
-static int MapCell28(Burst28* f, float dx, float dy, float cell) {
+static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
     const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
     int rays = 1;
-    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) { f->mMiss28++; return rays; }
+    g_cell28 = idx;
+    if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p1, n1)) {
+        f->mMiss28++; f->cellHas28[idx] = 2; f->cellTop28[idx] = -1e30f; g_cell28 = -1; return rays;
+    }
+    f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
     float gz = p1[2], gn[3] = { n1[0], n1[1], n1[2] };
     /* v47k: walk down through STACKED layers (roof, a block hanging under it,
      * balconies...). Every layer with open space beneath becomes a floating
@@ -1248,6 +1278,7 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell) {
         g_kind28 = 0; AddBox28(f, c, h, NULL);
         f->mCols28++;
     }
+    g_cell28 = -1;
     return rays;
 }
 
@@ -1265,6 +1296,7 @@ static unsigned NearBands28(const Burst28* f) {
  * give the spawn push and burst aim). Returns rays used. */
 static int IsSyncWall28(int k) { return (k & 3) == 0; }
 static int MapWallDir28(Burst28* f, int k, unsigned mask) {
+    g_cell28 = -(100 + k);
     float a = k * (6.2831853f / F28_WALL_DIRS);
     float ux = cosf(a), uy = sinf(a), ox = f->o28x, oy = f->o28y;
     const int nb = f->mNBands28;
@@ -1276,6 +1308,7 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         if (!(mask & (1u << b))) continue;
         float z = f->mBands28[b], p[3], n[3];
         rays++;
+        if (k < 48 && b < 8) f->wallD28[k][b] = -1.0f;
         if (!GrawRaySeg(ox, oy, z, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
         float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
         if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
@@ -1283,6 +1316,7 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
         N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
         D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+        if (k < 48 && b < 8 && f->wallD28[k][b] <= 0.0f) f->wallD28[k][b] = D[b] > 0.01f ? D[b] : 0.01f;
         if (nearM & (1u << b)) {                               /* a wall at the blast height */
             if (D[b] < f->mNearest28) { f->mNearest28 = D[b]; f->mWallNX28 = N[b][0]; f->mWallNY28 = N[b][1]; }
             if (g_recSBox28 && g_nWHit28 < WHIT28_MAX) {
@@ -1311,6 +1345,7 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         f->mWalls28++;
         b0 = b1 + 1;
     }
+    g_cell28 = -1;
     return rays;
 }
 
@@ -1339,9 +1374,12 @@ static void CacheStore28(const Burst28* f) {
     SBox28* nb = (SBox28*)HeapAlloc(GetProcessHeap(), 0, f->nRec28 * sizeof(SBox28));
     if (!nb) return;
     if (c->box) HeapFree(GetProcessHeap(), 0, c->box);
-    memcpy(nb, f->rec28, f->nRec28 * sizeof(SBox28));
-    for (int i = 0; i < f->nRec28; i++) nb[i].actor = NULL;
-    c->box = nb; c->n = f->nRec28;
+    int n = 0;
+    for (int i = 0; i < f->nRec28; i++) {
+        if (f->rec28[i].cell == -2 || !f->rec28[i].actor) continue;  /* removed / rebuilt */
+        nb[n] = f->rec28[i]; nb[n].actor = NULL; nb[n].cell = -1; n++;
+    }
+    c->box = nb; c->n = n;
     memcpy(c->wh, f->whit28, sizeof(c->wh)); c->nwh = f->nWhit28;
     c->ox = f->o28x; c->oy = f->o28y; c->o28z = f->o28z; c->floorZ = f->mFloor28; c->blastZ = f->mBlastZ28;
     c->bidx = f->bidx; c->tick = GetTickCount(); c->used = 1;
@@ -1362,6 +1400,7 @@ static MapCache28* CacheFind28(float ox, float oy, float floorZ, float blastZ) {
 
 /* Replay a cached map into this burst's scene (shifted to its local frame). */
 static void CacheReplay28(Burst28* f, MapCache28* c) {
+    g_cell28 = -1;
     const float sx = c->ox - f->o28x, sy = c->o28z - f->o28z, sz = c->oy - f->o28y;
     for (int i = 0; i < c->n; i++) {
         const SBox28* b = &c->box[i];
@@ -1379,6 +1418,7 @@ static void CacheReplay28(Burst28* f, MapCache28* c) {
     f->fromCache28 = 1; f->cacheFrom28 = c->bidx;
     f->covX28 = sx; f->covY28 = sz; f->covR28 = F28_MAP_RADIUS - 0.75f;
     f->mWall28 = F28_WALL_DIRS;                    /* walls came with the cache */
+    f->rcPass28 = 99;                              /* cached maps are already rechecked */
     c->tick = GetTickCount();                      /* a barrage keeps it alive */
 }
 
@@ -1387,7 +1427,20 @@ static void MapBeginWalls28(Burst28* f) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     unsigned nearM = NearBands28(f);
 #if F28_WALLS
-    for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) f->mRays28 += MapWallDir28(f, k, nearM);
+    for (int k = 0; k < F28_WALL_DIRS; k++) if (IsSyncWall28(k)) {
+        f->mRays28 += MapWallDir28(f, k, nearM);
+        float a = k * (6.2831853f / F28_WALL_DIRS), ux = cosf(a), uy = sinf(a);
+        for (int b = 0; b < f->mNBands28 && b < 8; b++) {     /* diag: AI line-of-sight mask */
+            if (!(nearM & (1u << b))) continue;
+            float z = f->mBands28[b], p[3], n[3];
+            g_slotMask = F28_LOS_SLOT;
+            int h = GrawRaySeg(f->o28x, f->o28y, z, f->o28x + ux * F28_WALL_RANGE, f->o28y + uy * F28_WALL_RANGE, z, p, n);
+            g_slotMask = 0;
+            f->mRays28++; f->losRays28++;
+            float d = h ? sqrtf((p[0] - f->o28x) * (p[0] - f->o28x) + (p[1] - f->o28y) * (p[1] - f->o28y)) : 99.0f;
+            if (f->wallD28[k][b] > 0.0f && d > f->wallD28[k][b] + 0.2f) f->losDiff28++;
+        }
+    }
 #endif
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     f->mSyncMs28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
@@ -1401,8 +1454,19 @@ static void MapBeginCells28(Burst28* f, float bx, float bz, float r) {
         const Cell28* c = &g_cells28[i];
         float ddx = c->dx - bx, ddz = c->dy - bz;
         if ((c->dx == 0.0f && c->dy == 0.0f) || ddx * ddx + ddz * ddz <= (r + c->size * 0.5f) * (r + c->size * 0.5f)) {
-            f->mRays28 += MapCell28(f, c->dx, c->dy, c->size);
+            f->mRays28 += MapCell28(f, c->dx, c->dy, c->size, i);
             f->cellDone28[i] = 1; f->mSyncCells28++;
+            {   /* diag: does the game's ground mask see the same first surface? */
+                float gp[3], gq[3], wx = f->o28x + c->dx, wy = f->o28y + c->dy;
+                g_slotMask = F28_GROUND_SLOT;
+                int gh = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, gp, gq);
+                g_slotMask = 0;
+                f->mRays28++; f->gmCells28++;
+                if (f->cellHas28[i] == 1) {
+                    float d = gh ? f->cellTop28[i] - gp[2] : 99.0f;
+                    if (d > 0.15f) { f->gmDiff28++; if (d > f->gmMax28) f->gmMax28 = d; }
+                }
+            }
         }
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
@@ -1429,7 +1493,7 @@ static void MapStep28(Burst28* f, int budget) {
             float ddx = c->dx - f->covX28, ddz = c->dy - f->covY28;
             if (ddx * ddx + ddz * ddz <= f->covR28 * f->covR28) continue;
         }
-        int r = MapCell28(f, c->dx, c->dy, c->size);
+        int r = MapCell28(f, c->dx, c->dy, c->size, i);
         budget -= r; f->mRays28 += r;
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
@@ -1443,7 +1507,78 @@ static void MapStep28(Burst28* f, int budget) {
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
                 f->mMaxMs28, f->mRays28, g_nCells28, f->mMiss28, f->mCols28, f->mSlopes28, f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
-        CacheStore28(f);
+        if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
+    }
+}
+
+/* v47m: the explosion's own rigid chunks are in the air while the area is
+ * mapped, and every chunk above a cell became a solid column (the "square
+ * of ground the debris won't go to"). Chunks move, the world doesn't: after
+ * F28_RECHECK_AT frames, cells near the blast are rayed again, and a cell
+ * whose first surface DROPPED (or vanished) is remapped. Only ever lowers. */
+static void RecheckStep28(Burst28* f, int budget) {
+    if (f->rcPass28 >= F28_RECHECK_PASSES || !f->mDone28) return;
+    static const int at[3] = { 18, 45, 90 };
+    if ((int)f->frames28 < at[f->rcPass28]) return;
+    while (budget > 0 && f->rcCur28 < g_nCells28) {
+        int i = f->rcCur28++;
+        const Cell28* c = &g_cells28[i];
+        if (f->cellHas28[i] != 1) continue;
+        if (c->dx * c->dx + c->dy * c->dy > F28_RECHECK_R * F28_RECHECK_R) continue;
+        float wx = f->o28x + c->dx, wy = f->o28y + c->dy, p[3], n[3];
+        int hit = GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->o28z, p, n);
+        budget--; f->rcRays28++;
+        if (hit && p[2] >= f->cellTop28[i] - 0.1f) continue;          /* unchanged (or higher) */
+        /* something that was there has moved: rebuild this cell */
+        for (int r = 0; r < f->nRec28; r++) {
+            SBox28* b = &f->rec28[r];
+            if (b->cell == i && b->actor) {
+                __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
+                __except(EXCEPTION_EXECUTE_HANDLER) {}
+                b->actor = NULL; b->cell = -2;                      /* dropped from the map */
+            }
+        }
+        int rr = MapCell28(f, c->dx, c->dy, c->size, i);
+        budget -= rr; f->rcRays28 += rr; f->rcFixed28++;
+    }
+    if (f->rcCur28 >= g_nCells28 && budget > 0) {
+        /* walls: an up-front direction whose hit moved AWAY (or vanished) hit a
+         * moving chunk -- drop its boxes and ray it again */
+        const unsigned nearM = NearBands28(f), all = (1u << f->mNBands28) - 1;
+        for (int k = 0; k < F28_WALL_DIRS && k < 48; k++) {
+            if (!IsSyncWall28(k)) continue;
+            float a = k * (6.2831853f / F28_WALL_DIRS), ux = cosf(a), uy = sinf(a);
+            int moved = 0;
+            for (int b = 0; b < f->mNBands28 && b < 8 && !moved; b++) {
+                if (!(nearM & (1u << b)) || f->wallD28[k][b] <= 0.0f || f->wallD28[k][b] > F28_RECHECK_R) continue;
+                float z = f->mBands28[b], p[3], n[3];
+                int h = GrawRaySeg(f->o28x, f->o28y, z, f->o28x + ux * F28_WALL_RANGE, f->o28y + uy * F28_WALL_RANGE, z, p, n);
+                f->rcRays28++;
+                float d = h ? sqrtf((p[0] - f->o28x) * (p[0] - f->o28x) + (p[1] - f->o28y) * (p[1] - f->o28y)) : 99.0f;
+                if (d > f->wallD28[k][b] + 0.2f) moved = 1;
+            }
+            if (!moved) continue;
+            for (int r = 0; r < f->nRec28; r++) {
+                SBox28* bx = &f->rec28[r];
+                if (bx->cell == -(100 + k) && bx->actor) {
+                    __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, bx->actor); f->mBoxes28--; }
+                    __except(EXCEPTION_EXECUTE_HANDLER) {}
+                    bx->actor = NULL; bx->cell = -2;
+                }
+            }
+            for (int b = 0; b < 8; b++) f->wallD28[k][b] = 0.0f;
+            f->rcRays28 += MapWallDir28(f, k, all);
+            f->wrFixed28++;
+        }
+        f->rcPass28++; f->rcCur28 = 0;
+        if (f->rcPass28 >= F28_RECHECK_PASSES) {
+            ShimLog("  fluid[%d] burst %d: recheck done: %d cells + %d wall directions rebuilt (moving objects, "
+                    "e.g. the blast's own chunks), %d rays; diag: up-front cells vs game ground mask %d/%d differ "
+                    "(max %.2f m), up-front wall rays vs game sight mask %d/%d see nearer hits",
+                    f->fidx, f->bidx, f->rcFixed28, f->wrFixed28, f->rcRays28, f->gmDiff28, f->gmCells28,
+                    f->gmMax28, f->losDiff28, f->losRays28);
+            CacheStore28(f);
+        }
     }
 }
 
@@ -1468,11 +1603,11 @@ static int InSBox28(const float p[3], float margin) {
 static int StepRelease28(Burst28* f) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
-        if (f->fluid28 && f->scene28) {
-            ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
-            f->fluid28 = NULL;
-        }
         int budget = F28_RELEASE_PER_FRAME;
+        if (f->fluid28 && f->scene28) {                  /* the fluid gets a frame of its own */
+            ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
+            f->fluid28 = NULL; budget = 0;
+        }
         while (budget > 0 && f->relCur28 < f->nRec28) {
             void* a = f->rec28[f->relCur28++].actor;
             if (a && f->scene28) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); budget--; }
@@ -1512,6 +1647,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
+    const int floorMaskUsed = g_floorMask28;
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
     BuildCellOrder28();
     /* local frame: origin at the blast X,Y; local y=0 is the 2.8 ground plane,
@@ -1711,8 +1847,9 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
                 lb->c[0], lb->c[1], lb->c[2], lb->h[0], lb->h[1], lb->h[2], sx, cy, sz);
     }
     ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, %u particles (%u spawn spots inside boxes skipped), "
-            "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 rays: %s) speed=%.1f m/s",
-            f->fidx, f->bidx, fl->nB28, k, skipped, em->ox, em->oy, em->oz, floorZ, nHits, g_floorRays, speed);
+            "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
+            f->fidx, f->bidx, fl->nB28, k, skipped, em->ox, em->oy, em->oz, floorZ, nHits,
+            floorMaskUsed ? "ground-mask" : "all-slot", g_floorRays, speed);
     if (mc)
         ShimLog("  fluid[%d] burst %d: REUSED the scan of burst %d (%.2f m away): %d boxes replayed",
                 f->fidx, f->bidx, f->cacheFrom28, sqrtf(f->covX28 * f->covX28 + f->covY28 * f->covY28), f->mBoxes28);
@@ -1749,6 +1886,7 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
 static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) {
     if (f->dead28) return;
     if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
+    else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
         DWORD es = 0;
@@ -2578,7 +2716,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         g_logFile = fopen(logPath, "w");
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v47l-red for GRAW (scan reuse, smaller up-front scan, staged release, debris slides off slopes, RED test tint) ===");
+        ShimLog("=== PhysX Shim v47m-red for GRAW (ignore the blast's flying chunks when mapping, scan reuse, slopes slide, RED test tint) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
