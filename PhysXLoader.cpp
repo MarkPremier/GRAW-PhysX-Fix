@@ -147,6 +147,7 @@ static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = c
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
+static int      g_cfgStyle       = 1;                /* v58 Style: 1 stream (the effect's own emitter), 0 ball (v48-v57) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -247,6 +248,8 @@ struct Burst28;
 typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; void* mesh; int cvx; float cv[12], thick; } SBox28;
 #define WHIT28_MAX 64
 typedef struct { float px, py, nx, ny, d; } WallHit28;                     /* wall at blast height (world) */
+#define F28_TWINS       256   /* v58: chunk twins per burst -- the nearest ones */
+#define F28_TWINS_KEEP  288   /* ...an existing twin stays until it drops below this rank (no churn at the edge) */
 
 typedef struct {
     DWORD*      vtable;   /* MUST be first -- emitter vtable */
@@ -259,6 +262,8 @@ typedef struct {
     float       accum;
     int         emitted;      /* one-shot burst latch */
     float       floorZ;       /* real ground below blast (engine raycast) */
+    float       ax, ay, az;   /* v58: emission axis (the emitter's local Z, world Z-up) */
+    float       randAngle;    /* v58: cone half-angle (radians) around it */
 } DummyEmitter;
 
 struct DummyFluid {
@@ -360,9 +365,19 @@ typedef struct Burst28 {
     int         nCorner28, mCvx28, mCornerRays28, mCvxFail28;
     int         mRoofCvx28;             /* v51: of them on sloped roofs / balconies */
     /* v51: the game's own flying chunks near this burst, as kinematic twins */
-    struct { void* game; void* twin; DWORD seen; float lp[12]; } chunk28[256];   /* v56: lp = last pose sent */
+    struct { void* game; void* twin; DWORD seen; float lp[12]; } chunk28[F28_TWINS_KEEP];   /* v56: lp = last pose sent */
     int         nChunk28, chunkMade28, chunkFail28, mChunkSkip28;
     int         chunkMoved28, chunkStill28, chunkCaps28;   /* v56: twin moves sent / skipped (at rest), capsule shapes copied */
+    int         chunkCandMax28, chunkDropped28;            /* v58: most chunks in range at once; twins dropped for nearer ones */
+    float       srcLY28;                /* v58: spawn height, local Y (chunk ranking) */
+    /* v58: Style=stream -- the effect's own emitter: a point at the impact streaming
+     * emRate28 particles/s into a cone around the emitter axis, no particle interaction */
+    int         stream28;
+    unsigned    emLeft28, emAdded28;
+    float       emRate28, emAcc28, emSpeed28, emCos28, emT28;
+    float       emPos28[3];             /* local Y-up */
+    float       emAx28[3];              /* world Z-up, unit */
+    float       aim28[WHIT28_MAX][2]; int nAim28;   /* walls to spray away from */
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -2093,6 +2108,60 @@ static void* GetScene28(const void* sd, int* reused) {
 }
 
 /* Create this explosion's debris as a real 2.8.3 fluid. Caller holds g_fluidLock. */
+/* v58: one streamed particle -- at the emit point (1 cm jitter), in a uniform cone
+ * around the emitter axis, at the effect's speed +-25%; into-wall parts reflected. */
+#define F28_STREAM_WALL 0.15f   /* emit point kept this far off a wall the blast touches */
+#define F28_STREAM_BATCH 512    /* most particles added per tick */
+typedef DWORD (__fastcall *PFN28_Add)(void*, void*, const void*, DWORD);
+static void StreamOne28(const Burst28* f, float* pos, float* vel) {
+    const float ax = f->emAx28[0], ay = f->emAx28[1], az = f->emAx28[2];
+    float ux, uy, uz;                                       /* u, w: perpendicular to the axis */
+    if (fabsf(az) < 0.9f) { ux = ay; uy = -ax; uz = 0.0f; } else { ux = 0.0f; uy = az; uz = -ay; }
+    float ul = sqrtf(ux * ux + uy * uy + uz * uz); ux /= ul; uy /= ul; uz /= ul;
+    const float wx = ay * uz - az * uy, wy = az * ux - ax * uz, wz = ax * uy - ay * ux;
+    const float c = 1.0f - FastRand() * (1.0f - f->emCos28), sn = sqrtf(c < 1.0f ? 1.0f - c * c : 0.0f);
+    const float ph = 6.2831853f * FastRand(), cp = cosf(ph), sp = sinf(ph);
+    float dx = ax * c + (ux * cp + wx * sp) * sn, dy = ay * c + (uy * cp + wy * sp) * sn, dz = az * c + (uz * cp + wz * sp) * sn;
+    const float s = f->emSpeed28 * (0.75f + 0.5f * FastRand());
+    float vx = dx * s, vy = dy * s, vz = dz * s;            /* world Z-up */
+    for (int w = 0; w < f->nAim28; w++) {
+        float vn = vx * f->aim28[w][0] + vy * f->aim28[w][1];
+        if (vn < 0.0f) { vx -= 2.0f * vn * f->aim28[w][0]; vy -= 2.0f * vn * f->aim28[w][1]; }
+    }
+    pos[0] = f->emPos28[0] + 0.01f * (FastRand() * 2.0f - 1.0f);
+    pos[1] = f->emPos28[1] + 0.01f * FastRand();
+    pos[2] = f->emPos28[2] + 0.01f * (FastRand() * 2.0f - 1.0f);
+    vel[0] = vx; vel[1] = vz; vel[2] = vy;                  /* Z-up -> local Y-up */
+}
+/* Each tick (scene collected, before the next step starts): add this tick's share. */
+static void StreamEmit28(Burst28* f, float dt) {
+    if (!f->emLeft28 || !f->fluid28) return;
+    f->emT28 += dt;
+    f->emAcc28 += f->emRate28 * dt;
+    DWORD cnt = (DWORD)f->emAcc28;
+    if (cnt > f->emLeft28) cnt = f->emLeft28;
+    if (cnt > F28_STREAM_BATCH) cnt = F28_STREAM_BATCH;
+    if (!cnt) return;
+    f->emAcc28 -= (float)cnt;
+    static float p[F28_STREAM_BATCH * 3], v[F28_STREAM_BATCH * 3];
+    for (DWORD i = 0; i < cnt; i++) StreamOne28(f, &p[i * 3], &v[i * 3]);
+    BYTE pd[0x40]; ZeroMemory(pd, sizeof(pd));
+    DWORD n = cnt;
+    U28(pd, 0x00) = (DWORD)&n; U28(pd, 0x04) = (DWORD)p; U28(pd, 0x08) = (DWORD)v;
+    U28(pd, 0x20) = 12; U28(pd, 0x24) = 12;
+    DWORD added = 0;
+    __try { added = ((PFN28_Add)VT28(f->fluid28, 5))(f->fluid28, NULL, pd, 0); }    /* addParticles(pd, appendIds=false) */
+    __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  fluid[%d] burst %d: exception adding streamed particles -- stream stopped", f->fidx, f->bidx);
+        f->emLeft28 = 0; return;
+    }
+    f->emLeft28 -= cnt; f->emAdded28 += added;
+    if (!f->emLeft28)
+        ShimLog("  fluid[%d] burst %d: stream done: %u particles in %.2f s along (%.2f, %.2f, %.2f), cone %.0f deg",
+                f->fidx, f->bidx, f->emAdded28, f->emT28, f->emAx28[0], f->emAx28[1], f->emAx28[2],
+                acosf(f->emCos28) * 57.29578f);
+}
+
 static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     fl->tried28 = 1;
     if (!Init28()) return FALSE;
@@ -2112,7 +2181,9 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     ChunkBlast(em->ox, em->oy, em->oz);                      /* v54: for the offset calibration */
     if (g_cfgTrace) ChunkDiagBlast(em->ox, em->oy, em->oz, fl->ownerScene);   /* v53b diagnostic (PhysXTrace=1) */
     const int floorMaskUsed = g_floorMask28;
+    const int stream = g_cfgStyle == 1;                      /* v58 */
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
+    const float spawnR = stream ? 0.3f : ballR;              /* v58: the emit point needs room, not a ball */
     BuildCellOrder28();
     /* local frame: origin at the blast X,Y; local y=0 is the 2.8 ground plane,
      * a safety net F28_MAP_DOWN below the floor (mapped boxes are the real ground) */
@@ -2197,7 +2268,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     /* spawn just above the surface under the blast, and off any wall it touches */
     float bcx = em->ox, bcy = em->oy;                        /* ball centre, world X,Y */
     {
-        const float need = ballR + 0.35f;
+        const float need = stream ? F28_STREAM_WALL : ballR + 0.35f;
         for (int it = 0; it < 4; it++)
             for (int w = 0; w < g_nWHit28; w++) {
                 const WallHit28* h = &g_whit28[w];
@@ -2209,10 +2280,10 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     }
     f->mPushX28 = bcx - em->ox; f->mPushY28 = bcy - em->oy;
     const float sx = f->mPushX28, sz = f->mPushY28;          /* world X,Y -> local X,Z */
-    if (!mc) MapBeginCells28(f, sx, sz, ballR + F28_MAP_SYNC_PAD);       /* only around the spawn ball now */
+    if (!mc) MapBeginCells28(f, sx, sz, spawnR + F28_MAP_SYNC_PAD);      /* only around the spawn ball now */
     memcpy(f->whit28, g_whit28, sizeof(f->whit28)); f->nWhit28 = g_nWHit28;
     float cy = em->oz - f->o28z;
-    float cyMin = (f->mSurf28 - f->o28z) + ballR + sp;
+    float cyMin = (f->mSurf28 - f->o28z) + (stream ? 0.05f : ballR + sp);
     if (cy < cyMin) cy = cyMin;
     /* walls the burst must spray away from (distance from the pushed centre) */
     float aimN[WHIT28_MAX][2]; int nAim = 0;
@@ -2232,7 +2303,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
             float ex = fabsf(l) - b->h[a];
             if (ex > 0.0f) e2 += ex * ex;
         }
-        if (e2 < (0.6f * ballR) * (0.6f * ballR) && b->actor) {
+        if (e2 < (0.6f * spawnR) * (0.6f * spawnR) && b->actor) {
             __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
             __except(EXCEPTION_EXECUTE_HANDLER) {}
             for (int r = 0; r < f->nRec28; r++)
@@ -2244,7 +2315,22 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     int R = (int)(ballR / sp) + 2;
     unsigned k = 0, skipped = 0, blockK[4] = { 0, 0, 0, 0 };
     int lastBlock = -1;
-    for (float rr = ballR; k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
+    f->srcLY28 = cy;
+    if (stream) {   /* v58: the effect's own emitter -- a point streaming into a cone */
+        float pt[3] = { sx, cy, sz };
+        for (int up = 0; up < 15 && InSBox28(pt, 0.02f); up++) pt[1] += 0.1f;   /* never inside a box */
+        memcpy(f->emPos28, pt, 12); f->srcLY28 = pt[1];
+        f->stream28 = 1;
+        f->emAx28[0] = em->ax; f->emAx28[1] = em->ay; f->emAx28[2] = em->az;
+        f->emCos28 = cosf(em->randAngle);
+        f->emSpeed28 = speed;
+        f->emRate28 = em->rate >= 100.0f && em->rate <= 100000.0f ? em->rate : 4000.0f;
+        f->nAim28 = nAim; memcpy(f->aim28, aimN, nAim * sizeof(aimN[0]));
+        unsigned k0 = (unsigned)(f->emRate28 / 60.0f) + 1; if (k0 > N) k0 = N;
+        for (unsigned i = 0; i < k0; i++) StreamOne28(f, &ipos[i * 3], &ivel[i * 3]);
+        k = k0; f->emLeft28 = N - k0; f->emAdded28 = k0;
+    }
+    for (float rr = ballR; !stream && k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
         k = 0; skipped = 0; blockK[0] = blockK[1] = blockK[2] = blockK[3] = 0;
         for (int ix = -R * 3; ix <= R * 3 && k < N; ix++)
         for (int iy = -R * 3; iy <= R * 3 && k < N; iy++)
@@ -2294,7 +2380,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     F28(fd, 0x94) = g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION;
     F28(fd, 0xA0) = F28_RESTITUTION;                                      /* dynamic = kinematic pieces */
     F28(fd, 0xA4) = g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION;
-    F28(fd, 0xB0) = 0.2f; U28(fd, 0xB4) = F28_SIM_METHOD; U28(fd, 0xB8) = 3;
+    F28(fd, 0xB0) = 0.2f; U28(fd, 0xB4) = stream ? 2 : F28_SIM_METHOD; U28(fd, 0xB8) = 3;   /* v58: stream = no particle interaction */
     U28(fd, 0xD4) = (DWORD)&f->n28; U28(fd, 0xD8) = (DWORD)f->pos28;      /* particlesWriteData */
     U28(fd, 0xDC) = (DWORD)f->vel28; U28(fd, 0xE8) = (DWORD)f->id28;
     U28(fd, 0xF4) = 12; U28(fd, 0xF8) = 12; U28(fd, 0x104) = 4;
@@ -2331,6 +2417,12 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
                 f->fidx, f->bidx, blockK[0], blockK[1], blockK[2], blockK[3], lb->kind,
                 lb->c[0], lb->c[1], lb->c[2], lb->h[0], lb->h[1], lb->h[2], sx, cy, sz);
     }
+    if (stream)
+        ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, STREAM of %u particles at %.0f/s from the impact point "
+                "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
+                f->fidx, f->bidx, fl->nB28, N, f->emRate28, f->emPos28[1] - cy, em->ax, em->ay, em->az, em->randAngle * 57.29578f,
+                em->ox, em->oy, em->oz, floorZ, nHits, floorMaskUsed ? "ground-mask" : "all-slot", g_floorRays, speed);
+    else
     ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, %u particles (%u spawn spots inside boxes skipped), "
             "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
             f->fidx, f->bidx, fl->nB28, k, skipped, em->ox, em->oy, em->oz, floorZ, nHits,
@@ -2936,44 +3028,68 @@ static void ChunkReleaseAll28(Burst28* f) {
     f->nChunk28 = 0;
 }
 
-/* Per burst, each tick before its step starts: add, move and drop chunk twins. */
+/* Per burst, each tick before its step starts: add, move and drop chunk twins.
+ * v58: the chunks in range are ranked by distance from the spawn point and the nearest
+ * F28_TWINS get twins (v57 log: big blasts filled all 256 first come, first served).
+ * A twin is kept until its chunk drops below rank F28_TWINS_KEEP, so chunks near the
+ * edge don't flip in and out every tick. */
+typedef struct { int ci; float d; float lp[12]; } ChunkCand28;
+static int ChunkCandCmp(const void* a, const void* b) {
+    float x = ((const ChunkCand28*)a)->d, y = ((const ChunkCand28*)b)->d; return x < y ? -1 : x > y;
+}
 static void ChunkSync28(Burst28* f) {
     if (!g_cfgChunks || g_chunkState <= 0 || !f->scene28) return;
     if (!g_offLocked) return;                      /* v54: offset not measured yet */
     const DWORD tick = (DWORD)f->frames28 + 1;
+    static ChunkCand28 cand[F28_CHUNK_MAX]; static BYTE has[F28_CHUNK_MAX];
+    int nc = 0;
     __try {
-        for (int i = 0; i < g_nChunk; i++) {
+        for (int i = 0; i < g_nChunk && nc < F28_CHUNK_MAX; i++) {
             Chunk233* c = &g_chunk[i];
-            float lp[12]; ChunkLocalPose28(f, c->R, c->t, lp);
+            float* lp = cand[nc].lp; ChunkLocalPose28(f, c->R, c->t, lp);
             if (lp[9] * lp[9] + lp[11] * lp[11] > F28_CHUNK_R * F28_CHUNK_R || lp[10] < -3.0f || lp[10] > 25.0f) continue;
+            const float dy = lp[10] - f->srcLY28;
+            cand[nc].ci = i; cand[nc].d = lp[9] * lp[9] + lp[11] * lp[11] + dy * dy; nc++;
+        }
+        if (nc > f->chunkCandMax28) f->chunkCandMax28 = nc;
+        if (nc > F28_TWINS) qsort(cand, nc, sizeof(cand[0]), ChunkCandCmp);
+        /* existing twins of chunks still wanted: move them (unless at rest) */
+        for (int r = 0; r < nc; r++) {
+            has[r] = 0;
+            if (r >= F28_TWINS_KEEP) continue;
+            void* ga = g_chunk[cand[r].ci].actor; const float* lp = cand[r].lp;
             int k = 0;
-            while (k < f->nChunk28 && f->chunk28[k].game != c->actor) k++;
-            if (k < f->nChunk28) {
-                f->chunk28[k].seen = tick;
-                if (f->chunk28[k].twin) {
-                    /* v56: a chunk at rest keeps its last pose -- no move (within 1 mm and
-                     * ~0.06 degrees), so settled chunks cost the debris scene nothing */
-                    const float* o = f->chunk28[k].lp; int moved = 0;
-                    for (int q = 0; q < 9 && !moved; q++) moved = fabsf(lp[q] - o[q]) > 0.001f;
-                    for (int q = 9; q < 12 && !moved; q++) moved = fabsf(lp[q] - o[q]) > 0.001f;
-                    if (moved) {
-                        ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, lp);   /* moveGlobalPose */
-                        memcpy(f->chunk28[k].lp, lp, 48); f->chunkMoved28++;
-                    } else f->chunkStill28++;
-                }
-            } else if (f->nChunk28 < 256) {
-                void* tw = ChunkTwin28(f, c, lp);
-                memcpy(f->chunk28[f->nChunk28].lp, lp, 48);
-                f->chunk28[f->nChunk28].game = c->actor; f->chunk28[f->nChunk28].twin = tw; f->chunk28[f->nChunk28].seen = tick;
-                f->nChunk28++;
-                if (tw) f->chunkMade28++; else f->chunkFail28++;
+            while (k < f->nChunk28 && f->chunk28[k].game != ga) k++;
+            if (k == f->nChunk28) continue;
+            has[r] = 1; f->chunk28[k].seen = tick;
+            if (f->chunk28[k].twin) {
+                /* v56: a chunk at rest keeps its last pose -- no move (within 1 mm and
+                 * ~0.06 degrees), so settled chunks cost the debris scene nothing */
+                const float* o = f->chunk28[k].lp; int moved = 0;
+                for (int q = 0; q < 12 && !moved; q++) moved = fabsf(lp[q] - o[q]) > 0.001f;
+                if (moved) {
+                    ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, (void*)lp);   /* moveGlobalPose */
+                    memcpy(f->chunk28[k].lp, lp, 48); f->chunkMoved28++;
+                } else f->chunkStill28++;
             }
         }
-        for (int k = 0; k < f->nChunk28; ) {                            /* gone or moved away */
+        /* drop the rest: gone, out of range, or pushed out by nearer chunks */
+        for (int k = 0; k < f->nChunk28; ) {
             if (f->chunk28[k].seen != tick) {
                 if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, f->chunk28[k].twin);
                 f->chunk28[k] = f->chunk28[--f->nChunk28];
+                if (nc > F28_TWINS_KEEP) f->chunkDropped28++;
             } else k++;
+        }
+        /* new twins for the nearest chunks without one */
+        for (int r = 0; r < nc && r < F28_TWINS && f->nChunk28 < F28_TWINS_KEEP; r++) {
+            if (has[r]) continue;
+            const Chunk233* c = &g_chunk[cand[r].ci];
+            void* tw = ChunkTwin28(f, c, cand[r].lp);
+            memcpy(f->chunk28[f->nChunk28].lp, cand[r].lp, 48);
+            f->chunk28[f->nChunk28].game = c->actor; f->chunk28[f->nChunk28].twin = tw; f->chunk28[f->nChunk28].seen = tick;
+            f->nChunk28++;
+            if (tw) f->chunkMade28++; else f->chunkFail28++;
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  fluid[%d] burst %d: exception syncing chunks -- chunk collision OFF", f->fidx, f->bidx);
@@ -2981,8 +3097,10 @@ static void ChunkSync28(Burst28* f) {
     }
     if (f->frames28 == 120)
         ShimLog("  fluid[%d] burst %d: chunks: %d twins made (%d without a usable shape, %d capsule shapes), %d live now; "
+                "up to %d chunks in range (nearest %d kept, %d twins dropped for nearer ones); "
                 "%d moves sent, %d skipped at rest; %d scan rays re-cast under a chunk",
                 f->fidx, f->bidx, f->chunkMade28, f->chunkFail28, f->chunkCaps28, f->nChunk28,
+                f->chunkCandMax28, F28_TWINS, f->chunkDropped28,
                 f->chunkMoved28, f->chunkStill28, f->mChunkSkip28);
 }
 
@@ -3051,7 +3169,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     f->t28 += dt;
     float ramp = f->t28 / F28_SRC_RAMP;                 /* v48e: 0 -> 1 over the first 0.15 s */
-    if (ramp > 1.0f) ramp = 1.0f;
+    if (ramp > 1.0f || f->stream28) ramp = 1.0f;        /* v58: streamed debris is born at the impact point */
     ramp = 1.0f - (1.0f - ramp) * (1.0f - ramp);       /* ease-out */
     __try {
         for (unsigned i = 0; i < n; i++) {
@@ -3109,6 +3227,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
         return;
     }
     if (mine == 0 && n > 0) { f->dead28 = 1; return; }  /* everything faded out */
+    if (f->stream28) StreamEmit28(f, dt);               /* v58: this tick's share of the stream */
     if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
     else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
     ChunkSync28(f);                                      /* v51: the game's flying chunks */
@@ -3547,8 +3666,16 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
     if (!f || !IsOurFluid(f)) return NULL;
 
     float ox = 0, oy = 0, oz = 0, speed = 0, life = 0, rate = 0;
+    float ax = 0.0f, ay = 0.0f, az = 1.0f, ra = 1.5707963f;
     if (desc) {
         const BYTE* d = (const BYTE*)desc;
+        {   /* v58: a PhysX emitter shoots along its local Z = rotation column 2 (row-major) */
+            float x = SafeReadF(d + ED_ROT + 0x08), y = SafeReadF(d + ED_ROT + 0x14), z = SafeReadF(d + ED_ROT + 0x20);
+            float l = sqrtf(x * x + y * y + z * z);
+            if (l > 0.9f && l < 1.1f) { ax = x / l; ay = y / l; az = z / l; }
+            float r = SafeReadF(d + ED_RANDOMANGLE);
+            if (r > 0.05f && r <= 3.1415927f) ra = r;
+        }
         ox    = SafeReadF(d + ED_POS + 0);
         oy    = SafeReadF(d + ED_POS + 4);
         oz    = SafeReadF(d + ED_POS + 8);
@@ -3568,6 +3695,7 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         e->owner  = f;
         e->ox = ox; e->oy = oy; e->oz = oz;
         e->speed = speed; e->life = life; e->rate = rate;
+        e->ax = ax; e->ay = ay; e->az = az; e->randAngle = ra;
         e->accum   = 0.0f;
         e->emitted = 0;
         /* Find the real floor under the blast so debris falls to the ground
@@ -3582,8 +3710,8 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
     }
     LeaveCriticalSection(&g_fluidLock);
 
-    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f floorZ=%.2f -> 0x%08X",
-            ox, oy, oz, rate, speed, life, e ? e->floorZ : 0.0f, (DWORD)e);
+    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f axis=(%.2f,%.2f,%.2f) cone=%.0f deg floorZ=%.2f -> 0x%08X",
+            ox, oy, oz, rate, speed, life, ax, ay, az, ra * 57.29578f, e ? e->floorZ : 0.0f, (DWORD)e);
     return e;
 }
 
@@ -4114,6 +4242,9 @@ static const char* k_iniTemplate =
     "SlideStickiness=0.1\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
+    "; stream = debris streams out of the impact point the way the game's effect files\n"
+    "; describe it (flecks don't push each other); ball = the v57 look (a dense burst)\n"
+    "Style=stream\n"
     "\n"
     "[Diagnostics]\n"
     "; 1 = every 10 s, log where the game thread's time goes (module shares, physics hot spots)\n"
@@ -4146,15 +4277,18 @@ static void LoadConfig(const char* exeDir) {
     GetPrivateProfileStringA("Debris", "SlideStickiness", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgSlideStick = x; }
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
+    GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
+    if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "ChunkCollision=%d Profile=%d PhysXTrace=%d",
+            "ChunkCollision=%d Style=%s Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
-            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION, g_cfgChunks, g_cfgProfile, g_cfgTrace);
+            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION, g_cfgChunks,
+            g_cfgStyle ? "stream" : "ball", g_cfgProfile, g_cfgTrace);
 }
 
 /* ── DLL entry point ─────────────────────────────────────────────── */
@@ -4173,7 +4307,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v57 for GRAW (2.8.3 debris in the background, collides with the game's chunks and bodies, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v58 for GRAW (2.8.3 debris streamed from the impact point, in the background, collides with the game's nearest chunks, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

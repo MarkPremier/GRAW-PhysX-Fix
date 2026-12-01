@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v57**.
+Current version: **v58** (the latest release is v57).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -120,6 +120,7 @@ line shows the values in use.
 | `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
 | `SlideStickiness` | 0.1 | Stickiness on cars, walls and slopes (0–1). A low value lets debris slide off instead of hanging on the sides. |
 | `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
+| `Style` | stream | `stream` (v58): debris streams out of the impact point at the effect's own rate, into the emitter's cone, and the flecks don't push each other, as the game's effect files describe. `ball`: the v48–v57 look, a dense burst simulated as a ball of fluid. |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 
@@ -200,6 +201,14 @@ fallback) are at the top of `PhysXLoader.cpp`.
   swaps rows and columns (to stay a proper rotation), which turns the
   shape's Y into Z. So capsule twins get one more 90° turn about local X,
   and the axis lines up again.
+- **Stream style (v58).** The effect files describe a point emitter
+  (4000 particles/s, a ~90° cone around the emitter's axis, no particle
+  interaction). The shim now does the same: the impact point, pushed 15 cm off
+  a wall it touches, gets each tick's share via the 2.8.3 fluid's
+  `addParticles` (vt[5]) between steps, at the effect's speed ±25%. Without
+  particle interaction they can start on one point, which the SPH ball could
+  not. The chunk twins (v58) are the 256 nearest to that point, ranked every
+  tick; a twin stays until its chunk drops below rank 288.
 - **Units.** GRAW's world and ray tests use centimetres, Z up. PhysX fluid
   space is metres, and the renderer scales positions by 100.
 - **Curve time.** The renderer samples each effect curve at
