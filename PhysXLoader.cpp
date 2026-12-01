@@ -368,6 +368,8 @@ static DummyFluid g_fluids[MAX_FLUIDS];
 static int ChunkHit28(float wx, float wy, float wz, float* bottomZ);   /* v51 */
 static void ChunkUnits28(float ox, float oy, float oz);               /* v51 */
 static void TraceActors();                                            /* v51 */
+static void ChunkDiagBlast(float x, float y, float z);                /* v53b */
+static void ChunkDiagScene(int si, void* scene);                     /* v53b */
 static int  g_sceneFly[32];           /* v51: game scene is mid-step (its actors are not read then); = MAX_SCENES */
 static DWORD g_sceneSimAt[32];        /* v51: when it last stepped (released scenes stop stepping) */
 static void ChunkReleaseAll28(Burst28* f);                            /* v51 */
@@ -2104,6 +2106,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
     ChunkUnits28(em->ox, em->oy, em->oz);                    /* v51: before the up-front scan */
+    ChunkDiagBlast(em->ox, em->oy, em->oz);                  /* v53b */
     const int floorMaskUsed = g_floorMask28;
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
     BuildCellOrder28();
@@ -2464,6 +2467,7 @@ static void ChunkCapture233(void* scene) {
     if (si < 0) return;
     g_nCap[si] = 0; g_capScanned[si] = 0;
     if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
+    if (Vt233(scene, RVA233_SCENE_VT)) ChunkDiagScene(si, scene);        /* v53b */
     float cx[64], cy[64]; int nc;
     EnterCriticalSection(&g_fluidLock);
     nc = ChunkCenters(cx, cy);
@@ -2522,6 +2526,69 @@ static void ChunkCapture233(void* scene) {
         ShimLog("chunks: exception reading the game's actors -- chunk collision OFF");
         g_chunkState = -1; g_nCap[si] = 0;
     }
+}
+
+/* v53b: chunk diagnostic. For the first 3 blasts, right after each game scene's own
+ * fetch (it is idle then), at ~0 s, ~1 s and ~3 s after the blast: the scene's actor
+ * counts and the 8 actors nearest the blast (any kind) -- distance, static/dynamic,
+ * shape kinds, position, and how far it moved since the previous sample. */
+static float g_dgX, g_dgY, g_dgZ; static DWORD g_dgAt = 0; static int g_dgN = 0;
+static BYTE  g_dgDone[32][3];
+static struct { void* a; float p[3]; } g_dgPrev[32][8];
+static void ChunkDiagBlast(float x, float y, float z) {
+    if (g_dgN >= 3) return;
+    g_dgN++; g_dgX = x; g_dgY = y; g_dgZ = z; g_dgAt = GetTickCount();
+    ZeroMemory(g_dgDone, sizeof(g_dgDone));
+    ShimLog("chunkdiag: blast %d at (%.1f, %.1f, %.1f), %d game scenes known", g_dgN, x, y, z, g_sceneCount);
+}
+static const char* ShapeKind233(void* x) {
+    if (Vt233(x, RVA233_BOX_VT)) return "box";
+    if (Vt233(x, RVA233_SPHERE_VT)) return "sphere";
+    if (Vt233(x, RVA233_CAPSULE_VT)) return "capsule";
+    if (Vt233(x, RVA233_CONVEX_VT)) return "convex";
+    if (x && *(DWORD*)x - (DWORD)g_hPhysXCore == 0x126E68) return "plane";
+    if (x && *(DWORD*)x - (DWORD)g_hPhysXCore == 0x1271A8) return "trimesh";
+    return "other";
+}
+static void ChunkDiagScene(int si, void* scene) {
+    if (!g_dgAt) return;
+    DWORD el = GetTickCount() - g_dgAt;
+    int w = el < 300 ? 0 : (el >= 900 && el < 1600) ? 1 : (el >= 2800 && el < 3600) ? 2 : -1;
+    if (w < 0 || si >= 32 || g_dgDone[si][w]) return;
+    g_dgDone[si][w] = 1;
+    __try {
+        DWORD na = ((PFN233_U0)VT28(scene, 27))(scene, NULL);
+        void** acts = ((PFN233_PP)VT28(scene, 28))(scene, NULL);
+        if (!acts || na > 20000) return;
+        struct { void* a; float d; float p[3]; int dyn; } best[8]; int nb = 0, ndyn = 0;
+        for (DWORD i = 0; i < na; i++) {
+            void* a = acts[i];
+            if (!Vt233(a, RVA233_ACTOR_VT)) continue;
+            int dyn = ((PFN233_B0)VT28(a, 26))(a, NULL) ? 1 : 0; ndyn += dyn;
+            float m[12]; ((PFN233_Out)VT28(a, 9))(a, NULL, m);
+            float d = sqrtf((m[9] - g_dgX) * (m[9] - g_dgX) + (m[10] - g_dgY) * (m[10] - g_dgY) + (m[11] - g_dgZ) * (m[11] - g_dgZ));
+            int k = nb < 8 ? nb++ : 7;
+            if (k == 7 && nb == 8 && d >= best[7].d) continue;
+            best[k].a = a; best[k].d = d; best[k].p[0] = m[9]; best[k].p[1] = m[10]; best[k].p[2] = m[11]; best[k].dyn = dyn;
+            for (int j = k; j > 0 && best[j].d < best[j - 1].d; j--) { auto t = best[j]; best[j] = best[j - 1]; best[j - 1] = t; }
+        }
+        ShimLog("chunkdiag: blast %d +%.1f s, scene[%d] %p: %lu actors (%d dynamic); nearest:", g_dgN, el / 1000.0, si, scene, na, ndyn);
+        for (int j = 0; j < nb; j++) {
+            char kinds[96] = ""; int o = 0;
+            DWORD ns = ((PFN233_U0)VT28(best[j].a, 19))(best[j].a, NULL);
+            void** sh = ((PFN233_PP)VT28(best[j].a, 20))(best[j].a, NULL);
+            for (DWORD k = 0; k < ns && k < 4 && sh; k++) o += _snprintf(kinds + o, sizeof(kinds) - o, "%s%s", k ? "+" : "", ShapeKind233(sh[k]));
+            if (ns > 4) _snprintf(kinds + o, sizeof(kinds) - o, "+%lu more", ns - 4);
+            float moved = -1.0f;
+            for (int q = 0; q < 8; q++) if (g_dgPrev[si][q].a == best[j].a) {
+                float* pp = g_dgPrev[si][q].p;
+                moved = sqrtf((pp[0] - best[j].p[0]) * (pp[0] - best[j].p[0]) + (pp[1] - best[j].p[1]) * (pp[1] - best[j].p[1]) + (pp[2] - best[j].p[2]) * (pp[2] - best[j].p[2]));
+            }
+            ShimLog("  %5.1f m %s %-22s at (%.1f, %.1f, %.1f)%s", best[j].d, best[j].dyn ? "dynamic" : "static ", kinds,
+                    best[j].p[0], best[j].p[1], best[j].p[2], moved < 0 ? "" : moved > 0.05f ? " MOVED" : " still");
+        }
+        for (int j = 0; j < 8; j++) { g_dgPrev[si][j].a = j < nb ? best[j].a : NULL; if (j < nb) memcpy(g_dgPrev[si][j].p, best[j].p, 12); }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ShimLog("chunkdiag: exception reading scene[%d]", si); }
 }
 
 /* Debris tick: merge the scenes' captures (each taken at its own fetch, < 1 s old).
@@ -3881,7 +3948,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v53 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v53b for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
