@@ -5,7 +5,12 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v51**.
+Current version: **v55**.
+
+**Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
+script for `graw.exe` and `INSTALL.txt`) is on the
+[Releases page](https://github.com/MarkPremier/GRAW-PhysX-Fix/releases).
+No Visual Studio needed.
 
 ## Why this is needed
 
@@ -44,9 +49,14 @@ small debris flecks thrown out by every grenade and rocket.
      If cooking isn't available, slopes stay tilted boxes.
    - since v51, **the game's own flying chunks collide with the debris.**
      Explosion chunks, ragdolls and loose props are real PhysX 2.3.3
-     actors. Every tick the shim reads the moving ones and copies those
-     within 12 m into each blast's debris scene as kinematic boxes, spheres
-     or cooked convex shapes, which follow the chunks every step. Debris
+     actors. Each game scene is read right after its own step, and the
+     moving actors within 12 m of a blast are copied into its debris scene
+     as kinematic boxes, spheres or cooked convex shapes, which follow the
+     chunks every step. GRAW's physics scenes are offset from the world by
+     a different amount on each map; the shim measures the offset from the
+     chunks that appear around the first explosions (v54), so collision
+     starts after two or three blasts. Triggers and shapes the game itself
+     doesn't collide with are not copied (v55). Debris
      bounces off them and piles against them where they land. Scan rays
      that hit a chunk are cast again from beneath it, so chunks no longer
      become phantom walls.
@@ -77,15 +87,20 @@ engine ray tests.
 
 ## Install
 
+The release zip's `INSTALL.txt` has the same steps.
+
 1. In the GRAW folder, back up the original `PhysXLoader.dll` by renaming it to
    `PhysXLoader.dll.original`.
 2. Copy `PhysXLoader.dll` and `PhysXShim.ini` into the game folder, next to
    `graw.exe`.
 3. In `context.xml`, make sure the physics line has `novodex="hardware"`.
-4. Launch the game. `PhysXShim.log` appears in the game folder.
+4. Recommended: run `release\Enable-4GB.cmd` from the game folder (copy it
+   and `Enable-4GB.ps1` there first). See *4 GB patch* below.
+5. Launch the game. `PhysXShim.log` appears in the game folder.
 
 **To roll back**, delete the shim `PhysXLoader.dll` and `PhysXShim.ini`, then
-rename `PhysXLoader.dll.original` back to `PhysXLoader.dll`.
+rename `PhysXLoader.dll.original` back to `PhysXLoader.dll`. If you ran the
+4 GB patch, copy `graw.exe.bak` over `graw.exe`.
 
 ## Settings (`PhysXShim.ini`)
 
@@ -138,9 +153,10 @@ fallback) are at the top of `PhysXLoader.cpp`.
   and each function's argument size was read from its `ret N`. Those sizes
   were aligned against the method lists of the 2.2.0 and 2.6.4 headers, then
   the getters were disassembled to confirm them. Used slots:
-  - actor: 9 getGlobalPose, 19/20 getNbShapes/getShapes, 26 isDynamic;
-  - scene: 27/28 getNbActors/getActors;
-  - shape: 10 getLocalPose;
+  - actor: 9 getGlobalPose, 19/20 getNbShapes/getShapes, 25 readActorFlag,
+    26 isDynamic;
+  - scene: 27/28 getNbActors/getActors, 81 simulate, 83 fetchResults;
+  - shape: 6 getFlag, 10 getLocalPose;
   - box: 34 getDimensions;
   - sphere: 34 getRadius;
   - convex: 34 getConvexMesh;
@@ -148,15 +164,21 @@ fallback) are at the top of `PhysXLoader.cpp`.
 
   Every object's vtable address is checked against NVIDIA's 2.3.3 build
   before use, and chunk collision switches off with a log line if one
-  doesn't match. The units and axes of the game's PhysX world are taken
-  from the explosion's position the first time. Scripts are in
+  doesn't match.
+- **Scene offset (v54).** GRAW's physics scenes don't share the world's
+  origin: on one map physics = world − (159.5, −367.8, 0), on the next
+  load (149.1, −376.2, 0). After each blast, the actors that appeared within
+  0.7 s are the blast's chunks; blast point minus their median position is
+  one estimate of the offset. Once two estimates agree within 2 m, the
+  median is used and collision switches on (log: `chunk collision ACTIVE`).
+  It is measured again whenever the game creates scenes for a new map. Scripts are in
   `tools/physx233-re/`.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
   cores and the CUDA runtime all load into that space. Setting the flag (bit
   `0x20` of the PE file header characteristics, as any "4 GB patch" tool
   does, with a backup) gives it 4 GB on 64-bit Windows. The log's `memory:`
-  line shows the headroom.
+  line shows the headroom. `release/Enable-4GB.cmd` does this for you.
 
 - **Units.** GRAW's world and ray tests use centimetres, Z up. PhysX fluid
   space is metres, and the renderer scales positions by 100.
@@ -174,5 +196,6 @@ fallback) are at the top of `PhysXLoader.cpp`.
 | `PhysXLoader.def` | Export definitions (must match the original loader) |
 | `PhysXShim.ini` | Default settings file |
 | `build.bat` | One-step MSVC build |
+| `release/` | `INSTALL.txt` and the `graw.exe` 4 GB patch script that go in the release zip |
 | `tools/physx233-re/` | Scripts that mapped the PhysX 2.3.3 vtables (argument-size alignment against the 2.2.0/2.6.4 headers, then disassembly of the getters) |
 | `tools/physx28-probe/` | Standalone test programs behind each design decision (2.8.3 fluids alongside 2.3.3, box collision, costs, adhesion, kinematic slopes, background clean-up; probe16: background stepping and cooked convex slopes) |
