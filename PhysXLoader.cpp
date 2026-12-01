@@ -374,6 +374,7 @@ static void ChunkBlast(float x, float y, float z);                    /* v54 */
 static void ChunkDiagScene(int si, void* scene);                     /* v53b */
 static int  g_sceneFly[32];           /* v51: game scene is mid-step (its actors are not read then); = MAX_SCENES */
 static DWORD g_sceneSimAt[32];        /* v51: when it last stepped (released scenes stop stepping) */
+static DWORD g_sceneBorn[32];         /* v57: when the game created it (a new scene's first actors are not a blast's chunks) */
 static void ChunkReleaseAll28(Burst28* f);                            /* v51 */
 
 /* Every scene the game creates. World collision is NOT in PhysX (verified),
@@ -2430,7 +2431,7 @@ static int Vt233(const void* obj, DWORD rva) {
  * world - (159.5, -367.5, 0) in both chunk scenes). The offset is measured at run time:
  * after a blast, the dynamic actors that just appeared (its chunks) sit around the blast
  * point, so blast - median(new actors) is one estimate; the median of the estimates is
- * used once two agree within 2 m. Reset when the game creates scenes (a map load). */
+ * used once two agree within 2 m (v57: from two distinct blast points; re-checked after). */
 static float g_off[3] = { 0, 0, 0 };
 static float g_offEst[16][3]; static int g_offN = 0;
 static int   g_offLocked = 0;
@@ -2440,7 +2441,6 @@ static void ChunkBlast(float x, float y, float z) {
     memmove(&g_blasts[1], &g_blasts[0], (g_nBlasts - 1) * sizeof(g_blasts[0]));
     g_blasts[0].w[0] = x; g_blasts[0].w[1] = y; g_blasts[0].w[2] = z; g_blasts[0].at = GetTickCount();
 }
-static void ChunkOffsetReset() { g_offN = 0; g_offLocked = 0; g_off[0] = g_off[1] = g_off[2] = 0.0f; g_nBlasts = 0; }
 
 /* game vector (a direction / local offset) -> world axes and units, no translation */
 static void ChunkVecToWorld(const float g[3], float w[3], int units) {
@@ -2498,6 +2498,7 @@ static float Median3(float* v, int n) { qsort(v, n, sizeof(float), FloatCmp); re
 static struct { DWORD at; float m[3]; int n; } g_batch[32][16]; static int g_nBatch[32];
 static void ChunkNewBatch(int si, void** cur, float (*pos)[3], int ncur) {
     if (g_prevN[si] == 0) return;
+    if (GetTickCount() - g_sceneBorn[si] < 3000) return;    /* v57: a new scene filling up, not chunks */
     static float xs[4096], ys[4096], zs[4096]; int nn = 0;
     for (int i = 0; i < ncur && nn < 4096; i++)
         if (!bsearch(&cur[i], g_prevSet[si], g_prevN[si], sizeof(void*), PtrCmp)) { xs[nn] = pos[i][0]; ys[nn] = pos[i][1]; zs[nn] = pos[i][2]; nn++; }
@@ -2507,11 +2508,25 @@ static void ChunkNewBatch(int si, void** cur, float (*pos)[3], int ncur) {
     g_batch[si][g_nBatch[si]].m[0] = Median3(xs, nn); g_batch[si][g_nBatch[si]].m[1] = Median3(ys, nn); g_batch[si][g_nBatch[si]].m[2] = Median3(zs, nn);
     g_nBatch[si]++;
 }
-/* Blasts 0.7-3 s old: one offset estimate each, from the batches around them. */
+/* Blasts 0.7-3 s old: one offset estimate each, from the batches around them.
+ * v57: the game creates a scene for every new debris effect, so a new scene is no
+ * longer a reason to start over (v54-v56 did, and lost collision for the rest of the
+ * map). Instead the estimates keep coming after the lock: one that disagrees by more
+ * than 2 m is a challenger, and two challengers that agree with each other (from blast
+ * points 3 m or more apart) replace the offset. Locking also needs two estimates from
+ * distinct blast points -- two blasts on one spot can share the same wrong estimate. */
+static float g_offBl[16][2];
+static float g_chal[4][3], g_chalBl[4][2]; static int g_nChal = 0;
+static int OffAgree2(const float* a, const float* b) {
+    float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2]; return dx * dx + dy * dy + dz * dz < 4.0f;
+}
+static int BlastsApart(const float* a, const float* b) {
+    float dx = a[0] - b[0], dy = a[1] - b[1]; return dx * dx + dy * dy >= 9.0f;
+}
 static void ChunkCalibrate() {
     const DWORD now = GetTickCount();
     const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;    /* (metres, Z-up in practice) */
-    for (int b = 0; b < g_nBlasts && g_offN < 16; b++) {
+    for (int b = 0; b < g_nBlasts; b++) {
         if (!g_blasts[b].at || now - g_blasts[b].at < 700 || now - g_blasts[b].at > 3000) continue;
         float bx[64], by[64], bz[64]; int nb = 0, nact = 0;
         for (int si = 0; si < g_sceneCount && si < 32; si++)
@@ -2521,25 +2536,48 @@ static void ChunkCalibrate() {
                 bx[nb] = g_batch[si][k].m[0] * sc; by[nb] = g_batch[si][k].m[1] * sc; bz[nb] = g_batch[si][k].m[2] * sc;
                 nact += g_batch[si][k].n; nb++;
             }
-        const DWORD bat = g_blasts[b].at; g_blasts[b].at = 0;                /* used */
+        g_blasts[b].at = 0;                                                  /* used */
         if (!nb) continue;
-        float* e = g_offEst[g_offN++];
-        e[0] = g_blasts[b].w[0] - Median3(bx, nb); e[1] = g_blasts[b].w[1] - Median3(by, nb); e[2] = g_blasts[b].w[2] - Median3(bz, nb);
+        const float* bw = g_blasts[b].w;
+        float e[3] = { bw[0] - Median3(bx, nb), bw[1] - Median3(by, nb), bw[2] - Median3(bz, nb) };
+
+        if (g_offLocked) {                                                   /* v57: keep checking */
+            if (OffAgree2(e, g_off)) {
+                if (g_nChal) ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) agrees with the current offset again -- %d challenger(s) dropped", e[0], e[1], e[2], g_nChal);
+                g_nChal = 0; continue;
+            }
+            if (g_nChal == 4) { memmove(g_chal[0], g_chal[1], 3 * sizeof(g_chal[0])); memmove(g_chalBl[0], g_chalBl[1], 3 * sizeof(g_chalBl[0])); g_nChal = 3; }
+            memcpy(g_chal[g_nChal], e, 12); g_chalBl[g_nChal][0] = bw[0]; g_chalBl[g_nChal][1] = bw[1]; g_nChal++;
+            int m = -1;
+            for (int k = 0; k < g_nChal - 1 && m < 0; k++)
+                if (OffAgree2(g_chal[k], e) && BlastsApart(g_chalBl[k], bw)) m = k;
+            ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f) disagrees with the current (%.2f, %.2f, %.2f)%s",
+                    e[0], e[1], e[2], bw[0], bw[1], g_off[0], g_off[1], g_off[2], m >= 0 ? "" : " -- needs a second one to change it");
+            if (m >= 0) {
+                for (int c = 0; c < 3; c++) g_off[c] = 0.5f * (g_chal[m][c] + e[c]);
+                ShimLog("chunks: physics scenes' offset CHANGED to (%.2f, %.2f, %.2f) -- two blasts agree", g_off[0], g_off[1], g_off[2]);
+                g_nChal = 0;
+            }
+            continue;
+        }
+
+        if (g_offN == 16) { memmove(g_offEst[0], g_offEst[1], 15 * sizeof(g_offEst[0])); memmove(g_offBl[0], g_offBl[1], 15 * sizeof(g_offBl[0])); g_offN = 15; }
+        memcpy(g_offEst[g_offN], e, 12); g_offBl[g_offN][0] = bw[0]; g_offBl[g_offN][1] = bw[1]; g_offN++;
         float ex[16], ey[16], ez[16];
         for (int k = 0; k < g_offN; k++) { ex[k] = g_offEst[k][0]; ey[k] = g_offEst[k][1]; ez[k] = g_offEst[k][2]; }
         float mo[3] = { Median3(ex, g_offN), Median3(ey, g_offN), Median3(ez, g_offN) };
-        int agree = 0;
+        int agree = 0, apart = 0;
         for (int k = 0; k < g_offN; k++) {
-            float dx = g_offEst[k][0] - mo[0], dy = g_offEst[k][1] - mo[1], dz = g_offEst[k][2] - mo[2];
-            if (dx * dx + dy * dy + dz * dz < 4.0f) agree++;
+            if (!OffAgree2(g_offEst[k], mo)) continue;
+            agree++;
+            for (int q = 0; q < k && !apart; q++) apart = OffAgree2(g_offEst[q], mo) && BlastsApart(g_offBl[q], g_offBl[k]);
         }
         ShimLog("chunks: offset estimate %d (blast at %.1f, %.1f, %.1f; %d new actors in %d batch(es)): (%.2f, %.2f, %.2f); median (%.2f, %.2f, %.2f), %d agree%s",
-                g_offN, g_blasts[b].w[0], g_blasts[b].w[1], g_blasts[b].w[2], nact, nb, e[0], e[1], e[2], mo[0], mo[1], mo[2], agree,
-                agree >= 2 ? "" : " -- waiting for another blast");
-        (void)bat;
-        if (agree >= 2) {
-            if (!g_offLocked) ShimLog("chunks: physics scenes are offset from the world by (%.2f, %.2f, %.2f) -- chunk collision ACTIVE", mo[0], mo[1], mo[2]);
-            memcpy(g_off, mo, 12); g_offLocked = 1;
+                g_offN, bw[0], bw[1], bw[2], nact, nb, e[0], e[1], e[2], mo[0], mo[1], mo[2], agree,
+                agree >= 2 && apart ? "" : agree >= 2 ? " -- waiting for a blast somewhere else" : " -- waiting for another blast");
+        if (agree >= 2 && apart) {
+            ShimLog("chunks: physics scenes are offset from the world by (%.2f, %.2f, %.2f) -- chunk collision ACTIVE", mo[0], mo[1], mo[2]);
+            memcpy(g_off, mo, 12); g_offLocked = 1; g_nChal = 0;
         }
     }
 }
@@ -2555,7 +2593,13 @@ static void ChunkCapture233(void* scene) {
     EnterCriticalSection(&g_fluidLock);
     nc = ChunkCenters(cx, cy);
     LeaveCriticalSection(&g_fluidLock);
-    if (!nc && g_offLocked) return;               /* v54: before calibration, keep the previous-set fresh */
+    /* v54/v57: keep the previous-set fresh (so "new actors" means new) -- every fetch
+     * while calibrating, every 0.5 s after the lock while no blast is live */
+    if (!nc && g_offLocked && GetTickCount() - g_capAt[si] < 500) return;
+    static DWORD censusAt[32];                    /* v57: shape census, every 10 s per scene */
+    const int census = GetTickCount() - censusAt[si] > 10000;
+    int cBox = 0, cSph = 0, cCap = 0, cCvx = 0, cOther = 0, cOff = 0, cDyn = 0;
+    if (census) censusAt[si] = GetTickCount();
     const float keepR = F28_CHUNK_R + 3.0f;
     __try {
         if (!Vt233(scene, RVA233_SCENE_VT)) return;
@@ -2576,6 +2620,18 @@ static void ChunkCapture233(void* scene) {
             ((PFN233_Out)VT28(a, 9))(a, NULL, m);                          /* getGlobalPose */
             g_capScanned[si]++;
             if (ncur < 4096) { cur[ncur] = a; memcpy(cpos[ncur], m + 9, 12); ncur++; }
+            if (census) {                                                  /* v57: what kinds of shapes move in this scene */
+                cDyn++;
+                DWORD ns2 = ((PFN233_U0)VT28(a, 19))(a, NULL);
+                void** sh2 = ((PFN233_PP)VT28(a, 20))(a, NULL);
+                for (DWORD k = 0; k < ns2 && k < 16 && sh2; k++) {
+                    void* x = sh2[k];
+                    if (((PFN233_U1)VT28(x, 6))(x, NULL, 0x7 | 0x10 | 0x1000)) { cOff++; continue; }
+                    if (Vt233(x, RVA233_BOX_VT)) cBox++; else if (Vt233(x, RVA233_SPHERE_VT)) cSph++;
+                    else if (Vt233(x, RVA233_CAPSULE_VT)) cCap++; else if (Vt233(x, RVA233_CONVEX_VT)) cCvx++; else cOther++;
+                }
+            }
+            if (!nc) continue;                                             /* v57: just refreshing the previous-set */
             if (!g_offLocked || g_nCap[si] >= CAP_PER_SCENE) continue;     /* v54: calibrating / full */
             {   float w[3]; ChunkToWorld(m + 9, w, g_chunkUnits); int nearB = 0;
                 for (int k = 0; k < nc && !nearB; k++)
@@ -2619,7 +2675,10 @@ static void ChunkCapture233(void* scene) {
             }
             if (c->ns) { c->r *= (g_chunkUnits & 1) ? 0.01f : 1.0f; g_nCap[si]++; }
         }
-        if (!g_offLocked) { ChunkNewBatch(si, cur, cpos, ncur); ChunkCalibrate(); }   /* v54 */
+        ChunkNewBatch(si, cur, cpos, ncur); ChunkCalibrate();          /* v54; v57: also after the lock */
+        if (census && cDyn)
+            ShimLog("chunks: scene[%d] census: %d dynamic actors; colliding shapes: %d box, %d sphere, %d capsule, %d convex, %d other; %d non-colliding",
+                    si, cDyn, cBox, cSph, cCap, cCvx, cOther, cOff);
         memcpy(g_prevSet[si], cur, ncur * sizeof(void*)); g_prevN[si] = ncur;
         qsort(g_prevSet[si], ncur, sizeof(void*), PtrCmp);
         g_capAt[si] = GetTickCount();
@@ -3871,6 +3930,11 @@ static void PatchSDKVtable(void* sdk) {
     TraceVtable(vt, 20, "NpPhysicsSDK");                                           /* v51 */
 }
 
+static void SceneSlotReset(int si) {           /* v57: a (re)used slot starts clean */
+    if (si < 0 || si >= 32) return;
+    g_nCap[si] = 0; g_capScanned[si] = 0; g_capAt[si] = 0; g_prevN[si] = 0; g_nBatch[si] = 0;
+    g_sceneFly[si] = 0; g_sceneSimAt[si] = g_sceneBorn[si] = GetTickCount();
+}
 static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* desc) {
     (void)edx;
     if (!desc) return NULL;
@@ -3891,14 +3955,21 @@ static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* d
 
     ShimLog("createScene(simType=%u) -> 0x%08X", simType, (DWORD)result);
     if (result) {
-        int known = 0;
+        /* v57: the game creates a scene for every new debris effect (v56 log: 11 in a
+         * minute), so the offset is no longer reset here, and once the list is full the
+         * slot of the scene idle longest (released scenes stop stepping) is reused. */
+        int slot = -1;
         for (int i = 0; i < g_sceneCount; i++)
-            if (g_scenes[i] == result) { known = 1; break; }
-        if (!known && g_sceneCount < MAX_SCENES) {
-            g_scenes[g_sceneCount++] = result;
-            ChunkOffsetReset();                       /* v54: a new map may have another offset */
-            ZeroMemory(g_prevN, sizeof(g_prevN)); ZeroMemory(g_nBatch, sizeof(g_nBatch));
+            if (g_scenes[i] == result) { slot = i; break; }
+        if (slot < 0 && g_sceneCount < MAX_SCENES) slot = g_sceneCount++;
+        if (slot < 0) {
+            const DWORD now = GetTickCount(); DWORD idle = 5000;
+            for (int i = 0; i < g_sceneCount; i++)
+                if (!g_sceneFly[i] && now - g_sceneSimAt[i] > idle) { idle = now - g_sceneSimAt[i]; slot = i; }
+            if (slot >= 0) ShimLog("  scene list full: slot %d reused (idle %lu s)", slot, idle / 1000);
+            else ShimLog("  scene list full and every scene is stepping -- scene 0x%08X not tracked", (DWORD)result);
         }
+        if (slot >= 0) { g_scenes[slot] = result; SceneSlotReset(slot); }
     }
     if (result) PatchSceneVtable(result);
     return result;
@@ -4102,7 +4173,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v56 for GRAW (2.8.3 debris in the background, collides with the game's chunks and bodies, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v57 for GRAW (2.8.3 debris in the background, collides with the game's chunks and bodies, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
