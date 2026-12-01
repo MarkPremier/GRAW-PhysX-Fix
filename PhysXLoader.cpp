@@ -15,6 +15,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>   /* v51: profiler thread list */
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -143,6 +144,9 @@ static int      g_cfgColorMode = DIAG_TINT_RED ? 2 : 0; /* Color: 0 game, 1 fixe
 static DWORD    g_cfgColorRGB  = COLOR_OVERRIDE_RGB;
 static float    g_cfgGroundStick = -1.0f;            /* GroundStickiness (-1 = compiled F28_FRICTION) */
 static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = compiled F28_SLOPE_ADHESION) */
+static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
+static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
+static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -354,9 +358,19 @@ typedef struct Burst28 {
      * the neighbouring cells (world X, Y, Z) */
     float       corner28[256][3];
     int         nCorner28, mCvx28, mCornerRays28, mCvxFail28;
+    int         mRoofCvx28;             /* v51: of them on sloped roofs / balconies */
+    /* v51: the game's own flying chunks near this burst, as kinematic twins */
+    struct { void* game; void* twin; DWORD seen; } chunk28[128];
+    int         nChunk28, chunkMade28, chunkFail28, mChunkSkip28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
+static int ChunkHit28(float wx, float wy, float wz, float* bottomZ);   /* v51 */
+static void ChunkUnits28(float ox, float oy, float oz);               /* v51 */
+static void TraceActors();                                            /* v51 */
+static int  g_sceneFly[32];           /* v51: game scene is mid-step (its actors are not read then); = MAX_SCENES */
+static DWORD g_sceneSimAt[32];        /* v51: when it last stepped (released scenes stop stepping) */
+static void ChunkReleaseAll28(Burst28* f);                            /* v51 */
 
 /* Every scene the game creates. World collision is NOT in PhysX (verified),
  * so these are only tracked for validity checks / diagnostics. */
@@ -1108,6 +1122,7 @@ static void Free28(Burst28* f) {
     }
     if (f->fluid28 || f->scene28) LeaveCriticalSection(&g28SdkLock);
     f->fluid28 = NULL; f->scene28 = NULL;
+    f->nChunk28 = 0;                                   /* v51: twins went with the scene */
     for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
     void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
     for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
@@ -1463,7 +1478,8 @@ static int AddConvex28(Burst28* f, const float top[12], float thick, const float
  * Returns rays used. */
 static int SlopeCorner28(Burst28* f, float wx, float wy, float pred, float* z) {
     for (int i = 0; i < f->nCorner28; i++)
-        if (fabsf(f->corner28[i][0] - wx) < 0.01f && fabsf(f->corner28[i][1] - wy) < 0.01f) { *z = f->corner28[i][2]; return 0; }
+        if (fabsf(f->corner28[i][0] - wx) < 0.01f && fabsf(f->corner28[i][1] - wy) < 0.01f &&
+            fabsf(f->corner28[i][2] - pred) < 0.6f) { *z = f->corner28[i][2]; return 0; }   /* v51: same layer only */
     float p[3], n[3];
     *z = pred;
     if (GrawRaySeg(wx, wy, pred + 0.5f, wx, wy, pred - 0.5f, p, n) && n[2] > 0.3f && fabsf(p[2] - pred) < 0.35f) *z = p[2];
@@ -1473,6 +1489,27 @@ static int SlopeCorner28(Burst28* f, float wx, float wy, float pred, float* z) {
     }
     f->mCornerRays28++;
     return 1;
+}
+
+/* v50/v51: a cooked convex piece for the sloped surface of cell (dx,dy) at height gz
+ * (world) with normal gn: its 4 top corners are the surface sampled at the cell
+ * corners (shared with neighbouring cells on the same layer), `thick` deep. c/h/rot
+ * = the v49 tilted box, kept as its bounding box. Returns 1 if made; *zmin = the
+ * lowest top corner (world). */
+static int ConvexSlope28(Burst28* f, float dx, float dy, float cell, float gz, const float gn[3], float thick,
+                         const float c[3], const float h[3], const float* rot, int* rays, float* zmin) {
+    if (!g28Cook || gn[2] <= 0.3f) return 0;
+    const float wx = f->o28x + dx, wy = f->o28y + dy, hc = cell * 0.5f;
+    float top[12]; *zmin = 1e30f;
+    for (int k = 0; k < 4; k++) {
+        const float ox = (k == 1 || k == 2) ? hc : -hc, oy = (k >= 2) ? hc : -hc;
+        const float pred = gz - (gn[0] * ox + gn[1] * oy) / gn[2];
+        float cz;
+        *rays += SlopeCorner28(f, wx + ox, wy + oy, pred, &cz);
+        top[k * 3] = dx + ox; top[k * 3 + 1] = cz - f->o28z; top[k * 3 + 2] = dy + oy;
+        if (cz < *zmin) *zmin = cz;
+    }
+    return AddConvex28(f, top, thick, c, h, rot);
 }
 
 /* Axes for a box whose +Y face is the surface with world normal gn, if that
@@ -1529,6 +1566,15 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
         }
         f->cellTop28[idx] = p1[2];
     } else {
+        {   /* v51: the first surface is one of the game's flying chunks (moving: it was turned
+             * into a phantom column until the recheck) -- ray again from under it */
+            float cb;
+            if (ChunkHit28(p1[0], p1[1], p1[2], &cb)) {
+                float p2[3], n2[3];
+                rays++; f->mChunkSkip28++;
+                if (GrawRaySeg(wx, wy, cb - 0.05f, wx, wy, f->rayBot28, p2, n2)) { memcpy(p1, p2, 12); memcpy(n1, n2, 12); }
+            }
+        }
         f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
         /* v48i: an object (car, crate...) near the blast: four half-size cells instead */
         const float rise = p1[2] - f->mFloor28;
@@ -1578,7 +1624,14 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             float T = 0.5f * (top - under); if (T < 0.05f) T = 0.05f; if (T > 0.5f) T = 0.5f;
             float c[3] = { dx - u[0] * T, top - f->o28z - u[1] * T, dy - u[2] * T };
             float h[3] = { hw, T, hw };
-            g_kind28 = 1; AddBox28(f, c, h, rot);
+            g_kind28 = 1;
+            float zmin;
+            int made = 0;
+#if F28_SLOPE_CONVEX
+            made = ConvexSlope28(f, dx, dy, cell, top, gn, 2.0f * T, c, h, rot, &rays, &zmin);   /* v51: sloped roofs too */
+            if (made) f->mRoofCvx28++;
+#endif
+            if (!made) AddBox28(f, c, h, rot);
         } else {
             float c[3] = { dx, (top + under) * 0.5f - f->o28z, dy };
             float h[3] = { cell * 0.5f, (top - under) * 0.5f, cell * 0.5f };
@@ -1600,22 +1653,11 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             g_kind28 = 1;
             int made = 0;
 #if F28_SLOPE_CONVEX
-            if (g28Cook && gn[2] > 0.3f) {
-                /* v50: a convex piece whose top corners are the surface sampled at this
-                 * cell's corners, shared with its neighbours: no steps or ridges between
-                 * pieces (probe16: 2.5x more debris slides past a bend in a slope) */
-                const float hc = cell * 0.5f;
-                float top[12], zmin = 1e30f;
-                for (int k = 0; k < 4; k++) {
-                    const float ox = (k == 1 || k == 2) ? hc : -hc, oy = (k >= 2) ? hc : -hc;
-                    const float pred = gz - (gn[0] * ox + gn[1] * oy) / gn[2];
-                    float cz;
-                    rays += SlopeCorner28(f, wx + ox, wy + oy, pred, &cz);
-                    top[k * 3] = dx + ox; top[k * 3 + 1] = cz - f->o28z; top[k * 3 + 2] = dy + oy;
-                    if (cz < zmin) zmin = cz;
-                }
-                if (AddConvex28(f, top, drop + 0.15f, c, h, rot)) { made = 1; colTop = zmin - 0.05f; }
-            }
+            /* v50: a convex piece whose top corners are the surface sampled at this cell's
+             * corners, shared with its neighbours: no steps or ridges between pieces
+             * (probe16: 2.5x more debris slides past a bend in a slope) */
+            float zmin;
+            if (ConvexSlope28(f, dx, dy, cell, gz, gn, drop + 0.15f, c, h, rot, &rays, &zmin)) { made = 1; colTop = zmin - 0.05f; }
 #endif
             if (!made) { AddBox28(f, c, h, rot); colTop = gz - drop - 0.05f; }
             f->mSlopes28++;
@@ -1842,10 +1884,10 @@ static void MapStep28(Burst28* f, int budget) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
                 "%d cells (%d objects scanned finer; first ray missed: %d found the street lower down, %d filled at floor height%s): "
-                "%d columns, %d slopes (%d cooked convex, %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
+                "%d columns, %d slopes (%d cooked convex, %d of them on roofs; %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
                 f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28,
-                f->mCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
+                f->mCvx28, f->mRoofCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -1944,6 +1986,7 @@ static int StepRelease28(Burst28* f) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
         int budget = F28_RELEASE_PER_FRAME;
+        ChunkReleaseAll28(f);                            /* v51 */
         if (f->fluid28 && f->scene28) {                  /* the fluid gets a frame of its own */
             ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
             f->fluid28 = NULL; budget = 0;
@@ -1984,6 +2027,9 @@ static DWORD WINAPI Release28Worker(void*) {
             __try {
                 if (f->fluid28) ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
                 f->fluid28 = NULL;
+                for (int i = 0; i < f->nChunk28; i++)                 /* v51: chunk twins */
+                    if (f->chunk28[i].twin) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, f->chunk28[i].twin); nAct++; }
+                f->nChunk28 = 0;
                 for (int i = 0; i < f->nRec28; i++) {
                     void* a = f->rec28[i].actor;
                     if (a) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); nAct++; }
@@ -2057,6 +2103,7 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
+    ChunkUnits28(em->ox, em->oy, em->oz);                    /* v51: before the up-front scan */
     const int floorMaskUsed = g_floorMask28;
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
     BuildCellOrder28();
@@ -2315,6 +2362,306 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
     return f->o28z;
 }
 
+/* ── v51: the game's own flying chunks as kinematic twins ───────────────
+ * GRAW's explosion chunks, ragdolls and loose props are real PhysX 2.3.3 actors.
+ * Each tick (nothing mid-step) the dynamic actors of the game scenes that aren't
+ * stepping are snapshotted; every burst copies those within F28_CHUNK_R into its
+ * 2.8.3 scene as KINEMATIC actors (box/sphere/capsule/cooked convex), moves them each
+ * step and drops them when they go. The debris then bounces off chunks and piles
+ * against them, and the map scan re-rays cells whose first hit is a chunk.
+ * 2.3.3 slots (no headers: argument sizes aligned against the 2.2.0/2.6.4 headers,
+ * then disassembled): actor [9] getGlobalPose(NxMat34*) [19] getNbShapes [20] getShapes
+ * [26] isDynamic; scene [27] getNbActors [28] getActors; shape [10] getLocalPose;
+ * box [34] getDimensions(NxVec3*); sphere [34] getRadius; capsule [35] getRadius
+ * [37] getHeight; convex [34] getConvexMesh; convex mesh [2] getCount [3] getFormat
+ * [4] getBase [5] getStride (submesh 0, NX_ARRAY_VERTICES = 1, NX_FORMAT_FLOAT = 1).
+ * Every object's vtable is checked against the NVIDIA 2.3.3 build first. */
+#define F28_CHUNK_R      12.0f   /* chunks this close (horizontally) to a blast collide with its debris */
+#define F28_CHUNK_MAX    512
+#define RVA233_SCENE_VT   0x12B190
+#define RVA233_ACTOR_VT   0x1277D0
+#define RVA233_SPHERE_VT  0x126F08
+#define RVA233_BOX_VT     0x126FB0
+#define RVA233_CAPSULE_VT 0x127058
+#define RVA233_CONVEX_VT  0x127108
+#define RVA233_CVXMESH_VT 0x128B18
+typedef DWORD  (__fastcall *PFN233_U0)(void*, void*);
+typedef void** (__fastcall *PFN233_PP)(void*, void*);
+typedef BYTE   (__fastcall *PFN233_B0)(void*, void*);
+typedef void*  (__fastcall *PFN233_Out)(void*, void*, void*);
+typedef float  (__fastcall *PFN233_F0)(void*, void*);
+typedef void*  (__fastcall *PFN233_P0)(void*, void*);
+typedef DWORD  (__fastcall *PFN233_U2)(void*, void*, DWORD, DWORD);
+typedef const void* (__fastcall *PFN233_P2)(void*, void*, DWORD, DWORD);
+
+typedef struct { void* actor; float R[9], t[3]; float r; } Chunk233;   /* world (game units/axes) */
+static Chunk233 g_chunk[F28_CHUNK_MAX];
+static int   g_nChunk = 0;
+static int   g_chunkState = 0;        /* 0 untested, 1 ok, -1 off (unknown PhysXCore build / disabled) */
+static int   g_chunkUnits = -1;       /* -1 undecided; else bit0 = centimetres, bit1 = game Y-up */
+static DWORD g_chunkLogged = 0;
+
+static int Vt233(const void* obj, DWORD rva) {
+    __try { return obj && *(DWORD*)obj - (DWORD)g_hPhysXCore == rva; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+/* game -> world (metres, Z-up) for the chosen interpretation */
+static void ChunkToWorld(const float g[3], float w[3], int units) {
+    const float sc = (units & 1) ? 0.01f : 1.0f;
+    if (units & 2) { w[0] = g[0] * sc; w[1] = g[2] * sc; w[2] = g[1] * sc; }
+    else           { w[0] = g[0] * sc; w[1] = g[1] * sc; w[2] = g[2] * sc; }
+}
+
+/* Rough bounding radius of a 2.3.3 actor (game units), from its shapes. */
+static float ChunkRadius233(void* a) {
+    float rmax = 0.0f;
+    DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
+    void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
+    for (DWORD k = 0; k < ns && k < 8 && sh; k++) {
+        void* s = sh[k]; float lp[12], r = 0.0f;
+        ((PFN233_Out)VT28(s, 10))(s, NULL, lp);
+        if (Vt233(s, RVA233_BOX_VT)) { float d[3]; ((PFN233_Out)VT28(s, 34))(s, NULL, d); r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); }
+        else if (Vt233(s, RVA233_SPHERE_VT)) r = ((PFN233_F0)VT28(s, 34))(s, NULL);
+        else if (Vt233(s, RVA233_CAPSULE_VT)) r = ((PFN233_F0)VT28(s, 35))(s, NULL) + 0.5f * ((PFN233_F0)VT28(s, 37))(s, NULL);
+        else if (Vt233(s, RVA233_CONVEX_VT)) {
+            void* m = ((PFN233_P0)VT28(s, 34))(s, NULL);
+            if (Vt233(m, RVA233_CVXMESH_VT)) {
+                DWORD n = ((PFN233_U2)VT28(m, 2))(m, NULL, 0, 1), st = ((PFN233_U2)VT28(m, 5))(m, NULL, 0, 1);
+                const BYTE* v = (const BYTE*)((PFN233_P2)VT28(m, 4))(m, NULL, 0, 1);
+                for (DWORD i = 0; v && i < n && i < 256; i++) {
+                    const float* q = (const float*)(v + i * st);
+                    float d = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]); if (d > r) r = d;
+                }
+            }
+        } else continue;
+        float off = sqrtf(lp[9] * lp[9] + lp[10] * lp[10] + lp[11] * lp[11]);
+        if (off + r > rmax) rmax = off + r;
+    }
+    return rmax;
+}
+
+/* Game thread, nothing mid-step: snapshot the dynamic actors of the game scenes
+ * that aren't stepping. Caller holds g_fluidLock. */
+static void ChunkSnapshot28() {
+    g_nChunk = 0;
+    if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
+    {   /* only while debris is live or about to spawn */
+        int busy = 0;
+        for (int i = 0; i < MAX_FLUIDS && !busy; i++) {
+            DummyFluid* fl = &g_fluids[i];
+            if (!fl->inUse) continue;
+            if (fl->nB28) busy = 1;
+            for (int e = 0; e < MAX_EMITTERS_PER_FLUID && !busy; e++) if (fl->emitters[e].inUse && !fl->emitters[e].emitted) busy = 1;
+        }
+        if (!busy) return;
+    }
+    const DWORD now = GetTickCount();
+    __try {
+        for (int si = 0; si < g_sceneCount; si++) {
+            void* sc = g_scenes[si];
+            /* skip scenes mid-step, and scenes not stepped for a second (released ones stop) */
+            if (g_sceneFly[si] || now - g_sceneSimAt[si] > 1000 || !Vt233(sc, RVA233_SCENE_VT)) continue;
+            DWORD na = ((PFN233_U0)VT28(sc, 27))(sc, NULL);
+            void** acts = ((PFN233_PP)VT28(sc, 28))(sc, NULL);
+            if (!acts || na > 20000) continue;
+            for (DWORD i = 0; i < na && g_nChunk < F28_CHUNK_MAX; i++) {
+                void* a = acts[i];
+                if (!Vt233(a, RVA233_ACTOR_VT)) {
+                    if (!g_chunkState) { ShimLog("chunks: unknown PhysX 2.3.3 actor vtable (RVA 0x%X) -- chunk collision OFF",
+                                                 a ? *(DWORD*)a - (DWORD)g_hPhysXCore : 0); g_chunkState = -1; }
+                    return;
+                }
+                if (!((PFN233_B0)VT28(a, 26))(a, NULL)) continue;          /* static */
+                Chunk233* c = &g_chunk[g_nChunk];
+                float m[12];
+                ((PFN233_Out)VT28(a, 9))(a, NULL, m);                      /* getGlobalPose */
+                memcpy(c->R, m, 36); memcpy(c->t, m + 9, 12);
+                c->actor = a; c->r = -1.0f;                                /* radius on demand */
+                g_nChunk++;
+            }
+        }
+        if (!g_chunkState) { g_chunkState = 1; ShimLog("chunks: PhysX 2.3.3 actor layout recognised -- chunk collision ON"); }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("chunks: exception reading the game's actors -- chunk collision OFF");
+        g_chunkState = -1; g_nChunk = 0;
+    }
+}
+
+/* First burst near chunks: decide the game's units/axes -- the interpretation that
+ * puts the nearest dynamic actor closest to the blast (metres/centimetres, Z/Y up). */
+static void ChunkUnits28(float ox, float oy, float oz) {
+    if (g_chunkUnits >= 0 || g_nChunk == 0) return;
+    float best = 1e30f; int bu = -1; float dist[4];
+    for (int u = 0; u < 4; u++) {
+        float dmin = 1e30f;
+        for (int i = 0; i < g_nChunk; i++) {
+            float w[3]; ChunkToWorld(g_chunk[i].t, w, u);
+            float d = sqrtf((w[0] - ox) * (w[0] - ox) + (w[1] - oy) * (w[1] - oy) + (w[2] - oz) * (w[2] - oz));
+            if (d < dmin) dmin = d;
+        }
+        dist[u] = dmin;
+        if (dmin < best) { best = dmin; bu = u; }
+    }
+    if (best < 30.0f) g_chunkUnits = bu;
+    ShimLog("chunks: %d dynamic actors; nearest to the blast as metres/Z-up %.1f, cm/Z-up %.1f, metres/Y-up %.1f, cm/Y-up %.1f -> %s",
+            g_nChunk, dist[0], dist[1], dist[2], dist[3],
+            g_chunkUnits < 0 ? "undecided (nothing within 30 m)" : g_chunkUnits == 0 ? "metres, Z-up" : g_chunkUnits == 1 ? "centimetres, Z-up" :
+            g_chunkUnits == 2 ? "metres, Y-up" : "centimetres, Y-up");
+}
+
+/* Map-scan helper: is world point (metres, Z-up) inside a chunk? *bottomZ = its lowest point. */
+static int ChunkHit28(float wx, float wy, float wz, float* bottomZ) {
+    if (g_chunkUnits < 0) return 0;
+    const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;
+    for (int i = 0; i < g_nChunk; i++) {
+        Chunk233* c = &g_chunk[i];
+        float w[3]; ChunkToWorld(c->t, w, g_chunkUnits);
+        float dx = w[0] - wx, dy = w[1] - wy;
+        if (dx * dx + dy * dy > 9.0f) continue;                       /* cheap reject (3 m) */
+        if (c->r < 0.0f) { __try { c->r = ChunkRadius233(c->actor) * sc; } __except(EXCEPTION_EXECUTE_HANDLER) { c->r = 0.0f; } }
+        float dz = w[2] - wz, r = c->r + 0.05f;
+        if (c->r > 0.0f && dx * dx + dy * dy + dz * dz <= r * r) { *bottomZ = w[2] - c->r; return 1; }
+    }
+    return 0;
+}
+
+/* Game-frame (axes per g_chunkUnits) rotation/translation -> this burst's local frame
+ * (metres, Y-up: x = world x, y = world z, z = world y). */
+static void ChunkLocalPose28(const Burst28* f, const float R[9], const float t[3], float out[12]) {
+    float Rw[9];
+    if (g_chunkUnits & 2) {   /* game Y-up -> world Z-up: swap axes 1,2 (both sides) */
+        static const int p[3] = { 0, 2, 1 };
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rw[i * 3 + j] = R[p[i] * 3 + p[j]];
+    } else memcpy(Rw, R, 36);
+    static const int q[3] = { 0, 2, 1 };                                /* world Z-up -> local Y-up */
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) out[i * 3 + j] = Rw[q[i] * 3 + q[j]];
+    float w[3]; ChunkToWorld(t, w, g_chunkUnits);
+    out[9] = w[0] - f->o28x; out[10] = w[2] - f->o28z; out[11] = w[1] - f->o28y;
+}
+
+/* Convex chunk meshes, cooked once (key: the 2.3.3 mesh, vertex count, first vertex). */
+#define F28_CVXCACHE 512
+static struct { void* src; DWORD n; float v0; int units; void* mesh; } g_cvxCache[F28_CVXCACHE];
+static int g_nCvxCache = 0;
+static void* ChunkConvex28(void* m233) {
+    DWORD n = ((PFN233_U2)VT28(m233, 2))(m233, NULL, 0, 1), st = ((PFN233_U2)VT28(m233, 5))(m233, NULL, 0, 1);
+    DWORD fmt = ((PFN233_U2)VT28(m233, 3))(m233, NULL, 0, 1);
+    const BYTE* v = (const BYTE*)((PFN233_P2)VT28(m233, 4))(m233, NULL, 0, 1);
+    if (!v || n < 4 || n > 256 || fmt != 1 || st < 12) return NULL;
+    const float v0 = *(const float*)v;
+    for (int i = 0; i < g_nCvxCache; i++)
+        if (g_cvxCache[i].src == m233 && g_cvxCache[i].n == n && g_cvxCache[i].v0 == v0 && g_cvxCache[i].units == g_chunkUnits) return g_cvxCache[i].mesh;
+    if (!g28Cook || g_nCvxCache >= F28_CVXCACHE) return NULL;
+    float p[256 * 3];
+    const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;
+    for (DWORD i = 0; i < n; i++) {                                     /* game -> local Y-up axes */
+        const float* q = (const float*)(v + i * st); float w[3];
+        if (g_chunkUnits & 2) { w[0] = q[0]; w[1] = q[2]; w[2] = q[1]; } else { w[0] = q[0]; w[1] = q[1]; w[2] = q[2]; }
+        p[i * 3] = w[0] * sc; p[i * 3 + 1] = w[2] * sc; p[i * 3 + 2] = w[1] * sc;
+    }
+    BYTE cd[0x1C]; ZeroMemory(cd, sizeof(cd));
+    U28(cd, 0x00) = n; U28(cd, 0x08) = 12; U28(cd, 0x10) = (DWORD)p; U28(cd, 0x18) = 0x4;
+    void* mesh = NULL; Mem28Stream stm;
+    EnterCriticalSection(&g28SdkLock);
+    __try { if (g28Cook(cd, &stm)) mesh = ((PFN28_Make)VT28(g28Sdk, 18))(g28Sdk, NULL, &stm); } __except(EXCEPTION_EXECUTE_HANDLER) { mesh = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    if (!mesh) return NULL;
+    g_cvxCache[g_nCvxCache].src = m233; g_cvxCache[g_nCvxCache].n = n; g_cvxCache[g_nCvxCache].v0 = v0;
+    g_cvxCache[g_nCvxCache].units = g_chunkUnits; g_cvxCache[g_nCvxCache].mesh = mesh; g_nCvxCache++;
+    return mesh;
+}
+
+/* A kinematic twin of game actor a in this burst's scene; NULL if it has no usable shape. */
+static void* ChunkTwin28(Burst28* f, void* a, const float localPose[12]) {
+    static Box28Desc d[8];
+    void* shapes[9]; int nsh = 0;
+    const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;
+    DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
+    void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
+    for (DWORD k = 0; k < ns && k < 8 && sh; k++) {
+        void* s = sh[k]; float lp[12], lr[12];
+        ((PFN233_Out)VT28(s, 10))(s, NULL, lp);
+        float zero[3] = { 0, 0, 0 };
+        ChunkLocalPose28(f, lp, zero, lr);                              /* rotation only */
+        {   /* shape offset: game axes -> local Y-up, scaled */
+            float w[3]; ChunkToWorld(lp + 9, w, g_chunkUnits);
+            lr[9] = w[0]; lr[10] = w[2]; lr[11] = w[1];
+        }
+        Box28Desc* x = &d[nsh];
+        memcpy(x->localPose, lr, 48);
+        x->shapeFlags = 8; x->group = 0; x->materialIndex = 0; x->ccdSkeleton = NULL;
+        x->density = 1.0f; x->mass = -1.0f; x->skinWidth = -1.0f; x->userData = NULL; x->name = NULL;
+        ZeroMemory(x->groupsMask, sizeof(x->groupsMask)); x->nonInteractingCompartmentTypes = 0;
+        if (Vt233(s, RVA233_BOX_VT)) {
+            float dm[3]; ((PFN233_Out)VT28(s, 34))(s, NULL, dm);
+            x->type = 2;
+            if (g_chunkUnits & 2) { x->dims[0] = dm[0] * sc; x->dims[1] = dm[1] * sc; x->dims[2] = dm[2] * sc; }
+            else { x->dims[0] = dm[0] * sc; x->dims[1] = dm[2] * sc; x->dims[2] = dm[1] * sc; }   /* box axes follow the rotation swap */
+        } else if (Vt233(s, RVA233_SPHERE_VT)) {
+            x->type = 1; x->dims[0] = ((PFN233_F0)VT28(s, 34))(s, NULL) * sc;
+        } else if (Vt233(s, RVA233_CONVEX_VT)) {
+            void* m = ((PFN233_P0)VT28(s, 34))(s, NULL);
+            void* mesh = Vt233(m, RVA233_CVXMESH_VT) ? ChunkConvex28(m) : NULL;
+            if (!mesh) continue;
+            x->type = 5; *(void**)&x->dims[0] = mesh; *(DWORD*)&x->dims[1] = 0;
+        } else continue;   /* capsules (mostly characters) and other shapes: not needed for debris */
+        shapes[nsh++] = x;
+    }
+    if (!nsh) return NULL;
+    BYTE ad[0x70]; ZeroMemory(ad, sizeof(ad));
+    memcpy(ad, localPose, 48);                                          /* globalPose @0 */
+    U28(ad, 0x54) = 1;
+    U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[nsh]; U28(ad, 0x60) = (DWORD)&shapes[nsh];
+    InitBody28(); U28(ad, 0x30) = (DWORD)g_body28;                       /* kinematic */
+    void* t = NULL;
+    __try { t = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); } __except(EXCEPTION_EXECUTE_HANDLER) { t = NULL; }
+    return t;
+}
+
+static void ChunkReleaseAll28(Burst28* f) {
+    for (int i = 0; i < f->nChunk28; i++)
+        if (f->chunk28[i].twin && f->scene28)
+            __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, f->chunk28[i].twin); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    f->nChunk28 = 0;
+}
+
+/* Per burst, each tick before its step starts: add, move and drop chunk twins. */
+static void ChunkSync28(Burst28* f) {
+    if (!g_cfgChunks || g_chunkState <= 0 || !f->scene28) return;
+    ChunkUnits28(f->o28x, f->o28y, f->o28z);
+    if (g_chunkUnits < 0) return;
+    const DWORD tick = (DWORD)f->frames28 + 1;
+    __try {
+        for (int i = 0; i < g_nChunk; i++) {
+            Chunk233* c = &g_chunk[i];
+            float lp[12]; ChunkLocalPose28(f, c->R, c->t, lp);
+            if (lp[9] * lp[9] + lp[11] * lp[11] > F28_CHUNK_R * F28_CHUNK_R || lp[10] < -3.0f || lp[10] > 25.0f) continue;
+            int k = 0;
+            while (k < f->nChunk28 && f->chunk28[k].game != c->actor) k++;
+            if (k < f->nChunk28) {
+                f->chunk28[k].seen = tick;
+                if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, lp);   /* moveGlobalPose */
+            } else if (f->nChunk28 < 128) {
+                void* tw = ChunkTwin28(f, c->actor, lp);
+                f->chunk28[f->nChunk28].game = c->actor; f->chunk28[f->nChunk28].twin = tw; f->chunk28[f->nChunk28].seen = tick;
+                f->nChunk28++;
+                if (tw) f->chunkMade28++; else f->chunkFail28++;
+            }
+        }
+        for (int k = 0; k < f->nChunk28; ) {                            /* gone or moved away */
+            if (f->chunk28[k].seen != tick) {
+                if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, f->chunk28[k].twin);
+                f->chunk28[k] = f->chunk28[--f->nChunk28];
+            } else k++;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        ShimLog("  fluid[%d] burst %d: exception syncing chunks -- chunk collision OFF", f->fidx, f->bidx);
+        g_chunkState = -1;
+    }
+    if (f->frames28 == 120)
+        ShimLog("  fluid[%d] burst %d: chunks: %d twins made (%d without a usable shape), %d live now; %d scan rays re-cast under a chunk",
+                f->fidx, f->bidx, f->chunkMade28, f->chunkFail28, f->nChunk28, f->mChunkSkip28);
+}
+
 /* v50: background stepping. Each burst's scene steps on its own thread
  * (NX_SF_SIMULATE_SEPARATE_THREAD): the tick collects every step that is in flight,
  * draws, maps and creates, and starts the next steps last -- so they run during the
@@ -2440,6 +2787,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     if (mine == 0 && n > 0) { f->dead28 = 1; return; }  /* everything faded out */
     if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
     else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
+    ChunkSync28(f);                                      /* v51: the game's flying chunks */
     f->kick28 = 1; f->kickDt28 = dt;                     /* v50: started by Kick28All */
 }
 
@@ -2682,6 +3030,8 @@ static void TickFluidsForScene(void* scene, float dt) {
     EnterCriticalSection(&g_fluidLock);
 #if ENABLE_PHYSX28_FLUID
     if (g28State > 0) { Collect28All(); DrainMeshes28(); }   /* v50: nothing in flight from here... */
+    ChunkSnapshot28();                                        /* v51: the game's dynamic actors */
+    TraceActors();
 #endif
     for (int i = 0; i < MAX_FLUIDS; i++)
         if (g_fluids[i].inUse && g_fluids[i].ownerScene == scene)
@@ -2954,10 +3304,193 @@ static void __fastcall Hook_ReleaseFluid(void* thisPtr, void* edx, void* fluid) 
     }
 }
 
+static DWORD g_mainTid = 0;                  /* v51: the thread that steps the game's physics */
+static void SceneFly(void* scene, int fly) {
+    for (int i = 0; i < g_sceneCount; i++)
+        if (g_scenes[i] == scene) { g_sceneFly[i] = fly; if (fly) g_sceneSimAt[i] = GetTickCount(); return; }
+}
 static void __fastcall Hook_Simulate(void* thisPtr, void* edx, float dt) {
     (void)edx;
     g_lastDt = dt;
+    SceneFly(thisPtr, 1);
     if (g_origSimulate) g_origSimulate(thisPtr, dt);
+}
+
+/* ── v51: diagnostics ([Diagnostics] in PhysXShim.ini) ──────────────────
+ * Profile=1: every 1 ms each thread is sampled (suspended just long enough to read
+ * EIP); every 10 s the log shows where the game thread's time went, by module, and
+ * its top hot spots. Module names are looked up only after the thread is resumed
+ * (a suspended thread may hold the loader lock).
+ * PhysXTrace=1: the 2.3.3 scene, SDK and actor vtables and the shim's own fluid and
+ * emitter vtables get a counting stub per slot; every 30 s the log shows each called
+ * slot with call counts by calling module. */
+static HMODULE g_shimMod = NULL;
+static const char* const kDiagMods[8] = { "graw.exe", "PhysXCore 2.3.3", "PhysXCore 2.8.3", "shim", "CUDA", "D3D/driver", "Windows", "other" };
+static struct { DWORD lo, hi; int idx; } g_modR[96];
+static volatile LONG g_nModR = 0;
+static SRWLOCK g_modLock = SRWLOCK_INIT;
+static int DiagModule(DWORD a, DWORD* baseOut) {
+    LONG n = g_nModR;
+    for (LONG i = 0; i < n; i++) if (a >= g_modR[i].lo && a < g_modR[i].hi) { if (baseOut) *baseOut = g_modR[i].lo; return g_modR[i].idx; }
+    HMODULE m = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m) || !m) return 7;
+    char path[MAX_PATH] = ""; GetModuleFileNameA(m, path, MAX_PATH); _strlwr(path);
+    int idx = 7;
+    if (m == GetModuleHandleA(NULL)) idx = 0;
+    else if (m == g_hPhysXCore) idx = 1;
+    else if (m == g28Core) idx = 2;
+    else if (m == g_shimMod) idx = 3;
+    else if (strstr(path, "cuda")) idx = 4;
+    else if (strstr(path, "d3d") || strstr(path, "nvd3d") || strstr(path, "nvldum") || strstr(path, "nvgpucomp") || strstr(path, "dxgi")) idx = 5;
+    else if (strstr(path, "\\windows\\")) idx = 6;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((BYTE*)m + ((IMAGE_DOS_HEADER*)m)->e_lfanew);
+    AcquireSRWLockExclusive(&g_modLock);
+    if (g_nModR < 96) { g_modR[g_nModR].lo = (DWORD)m; g_modR[g_nModR].hi = (DWORD)m + nt->OptionalHeader.SizeOfImage; g_modR[g_nModR].idx = idx; InterlockedIncrement(&g_nModR); }
+    ReleaseSRWLockExclusive(&g_modLock);
+    if (baseOut) *baseOut = (DWORD)m;
+    return idx;
+}
+
+/* -- sampling profiler */
+#define PROF_HOT 4096
+static struct { DWORD addr; LONG n; } g_hot[PROF_HOT];   /* main-thread samples by 64-byte bucket */
+static LONG g_profMain[8], g_profAll[8], g_profMainN, g_profAllN;
+static void ProfAddHot(DWORD a) {
+    DWORD b = a & ~63u; unsigned h = (b >> 6) * 2654435761u % PROF_HOT;
+    for (int k = 0; k < 16; k++) {
+        unsigned i = (h + k) % PROF_HOT;
+        if (g_hot[i].addr == b) { g_hot[i].n++; return; }
+        if (!g_hot[i].addr) { g_hot[i].addr = b; g_hot[i].n = 1; return; }
+    }
+}
+static void ProfDump() {
+    if (!g_profMainN && !g_profAllN) return;
+    char line[512]; int o = 0;
+    o += _snprintf(line + o, sizeof(line) - o, "profile 10 s: game thread (%ld samples):", g_profMainN);
+    for (int i = 0; i < 8; i++) if (g_profMain[i]) o += _snprintf(line + o, sizeof(line) - o, " %s %.1f%%", kDiagMods[i], 100.0 * g_profMain[i] / g_profMainN);
+    ShimLog("%s", line); o = 0;
+    o += _snprintf(line + o, sizeof(line) - o, "  all threads (%ld samples):", g_profAllN);
+    for (int i = 0; i < 8; i++) if (g_profAll[i]) o += _snprintf(line + o, sizeof(line) - o, " %s %.1f%%", kDiagMods[i], 100.0 * g_profAll[i] / (g_profAllN ? g_profAllN : 1));
+    ShimLog("%s", line);
+    for (int k = 0; k < 8; k++) {                       /* top game-thread hot spots */
+        int best = -1; LONG bn = 0;
+        for (int i = 0; i < PROF_HOT; i++) if (g_hot[i].n > bn) { bn = g_hot[i].n; best = i; }
+        if (best < 0 || bn * 200 < g_profMainN) break;  /* < 0.5 % */
+        DWORD base = 0; int m = DiagModule(g_hot[best].addr, &base);
+        ShimLog("  hot spot %s+0x%X: %.1f%% of the game thread", kDiagMods[m], g_hot[best].addr - base, 100.0 * bn / g_profMainN);
+        g_hot[best].n = -g_hot[best].n;
+    }
+    ZeroMemory(g_hot, sizeof(g_hot)); ZeroMemory((void*)g_profMain, sizeof(g_profMain)); ZeroMemory((void*)g_profAll, sizeof(g_profAll));
+    g_profMainN = g_profAllN = 0;
+}
+static DWORD WINAPI ProfThread(void*) {
+    DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId(), tids[256]; int nt = 0;
+    DWORD lastEnum = 0, lastDump = GetTickCount();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    for (;;) {
+        Sleep(1);
+        DWORD now = GetTickCount();
+        if (now - lastEnum > 1000) {
+            nt = 0; lastEnum = now;
+            HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            THREADENTRY32 te; te.dwSize = sizeof(te);
+            if (sn != INVALID_HANDLE_VALUE && Thread32First(sn, &te)) do {
+                if (te.th32OwnerProcessID == pid && te.th32ThreadID != self && nt < 256) tids[nt++] = te.th32ThreadID;
+            } while (Thread32Next(sn, &te));
+            if (sn != INVALID_HANDLE_VALUE) CloseHandle(sn);
+        }
+        for (int i = 0; i < nt; i++) {
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tids[i]);
+            if (!h) continue;
+            DWORD eip = 0;
+            if (SuspendThread(h) != (DWORD)-1) {
+                CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(h, &c)) eip = c.Eip;
+                ResumeThread(h);
+            }
+            CloseHandle(h);
+            if (!eip) continue;
+            int m = DiagModule(eip, NULL);                  /* after the resume */
+            g_profAll[m]++; g_profAllN++;
+            if (tids[i] == g_mainTid) { g_profMain[m]++; g_profMainN++; ProfAddHot(eip); }
+        }
+        if (now - lastDump >= 10000) { lastDump = now; ProfDump(); }
+    }
+#pragma warning(suppress: 4702)
+    return 0;
+}
+
+/* -- call tracer */
+#define TRACE_TABS 6
+struct TraceTab { DWORD* vt; int n; const char* cls; DWORD orig[128]; volatile LONG cnt[128][8]; DWORD first[128][8]; };
+static TraceTab g_tt[TRACE_TABS]; static volatile LONG g_ntt = 0;
+static const char* TraceName(const char* cls, int s) {
+    if (!strcmp(cls, "NpScene")) switch (s) { case 6: return "createActor"; case 27: return "getNbActors"; case 28: return "getActors";
+        case 69: return "createFluid"; case 70: return "releaseFluid"; case 81: return "simulate"; case 83: return "fetchResults"; }
+    if (!strcmp(cls, "NpActor")) switch (s) { case 9: return "getGlobalPose"; case 13: return "moveGlobalPose"; case 19: return "getNbShapes";
+        case 20: return "getShapes"; case 22: return "getGroup"; case 26: return "isDynamic"; }
+    if (!strcmp(cls, "NpPhysicsSDK")) switch (s) { case 4: return "createScene"; case 5: return "releaseScene"; case 12: return "createConvexMesh"; case 18: return "getHWVersion"; }
+    return "";
+}
+static void __stdcall TraceNote(int id, DWORD ret) {
+    TraceTab& t = g_tt[id >> 8]; int sl = id & 0xFF, m = DiagModule(ret, NULL);
+    InterlockedIncrement(&t.cnt[sl][m]);
+    if (!t.first[sl][m]) t.first[sl][m] = ret;
+}
+static void TraceVtable(DWORD* vt, int n, const char* cls) {
+    if (!g_cfgTrace || !vt || g_ntt >= TRACE_TABS || n > 128) return;
+    for (int i = 0; i < g_ntt; i++) if (g_tt[i].vt == vt) return;
+    int ti = g_ntt;
+    TraceTab& t = g_tt[ti]; t.vt = vt; t.n = n; t.cls = cls;
+    BYTE* stubs = (BYTE*)VirtualAlloc(NULL, n * 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stubs) return;
+    DWORD oldp;
+    if (!VirtualProtect(vt, n * 4, PAGE_EXECUTE_READWRITE, &oldp)) return;
+    for (int sl = 0; sl < n; sl++) {
+        BYTE* q = stubs + sl * 32;
+        t.orig[sl] = vt[sl];
+        *q++ = 0x51; *q++ = 0x52;                                   /* push ecx; push edx */
+        *q++ = 0xFF; *q++ = 0x74; *q++ = 0x24; *q++ = 0x08;         /* push [esp+8] (return address) */
+        *q++ = 0x68; *(int*)q = (ti << 8) | sl; q += 4;             /* push id */
+        *q++ = 0xB8; *(void**)q = (void*)TraceNote; q += 4;         /* mov eax, TraceNote */
+        *q++ = 0xFF; *q++ = 0xD0;                                   /* call eax */
+        *q++ = 0x5A; *q++ = 0x59;                                   /* pop edx; pop ecx */
+        *q++ = 0xFF; *q++ = 0x25; *(DWORD**)q = &t.orig[sl];        /* jmp [orig] */
+        vt[sl] = (DWORD)(stubs + sl * 32);
+    }
+    VirtualProtect(vt, n * 4, oldp, &oldp);
+    FlushInstructionCache(GetCurrentProcess(), stubs, n * 32);
+    InterlockedIncrement(&g_ntt);
+    ShimLog("trace: %s vtable 0x%08X (%d slots) instrumented", cls, (DWORD)vt, n);
+}
+static void TraceDump() {
+    for (int i = 0; i < g_ntt; i++) {
+        TraceTab& t = g_tt[i];
+        ShimLog("trace: %s calls by caller module (slot: module=count, first caller):", t.cls);
+        for (int sl = 0; sl < t.n; sl++) {
+            char line[512]; int o = 0, any = 0;
+            for (int m = 0; m < 8; m++) if (t.cnt[sl][m]) {
+                any = 1; DWORD base = 0; DiagModule(t.first[sl][m], &base);
+                o += _snprintf(line + o, sizeof(line) - o, " %s=%ld(+0x%X)", kDiagMods[m], t.cnt[sl][m], t.first[sl][m] - base);
+            }
+            if (any) ShimLog("  [%3d] %-16s%s", sl, TraceName(t.cls, sl), line);
+        }
+    }
+}
+static DWORD WINAPI TraceThread(void*) { for (;;) { Sleep(30000); TraceDump(); } }
+/* the game's actor vtable (seen once a scene has a validated actor) */
+static void TraceActors() {
+    static int done = 0;
+    if (!g_cfgTrace || done || !g_hPhysXCore) return;
+    __try {
+        for (int si = 0; si < g_sceneCount && !done; si++) {
+            void* sc = g_scenes[si];
+            if (g_sceneFly[si] || *(DWORD*)sc - (DWORD)g_hPhysXCore != RVA233_SCENE_VT) continue;
+            DWORD na = ((DWORD (__fastcall*)(void*, void*))VT28(sc, 27))(sc, NULL);
+            void** acts = ((void** (__fastcall*)(void*, void*))VT28(sc, 28))(sc, NULL);
+            if (na && acts && *(DWORD*)acts[0] - (DWORD)g_hPhysXCore == RVA233_ACTOR_VT) { TraceVtable(*(DWORD**)acts[0], 90, "NpActor"); done = 1; }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { done = 1; }
 }
 
 /* v50: free address space in the log every 10 s. GRAW is 32-bit; with PhysX 2.3.3,
@@ -2982,8 +3515,10 @@ static int __fastcall Hook_FetchResults(void* thisPtr, void* edx,
     (void)edx;
     int r = 1;
     LogAddressSpace();
+    g_mainTid = GetCurrentThreadId();
     if (g_origFetchResults)
         r = g_origFetchResults(thisPtr, fetchType, block, errorState);
+    if (r) SceneFly(thisPtr, 0);
     TickFluidsForScene(thisPtr, g_lastDt);
     return r;
 }
@@ -3045,6 +3580,9 @@ static void PatchSceneVtable(void* scene) {
     ShimLog("  Scene vtable patched (createFluid+backend%s%s)",
             simIdx >= 0 ? "+simulate" : "",
             fetchIdx >= 0 ? "+fetchResults" : "");
+    if ((DWORD)vt - g_physxBase == RVA233_SCENE_VT) TraceVtable(vt, 87, "NpScene");   /* v51 */
+    TraceVtable((DWORD*)g_fluidVtable, FLUID_VTABLE_SLOTS > 128 ? 128 : FLUID_VTABLE_SLOTS, "DummyFluid (shim)");
+    TraceVtable((DWORD*)g_emitterVtable, EMITTER_VTABLE_SLOTS > 128 ? 128 : EMITTER_VTABLE_SLOTS, "DummyEmitter (shim)");
 }
 
 static void PatchSDKVtable(void* sdk) {
@@ -3065,6 +3603,7 @@ static void PatchSDKVtable(void* sdk) {
     vt[VTABLE_IDX_CREATE_SCENE] = (DWORD)Hook_CreateScene;
     VirtualProtect(vt, size, oldProtect, &oldProtect);
     ShimLog("  SDK vtable patched (getHWVersion + createScene)");
+    TraceVtable(vt, 20, "NpPhysicsSDK");                                           /* v51 */
 }
 
 static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* desc) {
@@ -3233,7 +3772,15 @@ static const char* k_iniTemplate =
     "; how much debris sticks where it lands on flat ground (0-1); lower slides further\n"
     "GroundStickiness=0.9\n"
     "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
-    "SlideStickiness=0.1\n";
+    "SlideStickiness=0.1\n"
+    "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
+    "ChunkCollision=1\n"
+    "\n"
+    "[Diagnostics]\n"
+    "; 1 = every 10 s, log where the game thread's time goes (module shares, physics hot spots)\n"
+    "Profile=0\n"
+    "; 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK/fluid function\n"
+    "PhysXTrace=0\n";
 
 static void LoadConfig(const char* exeDir) {
     char ini[MAX_PATH], v[64];
@@ -3259,12 +3806,16 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgGroundStick = x; }
     GetPrivateProfileStringA("Debris", "SlideStickiness", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgSlideStick = x; }
-    ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f",
+    g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
+    g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
+    g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
+    ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
+            "ChunkCollision=%d Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
-            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION);
+            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION, g_cfgChunks, g_cfgProfile, g_cfgTrace);
 }
 
 /* ── DLL entry point ─────────────────────────────────────────────── */
@@ -3283,11 +3834,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v50 for GRAW (real 2.8.3 debris stepped in the background, cooked slopes, game colours, PhysXShim.ini settings) ===");
+        ShimLog("=== PhysX Shim v51 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
         LoadConfig(exeDir);
+        g_shimMod = hModule;                                                       /* v51 */
+        if (g_cfgProfile) { HANDLE h = CreateThread(NULL, 0, ProfThread, NULL, 0, NULL); if (h) CloseHandle(h); ShimLog("diagnostics: profiler ON"); }
+        if (g_cfgTrace)   { HANDLE h = CreateThread(NULL, 0, TraceThread, NULL, 0, NULL); if (h) CloseHandle(h); ShimLog("diagnostics: PhysX call trace ON"); }
         g_grawBase = (DWORD)GetModuleHandleA(NULL);
         ShimLog("graw.exe base = 0x%08X", g_grawBase);
         InitFluidBackend();

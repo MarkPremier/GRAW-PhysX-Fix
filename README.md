@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v50**.
+Current version: **v51**.
 
 ## Why this is needed
 
@@ -40,7 +40,16 @@ small debris flecks thrown out by every grenade and rocket.
    - since v50, sloped ground is built from **cooked convex pieces** whose
      top corners are the surface sampled at each cell corner. Neighbouring
      pieces share corners, so there are no steps or ridges for debris to
-     catch on. If cooking isn't available, slopes stay tilted boxes.
+     catch on. Since v51 sloped roofs and balconies get the same treatment.
+     If cooking isn't available, slopes stay tilted boxes.
+   - since v51, **the game's own flying chunks collide with the debris.**
+     Explosion chunks, ragdolls and loose props are real PhysX 2.3.3
+     actors. Every tick the shim reads the moving ones and copies those
+     within 12 m into each blast's debris scene as kinematic boxes, spheres
+     or cooked convex shapes, which follow the chunks every step. Debris
+     bounces off them and piles against them where they land. Scan rays
+     that hit a chunk are cast again from beneath it, so chunks no longer
+     become phantom walls.
 
    The scan is spread over the first few frames, rechecked once the blast's
    own flying chunks have moved away, and reused for repeat hits on the same
@@ -92,6 +101,9 @@ line shows the values in use.
 | `Color` | game | `game` uses the effect's own colour (grey darkening to near-black); `red` is a test tint; `RRGGBB` holds a fixed colour, e.g. `201810`. |
 | `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
 | `SlideStickiness` | 0.1 | Stickiness on cars, walls and slopes (0–1). A low value lets debris slide off instead of hanging on the sides. |
+| `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
+| `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
+| `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 
 ## Build
 
@@ -121,6 +133,24 @@ fallback) are at the top of `PhysXLoader.cpp`.
   the fluid's low "slide" stickiness applies to them. In probe16, 2.5 times
   more debris slid past a bend in a slope than with tilted boxes, and none
   fell through. Overlapping the pieces made it worse.
+- **PhysX 2.3.3 layouts (v51).** There are no 2.3.3 headers and the core has
+  no RTTI. Its vtables were found from the addresses the constructors write,
+  and each function's argument size was read from its `ret N`. Those sizes
+  were aligned against the method lists of the 2.2.0 and 2.6.4 headers, then
+  the getters were disassembled to confirm them. Used slots:
+  - actor: 9 getGlobalPose, 19/20 getNbShapes/getShapes, 26 isDynamic;
+  - scene: 27/28 getNbActors/getActors;
+  - shape: 10 getLocalPose;
+  - box: 34 getDimensions;
+  - sphere: 34 getRadius;
+  - convex: 34 getConvexMesh;
+  - convex mesh: 2–5 getCount/getFormat/getBase/getStride.
+
+  Every object's vtable address is checked against NVIDIA's 2.3.3 build
+  before use, and chunk collision switches off with a log line if one
+  doesn't match. The units and axes of the game's PhysX world are taken
+  from the explosion's position the first time. Scripts are in
+  `tools/physx233-re/`.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
   cores and the CUDA runtime all load into that space. Setting the flag (bit
@@ -144,4 +174,5 @@ fallback) are at the top of `PhysXLoader.cpp`.
 | `PhysXLoader.def` | Export definitions (must match the original loader) |
 | `PhysXShim.ini` | Default settings file |
 | `build.bat` | One-step MSVC build |
+| `tools/physx233-re/` | Scripts that mapped the PhysX 2.3.3 vtables (argument-size alignment against the 2.2.0/2.6.4 headers, then disassembly of the getters) |
 | `tools/physx28-probe/` | Standalone test programs behind each design decision (2.8.3 fluids alongside 2.3.3, box collision, costs, adhesion, kinematic slopes, background clean-up; probe16: background stepping and cooked convex slopes) |
