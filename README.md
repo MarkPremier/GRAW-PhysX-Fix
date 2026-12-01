@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v56** (the latest release is v55).
+Current version: **v57** (the latest release is v55).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -52,12 +52,13 @@ small debris flecks thrown out by every grenade and rocket.
      actors. Each game scene is read right after its own step, and the
      moving actors within 12 m of a blast are copied into its debris scene
      as kinematic boxes, spheres, capsules or cooked convex shapes, which
-     follow the chunks every step. Since v56 that includes capsules, so
-     debris also lands on and bounces off bodies, ragdolls and characters.
+     follow the chunks every step. v56 added capsules, though GRAW's
+     characters and ragdolls turned out to be almost never PhysX capsules
+     (v57's shape census: 0-1 capsules among 200-600 moving actors).
      Chunks that have come to rest are no longer moved every step. GRAW's physics scenes are offset from the world by
-     a different amount on each map; the shim measures the offset from the
-     chunks that appear around the first explosions (v54), so collision
-     starts after two or three blasts. Triggers and shapes the game itself
+     an offset; the shim measures it from the chunks that appear around
+     the first explosions (v54), so collision starts after two or three
+     blasts and then stays on for the whole map (v57). Triggers and shapes the game itself
      doesn't collide with are not copied (v55). Debris
      bounces off them and piles against them where they land. Scan rays
      that hit a chunk are cast again from beneath it, so chunks no longer
@@ -174,7 +175,17 @@ fallback) are at the top of `PhysXLoader.cpp`.
   0.7 s are the blast's chunks; blast point minus their median position is
   one estimate of the offset. Once two estimates agree within 2 m, the
   median is used and collision switches on (log: `chunk collision ACTIVE`).
-  It is measured again whenever the game creates scenes for a new map. Scripts are in
+  The two estimates must come from blast points at least 3 m apart.
+- **New scenes are not map loads (v57).** GRAW creates a PhysX scene for
+  every new debris effect, about one every 10 s in a firefight. v54–v56
+  restarted the measurement on each one, losing collision for later blasts.
+  A scene's own first actors also sit at its origin, so measuring right
+  after it appears gives the blast point itself as the "offset"; two blasts
+  on one spot could agree on that and put the copied chunks metres away,
+  which left debris hanging in the air. Now new scenes' first 3 s are
+  ignored, and after the lock every blast still checks the offset: it only
+  changes when two blasts from different spots agree on a new one. On the
+  test map it measured (159.8, −367.8, 0) and held for every blast. Scripts are in
   `tools/physx233-re/`.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
