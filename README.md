@@ -170,8 +170,9 @@ fallback) are at the top of `PhysXLoader.cpp`.
   before use, and chunk collision switches off with a log line if one
   doesn't match.
 - **Scene offset (v54).** GRAW's physics scenes don't share the world's
-  origin: on one map physics = world − (159.5, −367.8, 0), on the next
-  load (149.1, −376.2, 0). After each blast, the actors that appeared within
+  origin: on the test map physics = world − (159.8, −367.8, 0). (A v54
+  test seemed to show it change after a reload; that was a false
+  measurement, see v57 below.) After each blast, the actors that appeared within
   0.7 s are the blast's chunks; blast point minus their median position is
   one estimate of the offset. Once two estimates agree within 2 m, the
   median is used and collision switches on (log: `chunk collision ACTIVE`).
