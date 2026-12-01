@@ -2394,14 +2394,26 @@ typedef void*  (__fastcall *PFN233_P0)(void*, void*);
 typedef DWORD  (__fastcall *PFN233_U2)(void*, void*, DWORD, DWORD);
 typedef const void* (__fastcall *PFN233_P2)(void*, void*, DWORD, DWORD);
 
-typedef struct { void* actor; float R[9], t[3]; float r; } Chunk233;   /* world (game units/axes) */
+/* v53: a chunk is captured with its shapes (kind 1 sphere, 2 box, 5 convex; local pose
+ * and size in game units), so twins are built from the copy and never touch a game
+ * scene that may be mid-step. */
+#define CHUNK_SH 4
+typedef struct { int kind; float lp[12]; float d[3]; void* mesh; } ChunkShape233;
+typedef struct { void* actor; float R[9], t[3]; float r; int ns; ChunkShape233 sh[CHUNK_SH]; } Chunk233;   /* world (game units/axes) */
 static Chunk233 g_chunk[F28_CHUNK_MAX];
 static int   g_nChunk = 0;
 static int   g_chunkState = 0;        /* 0 untested, 1 ok, -1 off (unknown PhysXCore build / disabled) */
 /* bit0 = centimetres, bit1 = game Y-up. v52: GRAW's PhysX world is metres, Z-up
  * (v51 log: the nearest actor to a blast was 7.6 m as metres/Z-up, 150-400 m otherwise). */
 static int   g_chunkUnits = 0;
-static DWORD g_chunkLogged = 0;
+/* v53: per game scene, captured right after its own fetchResults (the one moment it is
+ * certainly idle). v52 read every scene at the debris scene's fetch and skipped the ones
+ * mid-step -- which was always the scene holding the flying chunks (v52 log: up to 698
+ * actors scanned, 0 near a blast; v51 caught them once, by luck of timing). */
+#define CAP_PER_SCENE 128
+static Chunk233 g_cap[32][CAP_PER_SCENE];
+static int   g_nCap[32], g_capScanned[32];
+static DWORD g_capAt[32];
 
 static int Vt233(const void* obj, DWORD rva) {
     __try { return obj && *(DWORD*)obj - (DWORD)g_hPhysXCore == rva; } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
@@ -2413,43 +2425,25 @@ static void ChunkToWorld(const float g[3], float w[3], int units) {
     else           { w[0] = g[0] * sc; w[1] = g[1] * sc; w[2] = g[2] * sc; }
 }
 
-/* Rough bounding radius of a 2.3.3 actor (game units), from its shapes. */
-static float ChunkRadius233(void* a) {
-    float rmax = 0.0f;
-    DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
-    void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
-    for (DWORD k = 0; k < ns && k < 8 && sh; k++) {
-        void* s = sh[k]; float lp[12], r = 0.0f;
-        ((PFN233_Out)VT28(s, 10))(s, NULL, lp);
-        if (Vt233(s, RVA233_BOX_VT)) { float d[3]; ((PFN233_Out)VT28(s, 34))(s, NULL, d); r = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); }
-        else if (Vt233(s, RVA233_SPHERE_VT)) r = ((PFN233_F0)VT28(s, 34))(s, NULL);
-        else if (Vt233(s, RVA233_CAPSULE_VT)) r = ((PFN233_F0)VT28(s, 35))(s, NULL) + 0.5f * ((PFN233_F0)VT28(s, 37))(s, NULL);
-        else if (Vt233(s, RVA233_CONVEX_VT)) {
-            void* m = ((PFN233_P0)VT28(s, 34))(s, NULL);
-            if (Vt233(m, RVA233_CVXMESH_VT)) {
-                DWORD n = ((PFN233_U2)VT28(m, 2))(m, NULL, 0, 1), st = ((PFN233_U2)VT28(m, 5))(m, NULL, 0, 1);
-                const BYTE* v = (const BYTE*)((PFN233_P2)VT28(m, 4))(m, NULL, 0, 1);
-                for (DWORD i = 0; v && i < n && i < 256; i++) {
-                    const float* q = (const float*)(v + i * st);
-                    float d = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]); if (d > r) r = d;
-                }
-            }
-        } else continue;
-        float off = sqrtf(lp[9] * lp[9] + lp[10] * lp[10] + lp[11] * lp[11]);
-        if (off + r > rmax) rmax = off + r;
+/* Bounding radius of a 2.3.3 convex mesh (game units), cached per mesh. */
+static struct { void* m; float r; } g_meshR[256];
+static int g_nMeshR = 0;
+static float MeshRadius233(void* m) {
+    for (int i = 0; i < g_nMeshR; i++) if (g_meshR[i].m == m) return g_meshR[i].r;
+    float r = 0.0f;
+    DWORD n = ((PFN233_U2)VT28(m, 2))(m, NULL, 0, 1), st = ((PFN233_U2)VT28(m, 5))(m, NULL, 0, 1);
+    const BYTE* v = (const BYTE*)((PFN233_P2)VT28(m, 4))(m, NULL, 0, 1);
+    for (DWORD i = 0; v && i < n && i < 256; i++) {
+        const float* q = (const float*)(v + i * st);
+        float d = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]); if (d > r) r = d;
     }
-    return rmax;
+    if (g_nMeshR < 256) { g_meshR[g_nMeshR].m = m; g_meshR[g_nMeshR].r = r; g_nMeshR++; }
+    return r;
 }
 
-/* Game thread, nothing mid-step: snapshot the dynamic actors of the game scenes
- * that aren't stepping. Caller holds g_fluidLock. */
-static void ChunkSnapshot28() {
-    g_nChunk = 0;
-    if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
-    /* v52: only actors near a live or about-to-spawn blast. GRAW keeps hundreds of
-     * dynamic actors parked near the world origin (v51 log: up to 512+, ~415 m from the
-     * fighting); v51 kept the first 512 it found and so missed most real chunks. */
-    float cx[64], cy[64]; int nc = 0;
+/* World X,Y of every live or about-to-spawn blast. */
+static int ChunkCenters(float* cx, float* cy) {
+    int nc = 0;
     for (int i = 0; i < MAX_FLUIDS; i++) {
         DummyFluid* fl = &g_fluids[i];
         if (!fl->inUse) continue;
@@ -2457,48 +2451,95 @@ static void ChunkSnapshot28() {
         for (int e = 0; e < MAX_EMITTERS_PER_FLUID && nc < 64; e++)
             if (fl->emitters[e].inUse && !fl->emitters[e].emitted) { cx[nc] = fl->emitters[e].ox; cy[nc] = fl->emitters[e].oy; nc++; }
     }
+    return nc;
+}
+
+/* v53: right after a game scene's fetchResults (it is idle until its next simulate):
+ * capture its dynamic actors near a live or pending blast, with their shapes. Only
+ * actors near a blast are kept: GRAW parks hundreds of dynamic actors near the world
+ * origin, ~400 m from the fighting (v51/v52 logs). */
+static void ChunkCapture233(void* scene) {
+    int si = -1;
+    for (int i = 0; i < g_sceneCount; i++) if (g_scenes[i] == scene) { si = i; break; }
+    if (si < 0) return;
+    g_nCap[si] = 0; g_capScanned[si] = 0;
+    if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
+    float cx[64], cy[64]; int nc;
+    EnterCriticalSection(&g_fluidLock);
+    nc = ChunkCenters(cx, cy);
+    LeaveCriticalSection(&g_fluidLock);
     if (!nc) return;
     const float keepR = F28_CHUNK_R + 3.0f;
-    int scanned = 0;
-    const DWORD now = GetTickCount();
     __try {
-        for (int si = 0; si < g_sceneCount; si++) {
-            void* sc = g_scenes[si];
-            /* skip scenes mid-step, and scenes not stepped for a second (released ones stop) */
-            if (g_sceneFly[si] || now - g_sceneSimAt[si] > 1000 || !Vt233(sc, RVA233_SCENE_VT)) continue;
-            DWORD na = ((PFN233_U0)VT28(sc, 27))(sc, NULL);
-            void** acts = ((PFN233_PP)VT28(sc, 28))(sc, NULL);
-            if (!acts || na > 20000) continue;
-            for (DWORD i = 0; i < na && g_nChunk < F28_CHUNK_MAX; i++) {
-                void* a = acts[i];
-                if (!Vt233(a, RVA233_ACTOR_VT)) {
-                    if (!g_chunkState) { ShimLog("chunks: unknown PhysX 2.3.3 actor vtable (RVA 0x%X) -- chunk collision OFF",
-                                                 a ? *(DWORD*)a - (DWORD)g_hPhysXCore : 0); g_chunkState = -1; }
-                    return;
-                }
-                if (!((PFN233_B0)VT28(a, 26))(a, NULL)) continue;          /* static */
-                Chunk233* c = &g_chunk[g_nChunk];
-                float m[12];
-                ((PFN233_Out)VT28(a, 9))(a, NULL, m);                      /* getGlobalPose */
-                scanned++;
-                {   float w[3]; ChunkToWorld(m + 9, w, g_chunkUnits); int nearB = 0;
-                    for (int k = 0; k < nc && !nearB; k++)
-                        nearB = (w[0] - cx[k]) * (w[0] - cx[k]) + (w[1] - cy[k]) * (w[1] - cy[k]) <= keepR * keepR;
-                    if (!nearB) continue;                                  /* parked / far away */
-                }
-                memcpy(c->R, m, 36); memcpy(c->t, m + 9, 12);
-                c->actor = a; c->r = -1.0f;                                /* radius on demand */
-                g_nChunk++;
+        if (!Vt233(scene, RVA233_SCENE_VT)) return;
+        DWORD na = ((PFN233_U0)VT28(scene, 27))(scene, NULL);
+        void** acts = ((PFN233_PP)VT28(scene, 28))(scene, NULL);
+        if (!acts || na > 20000) return;
+        for (DWORD i = 0; i < na && g_nCap[si] < CAP_PER_SCENE; i++) {
+            void* a = acts[i];
+            if (!Vt233(a, RVA233_ACTOR_VT)) {
+                if (!g_chunkState) { ShimLog("chunks: unknown PhysX 2.3.3 actor vtable (RVA 0x%X) -- chunk collision OFF",
+                                             a ? *(DWORD*)a - (DWORD)g_hPhysXCore : 0); g_chunkState = -1; }
+                g_nCap[si] = 0;
+                return;
             }
+            if (!((PFN233_B0)VT28(a, 26))(a, NULL)) continue;              /* static */
+            float m[12];
+            ((PFN233_Out)VT28(a, 9))(a, NULL, m);                          /* getGlobalPose */
+            g_capScanned[si]++;
+            {   float w[3]; ChunkToWorld(m + 9, w, g_chunkUnits); int nearB = 0;
+                for (int k = 0; k < nc && !nearB; k++)
+                    nearB = (w[0] - cx[k]) * (w[0] - cx[k]) + (w[1] - cy[k]) * (w[1] - cy[k]) <= keepR * keepR;
+                if (!nearB) continue;                                      /* parked / far away */
+            }
+            Chunk233* c = &g_cap[si][g_nCap[si]];
+            memcpy(c->R, m, 36); memcpy(c->t, m + 9, 12);
+            c->actor = a; c->r = 0.0f; c->ns = 0;
+            DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
+            void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
+            for (DWORD k = 0; k < ns && k < 8 && sh && c->ns < CHUNK_SH; k++) {
+                void* x = sh[k]; ChunkShape233* cs = &c->sh[c->ns]; float r;
+                if (Vt233(x, RVA233_BOX_VT)) {
+                    cs->kind = 2; ((PFN233_Out)VT28(x, 34))(x, NULL, cs->d);
+                    r = sqrtf(cs->d[0] * cs->d[0] + cs->d[1] * cs->d[1] + cs->d[2] * cs->d[2]);
+                } else if (Vt233(x, RVA233_SPHERE_VT)) {
+                    cs->kind = 1; cs->d[0] = r = ((PFN233_F0)VT28(x, 34))(x, NULL);
+                } else if (Vt233(x, RVA233_CONVEX_VT)) {
+                    void* mm = ((PFN233_P0)VT28(x, 34))(x, NULL);
+                    if (!Vt233(mm, RVA233_CVXMESH_VT)) continue;
+                    cs->kind = 5; cs->mesh = mm; r = MeshRadius233(mm);
+                } else continue;               /* capsules (mostly characters) and others: not needed */
+                ((PFN233_Out)VT28(x, 10))(x, NULL, cs->lp);                /* getLocalPose */
+                float off = sqrtf(cs->lp[9] * cs->lp[9] + cs->lp[10] * cs->lp[10] + cs->lp[11] * cs->lp[11]);
+                if (off + r > c->r) c->r = off + r;
+                c->ns++;
+            }
+            if (c->ns) { c->r *= (g_chunkUnits & 1) ? 0.01f : 1.0f; g_nCap[si]++; }
         }
+        g_capAt[si] = GetTickCount();
         if (!g_chunkState) { g_chunkState = 1; ShimLog("chunks: PhysX 2.3.3 actor layout recognised -- chunk collision ON"); }
-        {   static DWORD lastLog = 0; DWORD now2 = GetTickCount();
-            if (now2 - lastLog > 10000) { lastLog = now2;
-                ShimLog("chunks: %d dynamic actors scanned, %d near the %d live/pending blast(s)", scanned, g_nChunk, nc); } }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("chunks: exception reading the game's actors -- chunk collision OFF");
-        g_chunkState = -1; g_nChunk = 0;
+        g_chunkState = -1; g_nCap[si] = 0;
     }
+}
+
+/* Debris tick: merge the scenes' captures (each taken at its own fetch, < 1 s old).
+ * Caller holds g_fluidLock. */
+static void ChunkSnapshot28() {
+    g_nChunk = 0;
+    if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
+    const DWORD now = GetTickCount();
+    int scanned = 0, scenes = 0;
+    for (int si = 0; si < g_sceneCount && si < 32; si++) {
+        if (now - g_capAt[si] > 1000) continue;                            /* stale / released scene */
+        scanned += g_capScanned[si];
+        if (g_nCap[si]) scenes++;
+        for (int i = 0; i < g_nCap[si] && g_nChunk < F28_CHUNK_MAX; i++) g_chunk[g_nChunk++] = g_cap[si][i];
+    }
+    {   static DWORD lastLog = 0;
+        if (scanned && now - lastLog > 10000) { lastLog = now;
+            ShimLog("chunks: %d dynamic actors scanned, %d near a live/pending blast (in %d scene(s))", scanned, g_nChunk, scenes); } }
 }
 
 /* First burst near chunks: decide the game's units/axes -- the interpretation that
@@ -2525,14 +2566,11 @@ static void ChunkUnits28(float ox, float oy, float oz) {
 
 /* Map-scan helper: is world point (metres, Z-up) inside a chunk? *bottomZ = its lowest point. */
 static int ChunkHit28(float wx, float wy, float wz, float* bottomZ) {
-    if (g_chunkUnits < 0) return 0;
-    const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;
     for (int i = 0; i < g_nChunk; i++) {
         Chunk233* c = &g_chunk[i];
         float w[3]; ChunkToWorld(c->t, w, g_chunkUnits);
         float dx = w[0] - wx, dy = w[1] - wy;
         if (dx * dx + dy * dy > 9.0f) continue;                       /* cheap reject (3 m) */
-        if (c->r < 0.0f) { __try { c->r = ChunkRadius233(c->actor) * sc; } __except(EXCEPTION_EXECUTE_HANDLER) { c->r = 0.0f; } }
         float dz = w[2] - wz, r = c->r + 0.05f;
         if (c->r > 0.0f && dx * dx + dy * dy + dz * dz <= r * r) { *bottomZ = w[2] - c->r; return 1; }
     }
@@ -2585,20 +2623,17 @@ static void* ChunkConvex28(void* m233) {
     return mesh;
 }
 
-/* A kinematic twin of game actor a in this burst's scene; NULL if it has no usable shape. */
-static void* ChunkTwin28(Burst28* f, void* a, const float localPose[12]) {
-    static Box28Desc d[8];
-    void* shapes[9]; int nsh = 0;
+/* A kinematic twin of captured chunk c in this burst's scene; NULL if no usable shape. */
+static void* ChunkTwin28(Burst28* f, const Chunk233* c, const float localPose[12]) {
+    static Box28Desc d[CHUNK_SH];
+    void* shapes[CHUNK_SH + 1]; int nsh = 0;
     const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;
-    DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
-    void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
-    for (DWORD k = 0; k < ns && k < 8 && sh; k++) {
-        void* s = sh[k]; float lp[12], lr[12];
-        ((PFN233_Out)VT28(s, 10))(s, NULL, lp);
+    for (int k = 0; k < c->ns; k++) {
+        const ChunkShape233* cs = &c->sh[k]; float lr[12];
         float zero[3] = { 0, 0, 0 };
-        ChunkLocalPose28(f, lp, zero, lr);                              /* rotation only */
+        ChunkLocalPose28(f, cs->lp, zero, lr);                          /* rotation only */
         {   /* shape offset: game axes -> local Y-up, scaled */
-            float w[3]; ChunkToWorld(lp + 9, w, g_chunkUnits);
+            float w[3]; ChunkToWorld(cs->lp + 9, w, g_chunkUnits);
             lr[9] = w[0]; lr[10] = w[2]; lr[11] = w[1];
         }
         Box28Desc* x = &d[nsh];
@@ -2606,19 +2641,17 @@ static void* ChunkTwin28(Burst28* f, void* a, const float localPose[12]) {
         x->shapeFlags = 8; x->group = 0; x->materialIndex = 0; x->ccdSkeleton = NULL;
         x->density = 1.0f; x->mass = -1.0f; x->skinWidth = -1.0f; x->userData = NULL; x->name = NULL;
         ZeroMemory(x->groupsMask, sizeof(x->groupsMask)); x->nonInteractingCompartmentTypes = 0;
-        if (Vt233(s, RVA233_BOX_VT)) {
-            float dm[3]; ((PFN233_Out)VT28(s, 34))(s, NULL, dm);
+        if (cs->kind == 2) {
             x->type = 2;
-            if (g_chunkUnits & 2) { x->dims[0] = dm[0] * sc; x->dims[1] = dm[1] * sc; x->dims[2] = dm[2] * sc; }
-            else { x->dims[0] = dm[0] * sc; x->dims[1] = dm[2] * sc; x->dims[2] = dm[1] * sc; }   /* box axes follow the rotation swap */
-        } else if (Vt233(s, RVA233_SPHERE_VT)) {
-            x->type = 1; x->dims[0] = ((PFN233_F0)VT28(s, 34))(s, NULL) * sc;
-        } else if (Vt233(s, RVA233_CONVEX_VT)) {
-            void* m = ((PFN233_P0)VT28(s, 34))(s, NULL);
-            void* mesh = Vt233(m, RVA233_CVXMESH_VT) ? ChunkConvex28(m) : NULL;
+            if (g_chunkUnits & 2) { x->dims[0] = cs->d[0] * sc; x->dims[1] = cs->d[1] * sc; x->dims[2] = cs->d[2] * sc; }
+            else { x->dims[0] = cs->d[0] * sc; x->dims[1] = cs->d[2] * sc; x->dims[2] = cs->d[1] * sc; }   /* box axes follow the rotation swap */
+        } else if (cs->kind == 1) {
+            x->type = 1; x->dims[0] = cs->d[0] * sc;
+        } else if (cs->kind == 5) {
+            void* mesh = ChunkConvex28(cs->mesh);                       /* meshes are SDK-owned, not scene-owned */
             if (!mesh) continue;
             x->type = 5; *(void**)&x->dims[0] = mesh; *(DWORD*)&x->dims[1] = 0;
-        } else continue;   /* capsules (mostly characters) and other shapes: not needed for debris */
+        } else continue;
         shapes[nsh++] = x;
     }
     if (!nsh) return NULL;
@@ -2643,7 +2676,6 @@ static void ChunkReleaseAll28(Burst28* f) {
 static void ChunkSync28(Burst28* f) {
     if (!g_cfgChunks || g_chunkState <= 0 || !f->scene28) return;
     ChunkUnits28(f->o28x, f->o28y, f->o28z);
-    if (g_chunkUnits < 0) return;
     const DWORD tick = (DWORD)f->frames28 + 1;
     __try {
         for (int i = 0; i < g_nChunk; i++) {
@@ -2656,7 +2688,7 @@ static void ChunkSync28(Burst28* f) {
                 f->chunk28[k].seen = tick;
                 if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, lp);   /* moveGlobalPose */
             } else if (f->nChunk28 < 128) {
-                void* tw = ChunkTwin28(f, c->actor, lp);
+                void* tw = ChunkTwin28(f, c, lp);
                 f->chunk28[f->nChunk28].game = c->actor; f->chunk28[f->nChunk28].twin = tw; f->chunk28[f->nChunk28].seen = tick;
                 f->nChunk28++;
                 if (tw) f->chunkMade28++; else f->chunkFail28++;
@@ -3533,7 +3565,7 @@ static int __fastcall Hook_FetchResults(void* thisPtr, void* edx,
     g_mainTid = GetCurrentThreadId();
     if (g_origFetchResults)
         r = g_origFetchResults(thisPtr, fetchType, block, errorState);
-    if (r) SceneFly(thisPtr, 0);
+    if (r) { SceneFly(thisPtr, 0); ChunkCapture233(thisPtr); }   /* v53: idle now: capture its chunks */
     TickFluidsForScene(thisPtr, g_lastDt);
     return r;
 }
@@ -3849,7 +3881,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v52 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v53 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
