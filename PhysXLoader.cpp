@@ -360,8 +360,9 @@ typedef struct Burst28 {
     int         nCorner28, mCvx28, mCornerRays28, mCvxFail28;
     int         mRoofCvx28;             /* v51: of them on sloped roofs / balconies */
     /* v51: the game's own flying chunks near this burst, as kinematic twins */
-    struct { void* game; void* twin; DWORD seen; } chunk28[256];
+    struct { void* game; void* twin; DWORD seen; float lp[12]; } chunk28[256];   /* v56: lp = last pose sent */
     int         nChunk28, chunkMade28, chunkFail28, mChunkSkip28;
+    int         chunkMoved28, chunkStill28, chunkCaps28;   /* v56: twin moves sent / skipped (at rest), capsule shapes copied */
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -2400,10 +2401,10 @@ typedef DWORD  (__fastcall *PFN233_U2)(void*, void*, DWORD, DWORD);
 typedef DWORD  (__fastcall *PFN233_U1)(void*, void*, DWORD);   /* v55: one argument (ret 4) */
 typedef const void* (__fastcall *PFN233_P2)(void*, void*, DWORD, DWORD);
 
-/* v53: a chunk is captured with its shapes (kind 1 sphere, 2 box, 5 convex; local pose
+/* v53: a chunk is captured with its shapes (kind 1 sphere, 2 box, 3 capsule (v56), 5 convex; local pose
  * and size in game units), so twins are built from the copy and never touch a game
  * scene that may be mid-step. */
-#define CHUNK_SH 4
+#define CHUNK_SH 8          /* v56: 8 (was 4) -- characters carry several capsules */
 typedef struct { int kind; float lp[12]; float d[3]; void* mesh; } ChunkShape233;
 typedef struct { void* actor; float R[9], t[3]; float r; int ns; ChunkShape233 sh[CHUNK_SH]; } Chunk233;   /* world (game units/axes) */
 static Chunk233 g_chunk[F28_CHUNK_MAX];
@@ -2588,7 +2589,7 @@ static void ChunkCapture233(void* scene) {
             c->actor = a; c->r = 0.0f; c->ns = 0;
             DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
             void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
-            for (DWORD k = 0; k < ns && k < 8 && sh && c->ns < CHUNK_SH; k++) {
+            for (DWORD k = 0; k < ns && k < 16 && sh && c->ns < CHUNK_SH; k++) {
                 void* x = sh[k]; ChunkShape233* cs = &c->sh[c->ns]; float r;
                 /* v55: triggers, and shapes with collision or response disabled (getFlag
                  * returns flags & mask): invisible to the game's own collision */
@@ -2602,7 +2603,15 @@ static void ChunkCapture233(void* scene) {
                     void* mm = ((PFN233_P0)VT28(x, 34))(x, NULL);
                     if (!Vt233(mm, RVA233_CVXMESH_VT)) continue;
                     cs->kind = 5; cs->mesh = mm; r = MeshRadius233(mm);
-                } else continue;               /* capsules (mostly characters) and others: not needed */
+                } else if (Vt233(x, RVA233_CAPSULE_VT)) {
+                    /* v56: capsules -- characters, ragdoll limbs, bodies. [35] getRadius,
+                     * [37] getHeight (distance between the end-sphere centres, along the
+                     * shape's local Y); both are plain getters (tools/physx233-re/vt233d.py). */
+                    cs->d[0] = ((PFN233_F0)VT28(x, 35))(x, NULL);
+                    cs->d[1] = ((PFN233_F0)VT28(x, 37))(x, NULL);
+                    if (!(cs->d[0] > 0.0f && cs->d[0] < 1000.0f) || !(cs->d[1] >= 0.0f && cs->d[1] < 10000.0f)) continue;
+                    cs->kind = 3; r = cs->d[0] + 0.5f * cs->d[1];
+                } else continue;
                 ((PFN233_Out)VT28(x, 10))(x, NULL, cs->lp);                /* getLocalPose */
                 float off = sqrtf(cs->lp[9] * cs->lp[9] + cs->lp[10] * cs->lp[10] + cs->lp[11] * cs->lp[11]);
                 if (off + r > c->r) c->r = off + r;
@@ -2832,6 +2841,17 @@ static void* ChunkTwin28(Burst28* f, const Chunk233* c, const float localPose[12
             else { x->dims[0] = cs->d[0] * sc; x->dims[1] = cs->d[2] * sc; x->dims[2] = cs->d[1] * sc; }   /* box axes follow the rotation swap */
         } else if (cs->kind == 1) {
             x->type = 1; x->dims[0] = cs->d[0] * sc;
+        } else if (cs->kind == 3) {
+            /* v56: a 2.8.3 capsule runs along its shape's local Y. The axis swap above
+             * (rows and columns, to keep a proper rotation) moved the game shape's Y
+             * axis into column Z when the game is Z-up, so rotate it back: new Y = Z,
+             * new Z = -Y (still a rotation; the capsule is symmetric about its axis). */
+            if (!(g_chunkUnits & 2))
+                for (int r = 0; r < 3; r++) { float y = x->localPose[r * 3 + 1]; x->localPose[r * 3 + 1] = x->localPose[r * 3 + 2]; x->localPose[r * 3 + 2] = -y; }
+            if (cs->d[1] * sc > 0.001f) {
+                x->type = 3; x->dims[0] = cs->d[0] * sc; x->dims[1] = cs->d[1] * sc; *(DWORD*)&x->dims[2] = 0;   /* radius, height, flags */
+            } else { x->type = 1; x->dims[0] = cs->d[0] * sc; }                                                  /* zero height: a sphere */
+            f->chunkCaps28++;
         } else if (cs->kind == 5) {
             void* mesh = ChunkConvex28(cs->mesh);                       /* meshes are SDK-owned, not scene-owned */
             if (!mesh) continue;
@@ -2871,9 +2891,20 @@ static void ChunkSync28(Burst28* f) {
             while (k < f->nChunk28 && f->chunk28[k].game != c->actor) k++;
             if (k < f->nChunk28) {
                 f->chunk28[k].seen = tick;
-                if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, lp);   /* moveGlobalPose */
+                if (f->chunk28[k].twin) {
+                    /* v56: a chunk at rest keeps its last pose -- no move (within 1 mm and
+                     * ~0.06 degrees), so settled chunks cost the debris scene nothing */
+                    const float* o = f->chunk28[k].lp; int moved = 0;
+                    for (int q = 0; q < 9 && !moved; q++) moved = fabsf(lp[q] - o[q]) > 0.001f;
+                    for (int q = 9; q < 12 && !moved; q++) moved = fabsf(lp[q] - o[q]) > 0.001f;
+                    if (moved) {
+                        ((PFN28_Release)VT28(f->chunk28[k].twin, 13))(f->chunk28[k].twin, NULL, lp);   /* moveGlobalPose */
+                        memcpy(f->chunk28[k].lp, lp, 48); f->chunkMoved28++;
+                    } else f->chunkStill28++;
+                }
             } else if (f->nChunk28 < 256) {
                 void* tw = ChunkTwin28(f, c, lp);
+                memcpy(f->chunk28[f->nChunk28].lp, lp, 48);
                 f->chunk28[f->nChunk28].game = c->actor; f->chunk28[f->nChunk28].twin = tw; f->chunk28[f->nChunk28].seen = tick;
                 f->nChunk28++;
                 if (tw) f->chunkMade28++; else f->chunkFail28++;
@@ -2890,8 +2921,10 @@ static void ChunkSync28(Burst28* f) {
         g_chunkState = -1;
     }
     if (f->frames28 == 120)
-        ShimLog("  fluid[%d] burst %d: chunks: %d twins made (%d without a usable shape), %d live now; %d scan rays re-cast under a chunk",
-                f->fidx, f->bidx, f->chunkMade28, f->chunkFail28, f->nChunk28, f->mChunkSkip28);
+        ShimLog("  fluid[%d] burst %d: chunks: %d twins made (%d without a usable shape, %d capsule shapes), %d live now; "
+                "%d moves sent, %d skipped at rest; %d scan rays re-cast under a chunk",
+                f->fidx, f->bidx, f->chunkMade28, f->chunkFail28, f->chunkCaps28, f->nChunk28,
+                f->chunkMoved28, f->chunkStill28, f->mChunkSkip28);
 }
 
 /* v50: background stepping. Each burst's scene steps on its own thread
@@ -4069,7 +4102,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v55 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v56 for GRAW (2.8.3 debris in the background, collides with the game's chunks and bodies, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

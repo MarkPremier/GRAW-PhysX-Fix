@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v55**.
+Current version: **v56** (the latest release is v55).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -51,8 +51,10 @@ small debris flecks thrown out by every grenade and rocket.
      Explosion chunks, ragdolls and loose props are real PhysX 2.3.3
      actors. Each game scene is read right after its own step, and the
      moving actors within 12 m of a blast are copied into its debris scene
-     as kinematic boxes, spheres or cooked convex shapes, which follow the
-     chunks every step. GRAW's physics scenes are offset from the world by
+     as kinematic boxes, spheres, capsules or cooked convex shapes, which
+     follow the chunks every step. Since v56 that includes capsules, so
+     debris also lands on and bounces off bodies, ragdolls and characters.
+     Chunks that have come to rest are no longer moved every step. GRAW's physics scenes are offset from the world by
      a different amount on each map; the shim measures the offset from the
      chunks that appear around the first explosions (v54), so collision
      starts after two or three blasts. Triggers and shapes the game itself
@@ -159,6 +161,7 @@ fallback) are at the top of `PhysXLoader.cpp`.
   - shape: 6 getFlag, 10 getLocalPose;
   - box: 34 getDimensions;
   - sphere: 34 getRadius;
+  - capsule: 35 getRadius, 37 getHeight;
   - convex: 34 getConvexMesh;
   - convex mesh: 2–5 getCount/getFormat/getBase/getStride.
 
@@ -180,6 +183,11 @@ fallback) are at the top of `PhysXLoader.cpp`.
   does, with a backup) gives it 4 GB on 64-bit Windows. The log's `memory:`
   line shows the headroom. `release/Enable-4GB.cmd` does this for you.
 
+- **Capsule axis (v56).** A PhysX capsule always runs along its shape's
+  local Y. Converting a Z-up game pose to the debris scene's Y-up frame
+  swaps rows and columns (to stay a proper rotation), which turns the
+  shape's Y into Z. So capsule twins get one more 90° turn about local X,
+  and the axis lines up again.
 - **Units.** GRAW's world and ray tests use centimetres, Z up. PhysX fluid
   space is metres, and the renderer scales positions by 100.
 - **Curve time.** The renderer samples each effect curve at
