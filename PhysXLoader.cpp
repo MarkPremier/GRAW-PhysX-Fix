@@ -2398,7 +2398,9 @@ typedef struct { void* actor; float R[9], t[3]; float r; } Chunk233;   /* world 
 static Chunk233 g_chunk[F28_CHUNK_MAX];
 static int   g_nChunk = 0;
 static int   g_chunkState = 0;        /* 0 untested, 1 ok, -1 off (unknown PhysXCore build / disabled) */
-static int   g_chunkUnits = -1;       /* -1 undecided; else bit0 = centimetres, bit1 = game Y-up */
+/* bit0 = centimetres, bit1 = game Y-up. v52: GRAW's PhysX world is metres, Z-up
+ * (v51 log: the nearest actor to a blast was 7.6 m as metres/Z-up, 150-400 m otherwise). */
+static int   g_chunkUnits = 0;
 static DWORD g_chunkLogged = 0;
 
 static int Vt233(const void* obj, DWORD rva) {
@@ -2444,16 +2446,20 @@ static float ChunkRadius233(void* a) {
 static void ChunkSnapshot28() {
     g_nChunk = 0;
     if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
-    {   /* only while debris is live or about to spawn */
-        int busy = 0;
-        for (int i = 0; i < MAX_FLUIDS && !busy; i++) {
-            DummyFluid* fl = &g_fluids[i];
-            if (!fl->inUse) continue;
-            if (fl->nB28) busy = 1;
-            for (int e = 0; e < MAX_EMITTERS_PER_FLUID && !busy; e++) if (fl->emitters[e].inUse && !fl->emitters[e].emitted) busy = 1;
-        }
-        if (!busy) return;
+    /* v52: only actors near a live or about-to-spawn blast. GRAW keeps hundreds of
+     * dynamic actors parked near the world origin (v51 log: up to 512+, ~415 m from the
+     * fighting); v51 kept the first 512 it found and so missed most real chunks. */
+    float cx[64], cy[64]; int nc = 0;
+    for (int i = 0; i < MAX_FLUIDS; i++) {
+        DummyFluid* fl = &g_fluids[i];
+        if (!fl->inUse) continue;
+        for (int b = 0; b < fl->nB28 && nc < 64; b++) if (fl->b28[b] && !fl->b28[b]->dead28) { cx[nc] = fl->b28[b]->o28x; cy[nc] = fl->b28[b]->o28y; nc++; }
+        for (int e = 0; e < MAX_EMITTERS_PER_FLUID && nc < 64; e++)
+            if (fl->emitters[e].inUse && !fl->emitters[e].emitted) { cx[nc] = fl->emitters[e].ox; cy[nc] = fl->emitters[e].oy; nc++; }
     }
+    if (!nc) return;
+    const float keepR = F28_CHUNK_R + 3.0f;
+    int scanned = 0;
     const DWORD now = GetTickCount();
     __try {
         for (int si = 0; si < g_sceneCount; si++) {
@@ -2474,12 +2480,21 @@ static void ChunkSnapshot28() {
                 Chunk233* c = &g_chunk[g_nChunk];
                 float m[12];
                 ((PFN233_Out)VT28(a, 9))(a, NULL, m);                      /* getGlobalPose */
+                scanned++;
+                {   float w[3]; ChunkToWorld(m + 9, w, g_chunkUnits); int nearB = 0;
+                    for (int k = 0; k < nc && !nearB; k++)
+                        nearB = (w[0] - cx[k]) * (w[0] - cx[k]) + (w[1] - cy[k]) * (w[1] - cy[k]) <= keepR * keepR;
+                    if (!nearB) continue;                                  /* parked / far away */
+                }
                 memcpy(c->R, m, 36); memcpy(c->t, m + 9, 12);
                 c->actor = a; c->r = -1.0f;                                /* radius on demand */
                 g_nChunk++;
             }
         }
         if (!g_chunkState) { g_chunkState = 1; ShimLog("chunks: PhysX 2.3.3 actor layout recognised -- chunk collision ON"); }
+        {   static DWORD lastLog = 0; DWORD now2 = GetTickCount();
+            if (now2 - lastLog > 10000) { lastLog = now2;
+                ShimLog("chunks: %d dynamic actors scanned, %d near the %d live/pending blast(s)", scanned, g_nChunk, nc); } }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("chunks: exception reading the game's actors -- chunk collision OFF");
         g_chunkState = -1; g_nChunk = 0;
@@ -2489,7 +2504,9 @@ static void ChunkSnapshot28() {
 /* First burst near chunks: decide the game's units/axes -- the interpretation that
  * puts the nearest dynamic actor closest to the blast (metres/centimetres, Z/Y up). */
 static void ChunkUnits28(float ox, float oy, float oz) {
-    if (g_chunkUnits >= 0 || g_nChunk == 0) return;
+    static int logged = 0;                         /* v52: a one-off sanity check in the log */
+    if (logged || g_nChunk == 0) return;
+    logged = 1;
     float best = 1e30f; int bu = -1; float dist[4];
     for (int u = 0; u < 4; u++) {
         float dmin = 1e30f;
@@ -2501,11 +2518,9 @@ static void ChunkUnits28(float ox, float oy, float oz) {
         dist[u] = dmin;
         if (dmin < best) { best = dmin; bu = u; }
     }
-    if (best < 30.0f) g_chunkUnits = bu;
-    ShimLog("chunks: %d dynamic actors; nearest to the blast as metres/Z-up %.1f, cm/Z-up %.1f, metres/Y-up %.1f, cm/Y-up %.1f -> %s",
+    ShimLog("chunks: units check: nearest of %d actors to the blast as metres/Z-up %.1f m, cm/Z-up %.1f, metres/Y-up %.1f, cm/Y-up %.1f%s",
             g_nChunk, dist[0], dist[1], dist[2], dist[3],
-            g_chunkUnits < 0 ? "undecided (nothing within 30 m)" : g_chunkUnits == 0 ? "metres, Z-up" : g_chunkUnits == 1 ? "centimetres, Z-up" :
-            g_chunkUnits == 2 ? "metres, Y-up" : "centimetres, Y-up");
+            bu == 0 ? " (metres, Z-up: as expected)" : " (!! another interpretation fits better -- report this)");
 }
 
 /* Map-scan helper: is world point (metres, Z-up) inside a chunk? *bottomZ = its lowest point. */
@@ -3834,7 +3849,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v51 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v52 for GRAW (2.8.3 debris in the background, collides with the game's chunks, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
