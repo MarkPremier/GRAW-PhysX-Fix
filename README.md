@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v49**.
+Current version: **v50**.
 
 ## Why this is needed
 
@@ -25,7 +25,10 @@ small debris flecks thrown out by every grenade and rocket.
 3. **Redirects hardware scenes to software** (CPU physics).
 4. **Simulates the debris on NVIDIA's PhysX 2.8.3 CPU fluid solver.** Each
    explosion gets its own small 2.8.3 fluid scene, and the shim fills the
-   game's particle render buffer from it.
+   game's particle render buffer from it. Since v50 each scene steps on its
+   own thread: a step starts at the end of the game's physics tick and is
+   collected at the start of the next one, so it runs during the rest of the
+   game's frame instead of holding it up.
 5. **Rebuilds the surroundings for the debris to collide with.** GRAW's level
    geometry isn't in any PhysX scene, so the shim scans the area around each
    blast with the game's own ray tests, out to 10 m:
@@ -33,7 +36,11 @@ small debris flecks thrown out by every grenade and rocket.
    - slopes and sloped roofs become tilted slabs;
    - balconies and overhangs become floating slabs, with open space kept underneath;
    - walls are found with horizontal rays;
-   - objects such as cars are scanned at a finer size.
+   - objects such as cars are scanned at a finer size;
+   - since v50, sloped ground is built from **cooked convex pieces** whose
+     top corners are the surface sampled at each cell corner. Neighbouring
+     pieces share corners, so there are no steps or ridges for debris to
+     catch on. If cooking isn't available, slopes stay tilted boxes.
 
    The scan is spread over the first few frames, rechecked once the blast's
    own flying chunks have moved away, and reused for repeat hits on the same
@@ -44,7 +51,8 @@ small debris flecks thrown out by every grenade and rocket.
 7. **Cleans up finished bursts on a background thread**, and reuses their
    physics scenes, so debris disappearing doesn't cause a stutter.
 8. **Guards against faults** with a vectored exception handler and an abort
-   handler, and logs to `PhysXShim.log` in the game folder.
+   handler, and logs to `PhysXShim.log` in the game folder. Since v50 the log
+   also shows the game's free address space every 10 seconds.
 
 If PhysX 2.8.3 isn't installed, debris falls back to a simpler built-in
 simulation (v44): ballistic particles that bounce off level geometry using
@@ -101,6 +109,25 @@ fallback) are at the top of `PhysXLoader.cpp`.
 
 ## Notes
 
+- **Background stepping (v50).** PhysX 2.8 refuses SDK-level calls such as
+  creating a scene or a convex mesh while any scene is mid-step ("WriteLock is
+  still acquired"). So each tick first collects every step, then creates,
+  maps and draws, and only then starts the next steps. Convex meshes of
+  released pieces wait in a queue until that safe point. In probe16, six
+  bursts kept the game thread busy for 5.8 ms per frame when stepped in line,
+  and 2.4 ms in the background, with only 4 ms of other work per frame.
+- **Cooked slopes (v50).** Pieces are cooked with the installed
+  `Engine\v2.8.3\PhysXCooking.dll`, at 0.06 ms each, and are kinematic, so
+  the fluid's low "slide" stickiness applies to them. In probe16, 2.5 times
+  more debris slid past a bend in a slope than with tilted boxes, and none
+  fell through. Overlapping the pieces made it worse.
+- **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
+  unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
+  cores and the CUDA runtime all load into that space. Setting the flag (bit
+  `0x20` of the PE file header characteristics, as any "4 GB patch" tool
+  does, with a backup) gives it 4 GB on 64-bit Windows. The log's `memory:`
+  line shows the headroom.
+
 - **Units.** GRAW's world and ray tests use centimetres, Z up. PhysX fluid
   space is metres, and the renderer scales positions by 100.
 - **Curve time.** The renderer samples each effect curve at
@@ -117,4 +144,4 @@ fallback) are at the top of `PhysXLoader.cpp`.
 | `PhysXLoader.def` | Export definitions (must match the original loader) |
 | `PhysXShim.ini` | Default settings file |
 | `build.bat` | One-step MSVC build |
-| `tools/physx28-probe/` | Standalone test programs behind each design decision (2.8.3 fluids alongside 2.3.3, box collision, costs, adhesion, kinematic slopes, background clean-up) |
+| `tools/physx28-probe/` | Standalone test programs behind each design decision (2.8.3 fluids alongside 2.3.3, box collision, costs, adhesion, kinematic slopes, background clean-up; probe16: background stepping and cooked convex slopes) |

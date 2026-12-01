@@ -152,6 +152,7 @@ static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = c
  * load or a fluid can't be created, that explosion falls back to the v44
  * built-in debris sim. Verified in a standalone probe 2026-11-16. */
 #define ENABLE_PHYSX28_FLUID 1
+#define F28_SLOPE_CONVEX     1   /* v50: ground slopes as cooked convex pieces (probe16), else tilted boxes */
 #define F28_REST_PPM         20.0f   /* particles per metre (5 cm spacing)          */
 #define F28_MOTION_LIMIT     7.0f    /* x spacing per step -> ~21 m/s speed cap     */
 #define F28_STIFFNESS        20.0f
@@ -236,7 +237,10 @@ typedef struct {
 typedef struct DummyFluid DummyFluid;
 #define MAX_BURSTS28 8        /* simultaneous 2.8 bursts per game fluid (rapid rockets add emitters) */
 struct Burst28;
-typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; } SBox28;   /* a box actor (local Y-up) */
+/* a box actor (local Y-up). v50: or a cooked convex slope piece -- then c/h/r is its
+ * bounding box (spawn checks), mesh the 2.8 convex mesh (released once the actor is
+ * gone) and cv/thick its top corners and thickness (to replay it from the scan cache). */
+typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; void* mesh; int cvx; float cv[12], thick; } SBox28;
 #define WHIT28_MAX 64
 typedef struct { float px, py, nx, ny, d; } WallHit28;                     /* wall at blast height (world) */
 
@@ -341,6 +345,15 @@ typedef struct Burst28 {
     double      relMs28, relMaxMs28;
     float       t28, srcX28, srcY28, srcZ28; /* v48e: burst age, impact point (world) */
     int         diag28;                 /* v48f: log early-flight stats for this burst */
+    /* v50: background stepping -- a step is started at the end of the tick and collected
+     * at the start of the next one, so it runs during the rest of the game's frame */
+    int         fly28;                  /* a step is in flight */
+    int         kick28;  float kickDt28; /* start a step at the end of this tick */
+    double      waitMs28, waitMax28;    /* game thread waiting for the step (stats) */
+    /* v50: cooked convex slope pieces -- surface samples at cell corners, shared with
+     * the neighbouring cells (world X, Y, Z) */
+    float       corner28[256][3];
+    int         nCorner28, mCvx28, mCornerRays28, mCvxFail28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -905,11 +918,69 @@ static volatile LONG g28Qh = 0, g28Qt = 0;
 static HANDLE g28Worker = NULL, g28Evt = NULL;
 static volatile LONG g28Created = 0, g28Reused = 0, g28Cleaned = 0;
 static DWORD WINAPI Release28Worker(void*);
+
+/* v50: cooked convex slope pieces. Cooking uses the installed 2.8.3 PhysXCooking.dll
+ * (probe16: 0.06 ms per 8-point piece). Creating and releasing a convex mesh are
+ * SDK-level calls, so -- like createScene -- they only happen while no burst is
+ * mid-step (the tick collects every step first) and under g28SdkLock (the clean-up
+ * worker). Meshes of released pieces wait in g28MeshQ for the next tick. */
+typedef bool (__cdecl *PFN28_CookInit)(void*, void*);
+typedef bool (__cdecl *PFN28_CookCvx)(const void*, void*);
+static PFN28_CookCvx g28Cook = NULL;
+#define F28_MESHQ 4096
+static void* g28MeshQ[F28_MESHQ]; static int g28nMeshQ = 0; static LONG g28MeshLost = 0;
+static CRITICAL_SECTION g28MeshLock;
+class Mem28Stream {                 /* NxStream (2.8): dtor, read x6, store x6 */
+public:
+    BYTE* d; DWORD n, cap; mutable DWORD rp;
+    Mem28Stream() : d(NULL), n(0), cap(0), rp(0) {}
+    virtual ~Mem28Stream() { if (d) HeapFree(GetProcessHeap(), 0, d); }
+    virtual BYTE  readByte()  const { BYTE v;  readBuffer(&v, 1); return v; }
+    virtual WORD  readWord()  const { WORD v;  readBuffer(&v, 2); return v; }
+    virtual DWORD readDword() const { DWORD v; readBuffer(&v, 4); return v; }
+    virtual float readFloat() const { float v; readBuffer(&v, 4); return v; }
+    virtual double readDouble() const { double v; readBuffer(&v, 8); return v; }
+    virtual void  readBuffer(void* b, DWORD k) const { if (rp + k <= n) memcpy(b, d + rp, k); else memset(b, 0, k); rp += k; }
+    virtual Mem28Stream& storeByte(BYTE v)    { return storeBuffer(&v, 1); }
+    virtual Mem28Stream& storeWord(WORD v)    { return storeBuffer(&v, 2); }
+    virtual Mem28Stream& storeDword(DWORD v)  { return storeBuffer(&v, 4); }
+    virtual Mem28Stream& storeFloat(float v)  { return storeBuffer(&v, 4); }
+    virtual Mem28Stream& storeDouble(double v){ return storeBuffer(&v, 8); }
+    virtual Mem28Stream& storeBuffer(const void* b, DWORD k) {
+        if (n + k > cap) {
+            DWORD nc = cap ? cap * 2 : 1024; while (nc < n + k) nc *= 2;
+            BYTE* nd = d ? (BYTE*)HeapReAlloc(GetProcessHeap(), 0, d, nc) : (BYTE*)HeapAlloc(GetProcessHeap(), 0, nc);
+            if (!nd) return *this;
+            d = nd; cap = nc;
+        }
+        memcpy(d + n, b, k); n += k; return *this;
+    }
+};
+static void QueueMesh28(void* m) {
+    if (!m) return;
+    EnterCriticalSection(&g28MeshLock);
+    if (g28nMeshQ < F28_MESHQ) g28MeshQ[g28nMeshQ++] = m; else InterlockedIncrement(&g28MeshLost);
+    LeaveCriticalSection(&g28MeshLock);
+}
+/* Game thread, no burst mid-step: release the meshes of released pieces. */
+static void DrainMeshes28() {
+    if (!g28Cook || !g28nMeshQ) return;
+    void* list[F28_MESHQ]; int n;
+    EnterCriticalSection(&g28MeshLock);
+    n = g28nMeshQ; memcpy(list, g28MeshQ, n * sizeof(void*)); g28nMeshQ = 0;
+    LeaveCriticalSection(&g28MeshLock);
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        for (int i = 0; i < n; i++) ((PFN28_Release)VT28(g28Sdk, 19))(g28Sdk, NULL, list[i]);   /* releaseConvexMesh */
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ShimLog("  PhysX 2.8.3: exception releasing convex meshes"); }
+    LeaveCriticalSection(&g28SdkLock);
+}
 static void Scene28Desc(BYTE* sd) {           /* every burst scene is identical (so they pool) */
     ZeroMemory(sd, 0xA4);
     F28(sd, 0x04) = -WORLD_GRAVITY;          /* local -Y = world -Z */
     F28(sd, 0x2C) = 1.0f / 60.0f; U28(sd, 0x30) = 8; U28(sd, 0x40) = 0 /* SW */;
-    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */; U28(sd, 0x4C) = 0 /* synchronous */;
+    U28(sd, 0x44) = 1 /* ground plane at local y=0 (safety net) */;
+    U28(sd, 0x4C) = 0x4 /* v50: NX_SF_SIMULATE_SEPARATE_THREAD -- steps run during the game's frame */;
     U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
     U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
 }
@@ -945,6 +1016,20 @@ static BOOL Init28() {
             (DWORD)g28Core, (DWORD)g_hPhysXCore, (DWORD)g28Sdk);
     g28State = 1;
     InitializeCriticalSection(&g28SdkLock); InitializeCriticalSection(&g28PoolLock);
+    InitializeCriticalSection(&g28MeshLock);
+#if F28_SLOPE_CONVEX
+    {   /* v50: cooking for convex slope pieces (else slopes stay tilted boxes) */
+        char ck[MAX_PATH];
+        _snprintf(ck, MAX_PATH, "%s\\v2.8.3\\PhysXCooking.dll", g_enginePath); ck[MAX_PATH - 1] = 0;
+        HMODULE hc = LoadLibraryA(ck);
+        PFN28_CookInit ci = hc ? (PFN28_CookInit)GetProcAddress(hc, "NxInitCooking") : NULL;
+        PFN28_CookCvx cc = hc ? (PFN28_CookCvx)GetProcAddress(hc, "NxCookConvexMesh") : NULL;
+        BOOL ok = FALSE;
+        __try { ok = ci && cc && ci(NULL, &g28Stream); } __except(EXCEPTION_EXECUTE_HANDLER) { ok = FALSE; }
+        if (ok) g28Cook = cc;
+        ShimLog("PhysX 2.8.3 cooking %s: %s", ck, ok ? "ready -- slopes become cooked convex pieces" : "UNAVAILABLE -- slopes stay tilted boxes");
+    }
+#endif
     g28Evt = CreateEventA(NULL, FALSE, FALSE, NULL);
     g28Worker = g28Evt ? CreateThread(NULL, 0, Release28Worker, NULL, 0, NULL) : NULL;
     if (g28Worker) SetThreadPriority(g28Worker, THREAD_PRIORITY_BELOW_NORMAL);
@@ -1023,6 +1108,7 @@ static void Free28(Burst28* f) {
     }
     if (f->fluid28 || f->scene28) LeaveCriticalSection(&g28SdkLock);
     f->fluid28 = NULL; f->scene28 = NULL;
+    for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
     void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
     for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
     f->pos28 = f->vel28 = f->age28 = f->maxLife28 = f->gz28 = f->gq28 = NULL;
@@ -1282,20 +1368,14 @@ static void InitBody28() {
     g_body28Init = 1;
 }
 
-/* One box actor in this burst's scene (local Y-up frame); kind = g_kind28. */
+/* One actor in this burst's scene (local Y-up frame); kind = g_kind28. `shape` is a
+ * filled-in shape desc; c/h/rot are recorded (for a convex piece: its bounding box). */
 static int g_raised28 = 0;   /* v48i: the column being added stands above the floor (an object) */
-static int AddBox28(Burst28* f, const float c[3], const float h[3], const float* rot) {
+static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3], const float* rot,
+                      void* mesh, const float* cvTop, float thick) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
-    Box28Desc* s = &g_box28;
     BYTE ad[0x70];
-    void* shapes[1] = { s };
-    s->type = 2;
-    memcpy(s->localPose, rot ? rot : I, 36);
-    s->localPose[9] = c[0]; s->localPose[10] = c[1]; s->localPose[11] = c[2];
-    s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
-    s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
-    ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
-    s->dims[0] = h[0]; s->dims[1] = h[1]; s->dims[2] = h[2];
+    void* shapes[1] = { shape };
     ZeroMemory(ad, sizeof(ad));
     F28(ad, 0x00) = 1.0f; F28(ad, 0x10) = 1.0f; F28(ad, 0x20) = 1.0f;   /* identity pose */
     U28(ad, 0x54) = 1;                                                /* shape-list desc */
@@ -1308,11 +1388,13 @@ static int AddBox28(Burst28* f, const float c[3], const float h[3], const float*
     void* a = NULL;
     __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
     __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
-    if (!a) { f->mFail28++; return 0; }
+    if (!a) { f->mFail28++; QueueMesh28(mesh); return 0; }
     f->mBoxes28++;
     SBox28 r;
     memcpy(r.c, c, 12); memcpy(r.h, h, 12); memcpy(r.r, rot ? rot : I, 36);
     r.kind = g_kind28; r.actor = a; r.cell = g_cell28;
+    r.mesh = mesh; r.cvx = cvTop != NULL; r.thick = thick;
+    if (cvTop) memcpy(r.cv, cvTop, sizeof(r.cv)); else ZeroMemory(r.cv, sizeof(r.cv));
     if (f->nRec28 >= f->capRec28) {                  /* every box: scan cache + staged release */
         int nc = f->capRec28 ? f->capRec28 * 2 : 512;
         SBox28* nr = f->rec28 ? (SBox28*)HeapReAlloc(GetProcessHeap(), 0, f->rec28, nc * sizeof(SBox28))
@@ -1320,10 +1402,76 @@ static int AddBox28(Burst28* f, const float c[3], const float h[3], const float*
         if (nr) { f->rec28 = nr; f->capRec28 = nc; }
     }
     if (f->nRec28 < f->capRec28) f->rec28[f->nRec28++] = r;
+    else QueueMesh28(mesh);                           /* can't track it: never leak the mesh */
     if (g_recSBox28 && g_nSBox28 < SBOX28_MAX) {
         float hm = h[0] > h[1] ? h[0] : h[1]; if (h[2] > hm) hm = h[2];
         if (sqrtf(c[0] * c[0] + c[2] * c[2]) - hm < 3.5f) g_sbox28[g_nSBox28++] = r;   /* near the blast */
     }
+    return 1;
+}
+
+static int AddBox28(Burst28* f, const float c[3], const float h[3], const float* rot) {
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    Box28Desc* s = &g_box28;
+    s->type = 2;
+    memcpy(s->localPose, rot ? rot : I, 36);
+    s->localPose[9] = c[0]; s->localPose[10] = c[1]; s->localPose[11] = c[2];
+    s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
+    s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
+    ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
+    s->dims[0] = h[0]; s->dims[1] = h[1]; s->dims[2] = h[2];
+    return AddActor28(f, s, c, h, rot, NULL, NULL, 0.0f);
+}
+
+/* v50: a cooked convex slope piece. top = its 4 top corners (local Y-up), the bottom
+ * the same `thick` lower; c/h/rot = its bounding box for the spawn checks. 0 = failed
+ * (the caller then makes the v49 tilted box). NxConvexShapeDesc (2.8): the shape-desc
+ * base as for a box, meshData@0x6C, meshFlags@0x70. */
+static int AddConvex28(Burst28* f, const float top[12], float thick, const float c[3], const float h[3], const float* rot) {
+    if (!g28Cook) return 0;
+    float p[24];
+    for (int k = 0; k < 4; k++) {
+        p[k * 3] = top[k * 3]; p[k * 3 + 1] = top[k * 3 + 1]; p[k * 3 + 2] = top[k * 3 + 2];
+        p[12 + k * 3] = top[k * 3]; p[12 + k * 3 + 1] = top[k * 3 + 1] - thick; p[12 + k * 3 + 2] = top[k * 3 + 2];
+    }
+    BYTE cd[0x1C]; ZeroMemory(cd, sizeof(cd));
+    U28(cd, 0x00) = 8; U28(cd, 0x08) = 12; U28(cd, 0x10) = (DWORD)p; U28(cd, 0x18) = 0x4;   /* NX_CF_COMPUTE_CONVEX */
+    void* mesh = NULL;
+    Mem28Stream st;
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        if (g28Cook(cd, &st)) mesh = ((PFN28_Make)VT28(g28Sdk, 18))(g28Sdk, NULL, &st);   /* createConvexMesh */
+    } __except(EXCEPTION_EXECUTE_HANDLER) { mesh = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    if (!mesh) { f->mCvxFail28++; return 0; }
+    static Box28Desc d;                              /* reused as the convex shape desc */
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    d.type = 5;                                       /* NX_SHAPE_CONVEX */
+    memcpy(d.localPose, I, 36); d.localPose[9] = d.localPose[10] = d.localPose[11] = 0.0f;
+    d.shapeFlags = 8; d.group = 0; d.materialIndex = 0; d.ccdSkeleton = NULL;
+    d.density = 1.0f; d.mass = -1.0f; d.skinWidth = -1.0f; d.userData = NULL; d.name = NULL;
+    ZeroMemory(d.groupsMask, sizeof(d.groupsMask)); d.nonInteractingCompartmentTypes = 0;
+    *(void**)&d.dims[0] = mesh;                       /* meshData  @0x6C */
+    *(DWORD*)&d.dims[1] = 0;                          /* meshFlags @0x70 */
+    if (!AddActor28(f, &d, c, h, rot, mesh, top, thick)) return 0;
+    f->mCvx28++;
+    return 1;
+}
+
+/* v50: surface height at a cell corner (world X,Y), near `pred` (the cell's own
+ * plane there). Neighbouring cells share corners, so their pieces meet without steps.
+ * Returns rays used. */
+static int SlopeCorner28(Burst28* f, float wx, float wy, float pred, float* z) {
+    for (int i = 0; i < f->nCorner28; i++)
+        if (fabsf(f->corner28[i][0] - wx) < 0.01f && fabsf(f->corner28[i][1] - wy) < 0.01f) { *z = f->corner28[i][2]; return 0; }
+    float p[3], n[3];
+    *z = pred;
+    if (GrawRaySeg(wx, wy, pred + 0.5f, wx, wy, pred - 0.5f, p, n) && n[2] > 0.3f && fabsf(p[2] - pred) < 0.35f) *z = p[2];
+    if (f->nCorner28 < 256) {
+        f->corner28[f->nCorner28][0] = wx; f->corner28[f->nCorner28][1] = wy; f->corner28[f->nCorner28][2] = *z;
+        f->nCorner28++;
+    }
+    f->mCornerRays28++;
     return 1;
 }
 
@@ -1449,9 +1597,28 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             float T = 0.5f * (drop + 0.15f);
             float c[3] = { dx - u[0] * T, gz - f->o28z - u[1] * T, dy - u[2] * T };
             float h[3] = { hw, T, hw };
-            g_kind28 = 1; AddBox28(f, c, h, rot);
+            g_kind28 = 1;
+            int made = 0;
+#if F28_SLOPE_CONVEX
+            if (g28Cook && gn[2] > 0.3f) {
+                /* v50: a convex piece whose top corners are the surface sampled at this
+                 * cell's corners, shared with its neighbours: no steps or ridges between
+                 * pieces (probe16: 2.5x more debris slides past a bend in a slope) */
+                const float hc = cell * 0.5f;
+                float top[12], zmin = 1e30f;
+                for (int k = 0; k < 4; k++) {
+                    const float ox = (k == 1 || k == 2) ? hc : -hc, oy = (k >= 2) ? hc : -hc;
+                    const float pred = gz - (gn[0] * ox + gn[1] * oy) / gn[2];
+                    float cz;
+                    rays += SlopeCorner28(f, wx + ox, wy + oy, pred, &cz);
+                    top[k * 3] = dx + ox; top[k * 3 + 1] = cz - f->o28z; top[k * 3 + 2] = dy + oy;
+                    if (cz < zmin) zmin = cz;
+                }
+                if (AddConvex28(f, top, drop + 0.15f, c, h, rot)) { made = 1; colTop = zmin - 0.05f; }
+            }
+#endif
+            if (!made) { AddBox28(f, c, h, rot); colTop = gz - drop - 0.05f; }
             f->mSlopes28++;
-            colTop = gz - drop - 0.05f;
         }
     }
     float topL = colTop - f->o28z;
@@ -1562,7 +1729,7 @@ static void CacheStore28(const Burst28* f) {
     int n = 0;
     for (int i = 0; i < f->nRec28; i++) {
         if (f->rec28[i].cell == -2 || !f->rec28[i].actor) continue;  /* removed / rebuilt */
-        nb[n] = f->rec28[i]; nb[n].actor = NULL; nb[n].cell = -1; n++;
+        nb[n] = f->rec28[i]; nb[n].actor = NULL; nb[n].mesh = NULL; nb[n].cell = -1; n++;
     }
     c->box = nb; c->n = n;
     memcpy(c->wh, f->whit28, sizeof(c->wh)); c->nwh = f->nWhit28;
@@ -1592,7 +1759,13 @@ static void CacheReplay28(Burst28* f, MapCache28* c) {
         float cc[3] = { b->c[0] + sx, b->c[1] + sy, b->c[2] + sz };
         g_kind28 = b->kind;
         g_raised28 = b->kind == 0 && cc[1] + b->h[1] + f->o28z > f->mFloor28 + F28_OBJ_MIN;   /* v48i */
-        AddBox28(f, cc, b->h, b->r);
+        int made = 0;
+        if (b->cvx) {                                /* v50: a convex slope piece */
+            float top[12];
+            for (int k = 0; k < 4; k++) { top[k * 3] = b->cv[k * 3] + sx; top[k * 3 + 1] = b->cv[k * 3 + 1] + sy; top[k * 3 + 2] = b->cv[k * 3 + 2] + sz; }
+            made = AddConvex28(f, top, b->thick, cc, b->h, b->r);
+        }
+        if (!made) AddBox28(f, cc, b->h, b->r);
         g_raised28 = 0;
         if (b->kind == 0) f->mCols28++; else if (b->kind == 1) f->mSlopes28++;
         else if (b->kind == 2) f->mOver28++; else f->mWalls28++;
@@ -1669,9 +1842,10 @@ static void MapStep28(Burst28* f, int budget) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
                 "%d cells (%d objects scanned finer; first ray missed: %d found the street lower down, %d filled at floor height%s): "
-                "%d columns, %d slopes, %d overhangs, %d wall boxes -> %d boxes%s",
+                "%d columns, %d slopes (%d cooked convex, %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
-                f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28, f->mOver28,
+                f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28,
+                f->mCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -1702,6 +1876,7 @@ static void RecheckStep28(Burst28* f, int budget) {
                 __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
                 __except(EXCEPTION_EXECUTE_HANDLER) {}
                 b->actor = NULL; b->cell = -2;                      /* dropped from the map */
+                QueueMesh28(b->mesh); b->mesh = NULL;               /* v50: its convex mesh */
             }
         }
         int rr = MapCell28(f, c->dx, c->dy, c->size, i);
@@ -1730,6 +1905,7 @@ static void RecheckStep28(Burst28* f, int budget) {
                     __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, bx->actor); f->mBoxes28--; }
                     __except(EXCEPTION_EXECUTE_HANDLER) {}
                     bx->actor = NULL; bx->cell = -2;
+                    QueueMesh28(bx->mesh); bx->mesh = NULL;
                 }
             }
             for (int b = 0; b < 8; b++) f->wallD28[k][b] = 0.0f;
@@ -1773,8 +1949,9 @@ static int StepRelease28(Burst28* f) {
             f->fluid28 = NULL; budget = 0;
         }
         while (budget > 0 && f->relCur28 < f->nRec28) {
-            void* a = f->rec28[f->relCur28++].actor;
-            if (a && f->scene28) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); budget--; }
+            SBox28* rb = &f->rec28[f->relCur28++];
+            if (rb->actor && f->scene28) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, rb->actor); budget--; }
+            rb->actor = NULL; QueueMesh28(rb->mesh); rb->mesh = NULL;   /* v50 */
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  fluid[%d] burst %d: exception during staged release -- releasing the scene", f->fidx, f->bidx);
@@ -1811,6 +1988,7 @@ static DWORD WINAPI Release28Worker(void*) {
                     void* a = f->rec28[i].actor;
                     if (a) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); nAct++; }
                     f->rec28[i].actor = NULL;
+                    QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL;   /* v50: released on the game thread */
                 }
             } __except(EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
             LeaveCriticalSection(&g28SdkLock);
@@ -2003,7 +2181,8 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
         if (e2 < (0.6f * ballR) * (0.6f * ballR) && b->actor) {
             __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
             __except(EXCEPTION_EXECUTE_HANDLER) {}
-            for (int r = 0; r < f->nRec28; r++) if (f->rec28[r].actor == b->actor) f->rec28[r].actor = NULL;
+            for (int r = 0; r < f->nRec28; r++)
+                if (f->rec28[r].actor == b->actor) { f->rec28[r].actor = NULL; QueueMesh28(f->rec28[r].mesh); f->rec28[r].mesh = NULL; }
             removedK[b->kind & 3]++; removed++;
             g_sbox28[i] = g_sbox28[--g_nSBox28];
         } else i++;
@@ -2136,27 +2315,65 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
     return f->o28z;
 }
 
-/* Step one burst and append its particles to GRAW's render buffer at *liveIo. */
-static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) {
-    if (f->dead28) return;
-    if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
-    else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
+/* v50: background stepping. Each burst's scene steps on its own thread
+ * (NX_SF_SIMULATE_SEPARATE_THREAD): the tick collects every step that is in flight,
+ * draws, maps and creates, and starts the next steps last -- so they run during the
+ * rest of the game's frame (probe16: 6 bursts, game thread 5.8 -> 2.4 ms with only
+ * 4 ms of other work). Nothing SDK-level (createScene, convex meshes) may happen
+ * while a step is in flight ("WriteLock is still acquired"), hence that order.
+ * Caller holds g_fluidLock. */
+static void Collect28(Burst28* f) {
+    if (!f->fly28) return;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     __try {
         DWORD es = 0;
-        ((PFN28_Sim)VT28(f->scene28, 140))(f->scene28, NULL, dt);
         ((PFN28_Fetch)VT28(f->scene28, 142))(f->scene28, NULL, 1, 1, &es);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  fluid[%d] burst %d: exception stepping 2.8.3 fluid -- stopping it", f->fidx, f->bidx);
+        ShimLog("  fluid[%d] burst %d: exception collecting the 2.8.3 step -- stopping it", f->fidx, f->bidx);
         f->dead28 = 1;
-        return;
     }
+    f->fly28 = 0;
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-    f->ms28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    f->waitMs28 += ms; if (ms > f->waitMax28) f->waitMax28 = ms;
+}
+static void Collect28All() {
+    for (int i = 0; i < MAX_FLUIDS; i++) {
+        DummyFluid* fl = &g_fluids[i];
+        if (!fl->inUse || !fl->use28) continue;
+        for (int b = 0; b < fl->nB28; b++) if (fl->b28[b]) Collect28(fl->b28[b]);
+    }
+}
+static void Kick28All() {
+    for (int i = 0; i < MAX_FLUIDS; i++) {
+        DummyFluid* fl = &g_fluids[i];
+        if (!fl->inUse || !fl->use28) continue;
+        for (int b = 0; b < fl->nB28; b++) {
+            Burst28* f = fl->b28[b];
+            if (!f || !f->kick28) continue;
+            f->kick28 = 0;
+            if (f->dead28 || f->fly28 || !f->scene28 || !f->fluid28) continue;
+            __try {
+                ((PFN28_Sim)VT28(f->scene28, 140))(f->scene28, NULL, f->kickDt28);
+                f->fly28 = 1;
+            } __except(EXCEPTION_EXECUTE_HANDLER) {
+                ShimLog("  fluid[%d] burst %d: exception starting the 2.8.3 step -- stopping it", f->fidx, f->bidx);
+                f->dead28 = 1;
+            }
+        }
+    }
+}
+
+/* Draw one burst's latest step into GRAW's render buffer at *liveIo, map more of its
+ * surroundings, and mark it to start its next step (Kick28All). */
+static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) {
+    if (f->dead28) return;
+    Collect28(f);                                        /* normally collected at the tick start */
+    if (f->dead28) return;
     if (++f->frames28 == 120)
-        ShimLog("  fluid[%d] burst %d: 2.8.3 step cost avg %.2f ms over 120 frames (%u particles); "
-                "ground snap: %u draws, avg %.3f m, max %.3f m",
-                f->fidx, f->bidx, f->ms28 / 120.0, f->n28, f->snapN28,
+        ShimLog("  fluid[%d] burst %d: game thread waited avg %.3f ms (max %.2f) for its background 2.8.3 step "
+                "over 120 frames (%u particles); ground snap: %u draws, avg %.3f m, max %.3f m",
+                f->fidx, f->bidx, f->waitMs28 / 120.0, f->waitMax28, f->n28, f->snapN28,
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
     int snapBudget = F28_SNAP_BUDGET;
@@ -2220,7 +2437,10 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
         f->dead28 = 1;
         return;
     }
-    if (mine == 0 && n > 0) f->dead28 = 1;              /* everything faded out */
+    if (mine == 0 && n > 0) { f->dead28 = 1; return; }  /* everything faded out */
+    if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
+    else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
+    f->kick28 = 1; f->kickDt28 = dt;                     /* v50: started by Kick28All */
 }
 
 /* Step every live burst of this game fluid; release the finished ones. */
@@ -2242,6 +2462,9 @@ static void Tick28(DummyFluid* fl, float dt) {
 
 static void ReleaseFluidState(DummyFluid* f) {
     EnterCriticalSection(&g_fluidLock);
+#if ENABLE_PHYSX28_FLUID
+    if (g28State > 0) Collect28All();      /* v50: releasing a scene is SDK-level */
+#endif
     if (f->inUse) {
         for (int i = 0; i < f->nB28; i++) { Free28(f->b28[i]); HeapFree(GetProcessHeap(), 0, f->b28[i]); }
         if (f->parts) HeapFree(GetProcessHeap(), 0, f->parts);
@@ -2457,9 +2680,15 @@ static void TickFluid(DummyFluid* f, float dt) {
 
 static void TickFluidsForScene(void* scene, float dt) {
     EnterCriticalSection(&g_fluidLock);
+#if ENABLE_PHYSX28_FLUID
+    if (g28State > 0) { Collect28All(); DrainMeshes28(); }   /* v50: nothing in flight from here... */
+#endif
     for (int i = 0; i < MAX_FLUIDS; i++)
         if (g_fluids[i].inUse && g_fluids[i].ownerScene == scene)
             TickFluid(&g_fluids[i], dt);
+#if ENABLE_PHYSX28_FLUID
+    if (g28State > 0) Kick28All();                            /* ...until the steps start here */
+#endif
     LeaveCriticalSection(&g_fluidLock);
 }
 
@@ -2731,11 +2960,28 @@ static void __fastcall Hook_Simulate(void* thisPtr, void* edx, float dt) {
     if (g_origSimulate) g_origSimulate(thisPtr, dt);
 }
 
+/* v50: free address space in the log every 10 s. GRAW is 32-bit; with PhysX 2.3.3,
+ * 2.8.3 and the CUDA runtime loaded it can run short (graw.exe can be given the
+ * large-address-aware flag for 4 GB instead of 2 GB). */
+static void LogAddressSpace() {
+    static DWORD last = 0, lowest = 0xFFFFFFFF;
+    DWORD now = GetTickCount();
+    if (last && now - last < 10000) return;
+    last = now;
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return;
+    DWORD freeMB = (DWORD)(ms.ullAvailVirtual >> 20), totalMB = (DWORD)(ms.ullTotalVirtual >> 20);
+    if (freeMB < lowest) lowest = freeMB;
+    ShimLog("memory: address space free %lu of %lu MB (lowest %lu MB)%s", freeMB, totalMB, lowest,
+            totalMB < 3000 ? " -- graw.exe is not large-address-aware (2 GB limit)" : "");
+}
+
 static int __fastcall Hook_FetchResults(void* thisPtr, void* edx,
                                         unsigned fetchType, unsigned block,
                                         void* errorState) {
     (void)edx;
     int r = 1;
+    LogAddressSpace();
     if (g_origFetchResults)
         r = g_origFetchResults(thisPtr, fetchType, block, errorState);
     TickFluidsForScene(thisPtr, g_lastDt);
@@ -3037,7 +3283,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v49 for GRAW (real 2.8.3 debris: walls/objects/slopes, game colours, PhysXShim.ini settings) ===");
+        ShimLog("=== PhysX Shim v50 for GRAW (real 2.8.3 debris stepped in the background, cooked slopes, game colours, PhysXShim.ini settings) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
