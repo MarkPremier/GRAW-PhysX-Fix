@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v59** (the latest release is v57).
+Current version: **v60** (the latest release is v57).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -150,6 +150,14 @@ fallback) are at the top of `PhysXLoader.cpp`.
   released pieces wait in a queue until that safe point. In probe16, six
   bursts kept the game thread busy for 5.8 ms per frame when stepped in line,
   and 2.4 ms in the background, with only 4 ms of other work per frame.
+- **Late steps aren't waited for (v60).** Collecting a step used to block
+  until it finished, which on busy spots (many boxes and chunk copies) cost
+  the game 3–10 ms now and then. Now the tick only collects the steps that
+  have finished (`fetchResults` with block off). A late burst is drawn from
+  its previous step for that frame and is otherwise left alone: no stream,
+  scan, chunk moves or new step until it's collected. Only SDK-level work
+  (a new scene, a convex mesh, releasing a scene) still waits for every step
+  in flight. The log counts both per burst.
 - **Cooked slopes (v50).** Pieces are cooked with the installed
   `Engine\v2.8.3\PhysXCooking.dll`, at 0.06 ms each, and are kinematic, so
   the fluid's low "slide" stickiness applies to them. In probe16, 2.5 times
