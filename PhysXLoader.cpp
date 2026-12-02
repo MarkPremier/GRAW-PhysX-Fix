@@ -359,7 +359,7 @@ typedef struct Burst28 {
     int         fly28;                  /* a step is in flight */
     int         kick28;  float kickDt28; /* start a step at the end of this tick */
     double      waitMs28, waitMax28;    /* game thread waiting for the step (stats) */
-    double      stMs28[4], stMax28;     /* v59: start-up stages (setup, walls, cells, spawn), worst frame */
+    double      stMs28[5], stMax28;     /* v59: start-up stages (setup, walls, cells, spawn, v61 replay), worst frame */
     int         stFrames28;             /* v59: frames the start-up was spread over */
     int         late28, forced28;       /* v60: frames drawn from the previous step; blocking waits for SDK work */
     /* v50: cooked convex slope pieces -- surface samples at cell corners, shared with
@@ -1784,11 +1784,14 @@ typedef struct {
     WallHit28 wh[WHIT28_MAX]; int nwh;
 } MapCache28;
 static MapCache28 g_mcache28[F28_CACHE_SLOTS];
+static MapCache28* g_replayC28 = NULL;      /* being replayed: CacheStore28 leaves it alone */
 
 static void CacheStore28(const Burst28* f) {
     if (f->fromCache28 || !f->nRec28) return;
     int slot = 0;
+    if (&g_mcache28[0] == g_replayC28) slot = 1;           /* v61: never the one being replayed */
     for (int i = 0; i < F28_CACHE_SLOTS; i++) {            /* free slot, else the oldest */
+        if (&g_mcache28[i] == g_replayC28) continue;
         if (!g_mcache28[i].used) { slot = i; break; }
         if (g_mcache28[i].tick < g_mcache28[slot].tick) slot = i;
     }
@@ -1820,11 +1823,35 @@ static MapCache28* CacheFind28(float ox, float oy, float floorZ, float blastZ) {
     return best;
 }
 
-/* Replay a cached map into this burst's scene (shifted to its local frame). */
-static void CacheReplay28(Burst28* f, MapCache28* c) {
+/* Replay a cached map into this burst's scene (shifted to its local frame).
+ * v61: in two parts -- the wall hits and coverage now (the spawn push needs them), the
+ * boxes over the next frames (526 boxes with cooked slopes took 7-9 ms in one frame). */
+static void CacheReplayBegin28(Burst28* f, MapCache28* c) {
+    const float sx = c->ox - f->o28x, sz = c->oy - f->o28y;
+    for (int i = 0; i < c->nwh && g_nWHit28 < WHIT28_MAX; i++) {
+        g_whit28[g_nWHit28] = c->wh[i];
+        WallHit28* w = &g_whit28[g_nWHit28++];
+        w->d = sqrtf((w->px - f->o28x) * (w->px - f->o28x) + (w->py - f->o28y) * (w->py - f->o28y));
+        if (w->d < f->mNearest28) { f->mNearest28 = w->d; f->mWallNX28 = w->nx; f->mWallNY28 = w->ny; }
+    }
+    f->fromCache28 = 1; f->cacheFrom28 = c->bidx;
+    f->covX28 = sx; f->covY28 = sz; f->covR28 = F28_MAP_RADIUS - 0.75f;
+    f->mWall28 = F28_WALL_DIRS;                    /* walls came with the cache */
+    f->rcPass28 = 99;                              /* cached maps are already rechecked */
+    c->tick = GetTickCount();                      /* a barrage keeps it alive */
+    g_replayC28 = c;
+}
+/* Boxes from *idx on, until F28_START_MS of this frame (from t0) is used; 1 = all in. */
+static int CacheReplayBoxes28(Burst28* f, MapCache28* c, int* idx, LARGE_INTEGER t0, LARGE_INTEGER fq) {
     g_cell28 = -1;
     const float sx = c->ox - f->o28x, sy = c->o28z - f->o28z, sz = c->oy - f->o28y;
-    for (int i = 0; i < c->n; i++) {
+    int did = 0;
+    for (int i = *idx; i < c->n; i = ++*idx) {
+        if (did) {
+            LARGE_INTEGER t; QueryPerformanceCounter(&t);
+            if ((t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart >= 2.0) return 0;
+        }
+        did = 1;
         const SBox28* b = &c->box[i];
         float cc[3] = { b->c[0] + sx, b->c[1] + sy, b->c[2] + sz };
         g_kind28 = b->kind;
@@ -1840,17 +1867,9 @@ static void CacheReplay28(Burst28* f, MapCache28* c) {
         if (b->kind == 0) f->mCols28++; else if (b->kind == 1) f->mSlopes28++;
         else if (b->kind == 2) f->mOver28++; else f->mWalls28++;
     }
-    for (int i = 0; i < c->nwh && g_nWHit28 < WHIT28_MAX; i++) {
-        g_whit28[g_nWHit28] = c->wh[i];
-        WallHit28* w = &g_whit28[g_nWHit28++];
-        w->d = sqrtf((w->px - f->o28x) * (w->px - f->o28x) + (w->py - f->o28y) * (w->py - f->o28y));
-        if (w->d < f->mNearest28) { f->mNearest28 = w->d; f->mWallNX28 = w->nx; f->mWallNY28 = w->ny; }
-    }
-    f->fromCache28 = 1; f->cacheFrom28 = c->bidx;
-    f->covX28 = sx; f->covY28 = sz; f->covR28 = F28_MAP_RADIUS - 0.75f;
-    f->mWall28 = F28_WALL_DIRS;                    /* walls came with the cache */
-    f->rcPass28 = 99;                              /* cached maps are already rechecked */
-    c->tick = GetTickCount();                      /* a barrage keeps it alive */
+    c->tick = GetTickCount();
+    g_replayC28 = NULL;
+    return 1;
 }
 
 /* Up front, part 1: the walls at the blast height (or a cached map). */
@@ -2185,6 +2204,7 @@ static struct {
     int stage, nHits, floorMask, usedCache, stream;
     float floorZ, ballR, spawnR, speed, life, sx, sz, bcx, bcy;
     int cellI;
+    MapCache28* mc; int boxI;               /* v61: the scan being replayed, next box */
     char floorRays[128];
 } g_pc28;
 
@@ -2193,7 +2213,7 @@ static void Start28Abort(const char* why) {
     ShimLog("  fluid[%d] burst %d: start abandoned (%s)", g_pc28.f->fidx, g_pc28.f->bidx, why);
     Sdk28Ready();                                    /* v60 */
     Free28(g_pc28.f); HeapFree(GetProcessHeap(), 0, g_pc28.f);
-    g_recSBox28 = 0;
+    g_recSBox28 = 0; g_replayC28 = NULL;
     ZeroMemory(&g_pc28, sizeof(g_pc28));
 }
 
@@ -2312,14 +2332,21 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     g_nSBox28 = 0; g_nWHit28 = 0; g_recSBox28 = 1;
     MapCache28* mc = CacheFind28(em->ox, em->oy, floorZ, em->oz);
     if (mc) {
-        LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
-        CacheReplay28(f, mc);
-        QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-        f->mSyncMs28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
-        g_pc28.usedCache = 1;
+        CacheReplayBegin28(f, mc);                           /* v61: wall hits now, boxes over frames */
+        g_pc28.usedCache = 1; g_pc28.mc = mc; g_pc28.boxI = 0;
         Start28Push();
-        g_pc28.stage = 3;                                    /* straight to the spawn */
+        g_pc28.stage = 4;                                    /* replay, then the spawn */
     } else g_pc28.stage = 1;
+    return 2;
+}
+
+/* Stage 4 (v61): the reused scan's boxes, time-boxed like the cells. */
+static int Start28Replay(LARGE_INTEGER t0, LARGE_INTEGER fq) {
+    LARGE_INTEGER a, t; QueryPerformanceCounter(&a);
+    int done = CacheReplayBoxes28(g_pc28.f, g_pc28.mc, &g_pc28.boxI, t0, fq);
+    QueryPerformanceCounter(&t);
+    g_pc28.f->mSyncMs28 += (t.QuadPart - a.QuadPart) * 1000.0 / fq.QuadPart;
+    if (done) g_pc28.stage = 3;
     return 2;
 }
 
@@ -2550,7 +2577,8 @@ static int Create28(DummyFluid* fl, DummyEmitter* em) {
     g_recSBox28 = g_pc28.f ? 1 : 0;
     for (;;) {
         const int st = g_pc28.f ? g_pc28.stage : 0;
-        int r = !g_pc28.f ? Start28Setup(fl, em) : st == 1 ? Start28Walls() : st == 2 ? Start28Cells(t0, fq) : Start28Spawn();
+        int r = !g_pc28.f ? Start28Setup(fl, em) : st == 1 ? Start28Walls() : st == 2 ? Start28Cells(t0, fq)
+              : st == 4 ? Start28Replay(t0, fq) : Start28Spawn();
         QueryPerformanceCounter(&t1);
         const double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, d = ms - used; used = ms;
         if (r == 0) { g_recSBox28 = 0; return 0; }
@@ -2559,12 +2587,12 @@ static int Create28(DummyFluid* fl, DummyEmitter* em) {
         if (r == 1) {
             g_recSBox28 = 0;
             f->stFrames28++; if (used > f->stMax28) f->stMax28 = used;
-            ShimLog("  fluid[%d] burst %d: start spread over %d frame(s): setup %.1f ms, walls %.1f, cells %.1f, spawn %.1f "
+            ShimLog("  fluid[%d] burst %d: start spread over %d frame(s): setup %.1f ms, walls %.1f, cells %.1f, reused scan %.1f, spawn %.1f "
                     "(most in one frame %.1f ms)", f->fidx, f->bidx, f->stFrames28,
-                    f->stMs28[0], f->stMs28[1], f->stMs28[2], f->stMs28[3], f->stMax28);
+                    f->stMs28[0], f->stMs28[1], f->stMs28[2], f->stMs28[4], f->stMs28[3], f->stMax28);
             return 1;
         }
-        if (used >= F28_START_MS || (st == 2 && g_pc28.stage == 2)) {   /* this frame's share is used */
+        if (used >= F28_START_MS || (st == 2 && g_pc28.stage == 2) || (st == 4 && g_pc28.stage == 4)) {   /* this frame's share is used */
             g_recSBox28 = 0;
             f->stFrames28++; if (used > f->stMax28) f->stMax28 = used;
             return 2;
@@ -2740,6 +2768,13 @@ static void ChunkNewBatch(int si, void** cur, float (*pos)[3], int ncur) {
  * points 3 m or more apart) replace the offset. Locking also needs two estimates from
  * distinct blast points -- two blasts on one spot can share the same wrong estimate. */
 static float g_offBl[16][2];
+/* v61: GRAW builds its chunk scenes as a set (2-3 createScene calls within a few ms) at
+ * the start and again when the fighting moves to another area, each set offset to near the
+ * blast that triggered it (v60 log: (158, -367.8), then (132.2, -376.7) 27 m away). After a
+ * new set, the first estimate from that set's own scenes sets the offset outright. */
+static DWORD g_csLastAt = 0; static int g_csRun = 0, g_csRunSi[4];
+static DWORD g_setAt = 0; static int g_setN = 0, g_setSi[4], g_setPending = 0;
+static int SceneInSet(int si) { for (int k = 0; k < g_setN; k++) if (g_setSi[k] == si) return 1; return 0; }
 static float g_chal[4][3], g_chalBl[4][2]; static int g_nChal = 0;
 static int OffAgree2(const float* a, const float* b) {
     float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2]; return dx * dx + dy * dy + dz * dz < 4.0f;
@@ -2807,17 +2842,35 @@ static void ChunkCalibrate() {
     for (int b = 0; b < g_nBlasts; b++) {
         if (!g_blasts[b].at || now - g_blasts[b].at < 700 || now - g_blasts[b].at > 3000) continue;
         float bx[64], by[64], bz[64]; int nb = 0, nact = 0;
-        for (int si = 0; si < g_sceneCount && si < 32; si++)
+        const int fromSet = g_setPending && g_blasts[b].at >= g_setAt;   /* v61 */
+        for (int si = 0; si < g_sceneCount && si < 32; si++) {
+            if (fromSet && !SceneInSet(si)) continue;
             for (int k = 0; k < g_nBatch[si] && nb < 64; k++) {
                 long dt = (long)(g_batch[si][k].at - g_blasts[b].at);
                 if (dt < -700 || dt > 700) continue;
                 bx[nb] = g_batch[si][k].m[0] * sc; by[nb] = g_batch[si][k].m[1] * sc; bz[nb] = g_batch[si][k].m[2] * sc;
                 nact += g_batch[si][k].n; nb++;
             }
+        }
         g_blasts[b].at = 0;                                                  /* used */
         if (!nb) continue;
         const float* bw = g_blasts[b].w;
         float e[3] = { bw[0] - Median3(bx, nb), bw[1] - Median3(by, nb), bw[2] - Median3(bz, nb) };
+
+        if (fromSet) {                                                       /* v61: a new set's first estimate */
+            if (nact < 20) continue;                                         /* too few to trust: wait for the next */
+            g_setPending = 0; g_nChal = 0;
+            if (g_offLocked && OffAgree2(e, g_off)) {
+                ShimLog("chunks: new chunk scenes: estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f; %d new actors) agrees with the offset in use (%.2f, %.2f, %.2f)",
+                        e[0], e[1], e[2], bw[0], bw[1], nact, g_off[0], g_off[1], g_off[2]);
+            } else {
+                ShimLog("chunks: new chunk scenes: estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f; %d new actors) -- offset %s (%.2f, %.2f, %.2f), chunk collision ACTIVE",
+                        e[0], e[1], e[2], bw[0], bw[1], nact, g_offLocked ? "moved from" : "set, was", g_off[0], g_off[1], g_off[2]);
+                memcpy(g_off, e, 12); g_offLocked = 1; g_offN = 0;
+            }
+            g_offProv = 0; RememberOffset(g_off);
+            continue;
+        }
 
         if (g_offLocked) {                                                   /* v57: keep checking */
             if (OffAgree2(e, g_off)) {
@@ -4347,7 +4400,20 @@ static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* d
             if (slot >= 0) ShimLog("  scene list full: slot %d reused (idle %lu s)", slot, idle / 1000);
             else ShimLog("  scene list full and every scene is stepping -- scene 0x%08X not tracked", (DWORD)result);
         }
-        if (slot >= 0) { g_scenes[slot] = result; SceneSlotReset(slot); }
+        if (slot >= 0) {
+            g_scenes[slot] = result; SceneSlotReset(slot);
+            const DWORD now = GetTickCount();                 /* v61: a set of chunk scenes? */
+            if (now - g_csLastAt <= 100) { if (g_csRun < 4) g_csRunSi[g_csRun] = slot; g_csRun++; }
+            else { g_csRun = 1; g_csRunSi[0] = slot; }
+            g_csLastAt = now;
+            if (g_csRun >= 2) {
+                g_setN = g_csRun < 4 ? g_csRun : 4; memcpy(g_setSi, g_csRunSi, sizeof(g_setSi));
+                g_setAt = now;
+                if (!g_setPending || g_csRun == 2)
+                    ShimLog("chunks: the game built a new set of chunk scenes -- the next blast's estimate from them sets the offset");
+                g_setPending = 1;
+            }
+        }
     }
     if (result) PatchSceneVtable(result);
     return result;
@@ -4557,7 +4623,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v60 for GRAW (2.8.3 debris in the background, never waited for, start spread over frames, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v61 for GRAW (2.8.3 debris in the background, never waited for, start spread over frames, offset follows new chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
