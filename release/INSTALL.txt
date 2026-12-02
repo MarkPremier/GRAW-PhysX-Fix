@@ -1,4 +1,4 @@
-Ghost Recon Advanced Warfighter -- PhysX fix v57 (no AGEIA PhysX card needed)
+Ghost Recon Advanced Warfighter -- PhysX fix v63 (no AGEIA PhysX card needed)
 ==============================================================================
 
 Runs GRAW's PhysX effects on a modern PC without the old AGEIA PhysX card.
@@ -44,6 +44,8 @@ time the game starts. Useful ones:
 * SizeScale and ThrowScale: fleck size and launch speed.
 * Color: game, or a fixed colour such as 201810.
 * ChunkCollision=0 turns off debris bouncing off the game's chunks.
+* Style: ball (default, a dense burst) or stream (debris streams out of
+  the impact point, as the game's effect files describe it).
 If the file is missing, the fix writes one with the defaults.
 
 PROBLEMS?
