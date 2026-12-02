@@ -147,7 +147,7 @@ static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = c
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
-static int      g_cfgStyle       = 1;                /* v58 Style: 1 stream (the effect's own emitter), 0 ball (v48-v57) */
+static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (default, v48-v57 look), 1 stream (the effect's own emitter) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -4242,9 +4242,9 @@ static const char* k_iniTemplate =
     "SlideStickiness=0.1\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
-    "; stream = debris streams out of the impact point the way the game's effect files\n"
-    "; describe it (flecks don't push each other); ball = the v57 look (a dense burst)\n"
-    "Style=stream\n"
+    "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
+    "; impact point the way the game's effect files describe it (flecks don't push each other)\n"
+    "Style=ball\n"
     "\n"
     "[Diagnostics]\n"
     "; 1 = every 10 s, log where the game thread's time goes (module shares, physics hot spots)\n"
@@ -4307,7 +4307,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v58 for GRAW (2.8.3 debris streamed from the impact point, in the background, collides with the game's nearest chunks, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v58 for GRAW (2.8.3 debris in the background, collides with the game's nearest chunks, optional stream style, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
