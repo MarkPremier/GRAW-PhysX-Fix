@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v58** (the latest release is v57).
+Current version: **v59** (the latest release is v57).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -66,7 +66,10 @@ small debris flecks thrown out by every grenade and rocket.
 
    The scan is spread over the first few frames, rechecked once the blast's
    own flying chunks have moved away, and reused for repeat hits on the same
-   spot. A safety floor at street level catches anything the scan misses.
+   spot. Since v59 that includes the part needed before the debris can spawn:
+   it runs in stages of about 2 ms a frame instead of 3–7 ms in one go on the
+   explosion's frame, so the debris appears a frame or a few later. A safety
+   floor at street level catches anything the scan misses.
 6. **Draws debris the way the game's effect files describe it.** It uses the
    effect's own opacity and colour curves, which run from birth to death as
    authored. It also draws each burst coming out of the exact impact point.
@@ -189,6 +192,13 @@ fallback) are at the top of `PhysXLoader.cpp`.
   changes when two blasts from different spots agree on a new one. On the
   test map it measured (159.8, −367.8, 0) and held for every blast. Scripts are in
   `tools/physx233-re/`.
+- **Remembered offsets (v59).** Each measured offset is saved to
+  `PhysXShim.offsets` in the game folder. At start the most recently used one
+  is taken straight away, so chunk collision works from the first blast (log:
+  `remembered offset(s)`). The next estimate confirms it, switches to another
+  remembered offset it matches (a different map), or, matching none, drops it,
+  releases the chunk copies made with it and measures the offset as before.
+  Deleting the file only means measuring again.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
   cores and the CUDA runtime all load into that space. Setting the flag (bit

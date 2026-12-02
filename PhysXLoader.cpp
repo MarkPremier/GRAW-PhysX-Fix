@@ -359,6 +359,8 @@ typedef struct Burst28 {
     int         fly28;                  /* a step is in flight */
     int         kick28;  float kickDt28; /* start a step at the end of this tick */
     double      waitMs28, waitMax28;    /* game thread waiting for the step (stats) */
+    double      stMs28[4], stMax28;     /* v59: start-up stages (setup, walls, cells, spawn), worst frame */
+    int         stFrames28;             /* v59: frames the start-up was spread over */
     /* v50: cooked convex slope pieces -- surface samples at cell corners, shared with
      * the neighbouring cells (world X, Y, Z) */
     float       corner28[256][3];
@@ -2162,28 +2164,77 @@ static void StreamEmit28(Burst28* f, float dt) {
                 acosf(f->emCos28) * 57.29578f);
 }
 
-static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
-    fl->tried28 = 1;
-    if (!Init28()) return FALSE;
+/* v59: a blast's start-up (floor and plane rays, scene, the wall and cell scans around the
+ * spawn, then the fluid) used to run in one go on the explosion's frame: 3-7 ms of engine
+ * rays plus the rest (v58 log). It now runs in stages over the next frames -- setup, walls,
+ * cells (time-boxed), spawn -- moving on within a frame only while that frame has used less
+ * than F28_START_MS. The debris appears a frame or a few later, inside the explosion's
+ * flash. The scan scratch lists (g_sbox28, g_whit28) are shared, so one blast starts at a
+ * time and any other waits for its turn. */
+#define F28_START_MS 2.0
+static struct {
+    Burst28* f; DummyFluid* fl; DummyEmitter* em; DummyEmitter e0;
+    int stage, nHits, floorMask, usedCache, stream;
+    float floorZ, ballR, spawnR, speed, life, sx, sz, bcx, bcy;
+    int cellI;
+    char floorRays[128];
+} g_pc28;
+
+static void Start28Abort(const char* why) {
+    if (!g_pc28.f) return;
+    ShimLog("  fluid[%d] burst %d: start abandoned (%s)", g_pc28.f->fidx, g_pc28.f->bidx, why);
+    Free28(g_pc28.f); HeapFree(GetProcessHeap(), 0, g_pc28.f);
+    g_recSBox28 = 0;
+    ZeroMemory(&g_pc28, sizeof(g_pc28));
+}
+
+/* After the walls: push the spawn off any wall it touches (at most 1.2 m). */
+static void Start28Push() {
+    Burst28* f = g_pc28.f; const DummyEmitter* em = &g_pc28.e0;
+    const int stream = g_pc28.stream; const float ballR = g_pc28.ballR;
+    float bcx = em->ox, bcy = em->oy;                        /* ball centre, world X,Y */
+    {
+        const float need = stream ? F28_STREAM_WALL : ballR + 0.35f;
+        for (int it = 0; it < 4; it++)
+            for (int w = 0; w < g_nWHit28; w++) {
+                const WallHit28* h = &g_whit28[w];
+                float sd = (bcx - h->px) * h->nx + (bcy - h->py) * h->ny;
+                if (sd < need && sd > -0.5f) { bcx += h->nx * (need - sd); bcy += h->ny * (need - sd); }
+            }
+        float pl = sqrtf((bcx - em->ox) * (bcx - em->ox) + (bcy - em->oy) * (bcy - em->oy));
+        if (pl > 1.2f) { bcx = em->ox + (bcx - em->ox) * 1.2f / pl; bcy = em->oy + (bcy - em->oy) * 1.2f / pl; }
+    }
+    f->mPushX28 = bcx - em->ox; f->mPushY28 = bcy - em->oy;
+    g_pc28.bcx = bcx; g_pc28.bcy = bcy;
+    g_pc28.sx = f->mPushX28; g_pc28.sz = f->mPushY28;        /* world X,Y -> local X,Z */
+}
+
+/* Stage 0: floor and plane rays, buffers, scene; a cached scan is replayed here. */
+static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     if (fl->nB28 >= MAX_BURSTS28) {
         ShimLog("  fluid[%d]: %d bursts already live -- this explosion is skipped", (int)(fl - g_fluids), fl->nB28);
-        return FALSE;
+        return 0;
     }
     Burst28* f = (Burst28*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Burst28));
-    if (!f) return FALSE;
+    if (!f) return 0;
     f->fidx = (int)(fl - g_fluids); f->bidx = (int)(++fl->burstSeq28);
+    ZeroMemory(&g_pc28, sizeof(g_pc28));
+    g_pc28.fl = fl; g_pc28.em = emIn; g_pc28.e0 = *emIn;
+    const DummyEmitter* em = &g_pc28.e0;
 
     const unsigned N = g_cfgCount;
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
+    g_pc28.nHits = nHits; g_pc28.floorZ = floorZ; g_pc28.floorMask = g_floorMask28;
+    memcpy(g_pc28.floorRays, g_floorRays, sizeof(g_pc28.floorRays));
 
     ChunkBlast(em->ox, em->oy, em->oz);                      /* v54: for the offset calibration */
     if (g_cfgTrace) ChunkDiagBlast(em->ox, em->oy, em->oz, fl->ownerScene);   /* v53b diagnostic (PhysXTrace=1) */
-    const int floorMaskUsed = g_floorMask28;
     const int stream = g_cfgStyle == 1;                      /* v58 */
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
-    const float spawnR = stream ? 0.3f : ballR;              /* v58: the emit point needs room, not a ball */
+    g_pc28.stream = stream; g_pc28.ballR = ballR;
+    g_pc28.spawnR = stream ? 0.3f : ballR;                   /* v58: the emit point needs room, not a ball */
     BuildCellOrder28();
     /* local frame: origin at the blast X,Y; local y=0 is the 2.8 ground plane,
      * a safety net F28_MAP_DOWN below the floor (mapped boxes are the real ground) */
@@ -2231,13 +2282,9 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     f->id28 = (unsigned*)Alloc28(N * 4); f->age28 = (float*)Alloc28(N * 4);
     f->maxLife28 = (float*)Alloc28(N * 4);
     f->gz28 = (float*)Alloc28(N * 4); f->gq28 = (float*)Alloc28(N * 8); f->gok28 = (BYTE*)Alloc28(N);
-    float* ipos = (float*)Alloc28(N * 12);
-    float* ivel = (float*)Alloc28(N * 12);
     if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 ||
-        !f->gz28 || !f->gq28 || !f->gok28 || !ipos || !ivel) {
-        if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
-        if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
-        Free28(f); HeapFree(GetProcessHeap(), 0, f); return FALSE;
+        !f->gz28 || !f->gq28 || !f->gok28) {
+        Free28(f); HeapFree(GetProcessHeap(), 0, f); ZeroMemory(&g_pc28, sizeof(g_pc28)); return 0;
     }
 
     /* the scene first: the up-front mapping puts its boxes straight into it */
@@ -2246,10 +2293,13 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     f->scene28 = GetScene28(sd, &sceneReused);              /* v48c: pooled scenes */
     if (!f->scene28) {
         ShimLog("  fluid[%d]: 2.8.3 scene creation FAILED", f->fidx);
-        HeapFree(GetProcessHeap(), 0, ipos); HeapFree(GetProcessHeap(), 0, ivel);
-        Free28(f); HeapFree(GetProcessHeap(), 0, f); return FALSE;
+        Free28(f); HeapFree(GetProcessHeap(), 0, f); ZeroMemory(&g_pc28, sizeof(g_pc28)); return 0;
     }
-    /* v47l: reuse a recent scan of this spot, else map the walls at the blast height now */
+    g_pc28.f = f;
+    float speed = em->speed * SPEED_SCALE * g_cfgThrow; if (speed <= 0.0f) speed = INITIAL_SPEED;
+    float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
+    g_pc28.speed = speed; g_pc28.life = life;
+    /* v47l: reuse a recent scan of this spot (walls and cells come with it), else scan */
     g_nSBox28 = 0; g_nWHit28 = 0; g_recSBox28 = 1;
     MapCache28* mc = CacheFind28(em->ox, em->oy, floorZ, em->oz);
     if (mc) {
@@ -2257,30 +2307,66 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
         CacheReplay28(f, mc);
         QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
         f->mSyncMs28 += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
-    } else {
-        MapBeginWalls28(f);
-    }
+        g_pc28.usedCache = 1;
+        Start28Push();
+        g_pc28.stage = 3;                                    /* straight to the spawn */
+    } else g_pc28.stage = 1;
+    return 2;
+}
 
-    /* Spawn the burst as a ball of particles at the fluid's rest spacing
-     * (spawning all on one point would make SPH pressure explode). */
-    float speed = em->speed * SPEED_SCALE * g_cfgThrow; if (speed <= 0.0f) speed = INITIAL_SPEED;
-    float life  = em->life * LIFETIME_SCALE; if (life <= 0.0f) life = PARTICLE_LIFETIME;
-    /* spawn just above the surface under the blast, and off any wall it touches */
-    float bcx = em->ox, bcy = em->oy;                        /* ball centre, world X,Y */
-    {
-        const float need = stream ? F28_STREAM_WALL : ballR + 0.35f;
-        for (int it = 0; it < 4; it++)
-            for (int w = 0; w < g_nWHit28; w++) {
-                const WallHit28* h = &g_whit28[w];
-                float sd = (bcx - h->px) * h->nx + (bcy - h->py) * h->ny;
-                if (sd < need && sd > -0.5f) { bcx += h->nx * (need - sd); bcy += h->ny * (need - sd); }
-            }
-        float pl = sqrtf((bcx - em->ox) * (bcx - em->ox) + (bcy - em->oy) * (bcy - em->oy));
-        if (pl > 1.2f) { bcx = em->ox + (bcx - em->ox) * 1.2f / pl; bcy = em->oy + (bcy - em->oy) * 1.2f / pl; }
+/* Stage 1: the walls at the blast height, then the spawn push away from them. */
+static int Start28Walls() {
+    MapBeginWalls28(g_pc28.f);
+    Start28Push();
+    g_pc28.stage = 2;
+    return 2;
+}
+
+/* Stage 2: the cells around the (pushed) spawn and the one under the blast, time-boxed;
+ * the rest of the area is mapped per frame once the burst runs (MapStep28). */
+static int Start28Cells(LARGE_INTEGER t0, LARGE_INTEGER fq) {
+    Burst28* f = g_pc28.f;
+    const float r = g_pc28.spawnR + F28_MAP_SYNC_PAD, bx = g_pc28.sx, bz = g_pc28.sz;
+    LARGE_INTEGER a, t; QueryPerformanceCounter(&a);
+    int did = 0;
+    while (g_pc28.cellI < g_nCells28) {
+        if (did) {
+            QueryPerformanceCounter(&t);
+            if ((t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart >= F28_START_MS) break;
+        }
+        int i = g_pc28.cellI++;
+        const Cell28* c = &g_cells28[i];
+        float ddx = c->dx - bx, ddz = c->dy - bz;
+        if ((c->dx == 0.0f && c->dy == 0.0f) || ddx * ddx + ddz * ddz <= (r + c->size * 0.5f) * (r + c->size * 0.5f)) {
+            f->mRays28 += MapCell28(f, c->dx, c->dy, c->size, i);
+            f->cellDone28[i] = 1; f->mSyncCells28++; did = 1;
+        }
     }
-    f->mPushX28 = bcx - em->ox; f->mPushY28 = bcy - em->oy;
-    const float sx = f->mPushX28, sz = f->mPushY28;          /* world X,Y -> local X,Z */
-    if (!mc) MapBeginCells28(f, sx, sz, spawnR + F28_MAP_SYNC_PAD);      /* only around the spawn ball now */
+    QueryPerformanceCounter(&t);
+    f->mSyncMs28 += (t.QuadPart - a.QuadPart) * 1000.0 / fq.QuadPart;
+    if (g_pc28.cellI >= g_nCells28) g_pc28.stage = 3;
+    return 2;
+}
+
+/* Stage 3: spawn the particles and create the fluid; the burst goes live. */
+static int Start28Spawn() {
+    Burst28* f = g_pc28.f; DummyFluid* fl = g_pc28.fl;
+    const DummyEmitter* em = &g_pc28.e0;
+    const unsigned N = g_cfgCount;
+    const float sp = 1.0f / F28_REST_PPM;
+    const int stream = g_pc28.stream;
+    const float ballR = g_pc28.ballR, spawnR = g_pc28.spawnR, speed = g_pc28.speed, life = g_pc28.life;
+    const float floorZ = g_pc28.floorZ, sx = g_pc28.sx, sz = g_pc28.sz, bcx = g_pc28.bcx, bcy = g_pc28.bcy;
+    const int nHits = g_pc28.nHits, floorMaskUsed = g_pc28.floorMask, mc = g_pc28.usedCache;
+    (void)spawnR;
+    float* ipos = (float*)Alloc28(N * 12);
+    float* ivel = (float*)Alloc28(N * 12);
+    if (!ipos || !ivel) {
+        if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
+        if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
+        Start28Abort("out of memory");
+        return 0;
+    }
     memcpy(f->whit28, g_whit28, sizeof(f->whit28)); f->nWhit28 = g_nWHit28;
     float cy = em->oz - f->o28z;
     float cyMin = (f->mSurf28 - f->o28z) + (stream ? 0.05f : ballR + sp);
@@ -2367,7 +2453,6 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
         f->maxLife28[i] = life * (0.6f + 0.8f * FastRand()) + LIFETIME_BONUS;
     }
 
-    g_recSBox28 = 0;
     DWORD nIn = k;
     BYTE fd[0x160]; ZeroMemory(fd, sizeof(fd));
     U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
@@ -2396,8 +2481,8 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
     HeapFree(GetProcessHeap(), 0, ivel);
     if (!f->scene28 || !f->fluid28) {
         ShimLog("  fluid[%d]: 2.8.3 %s creation FAILED", f->fidx, f->scene28 ? "fluid" : "scene");
-        Free28(f); HeapFree(GetProcessHeap(), 0, f);
-        return FALSE;
+        Start28Abort("no fluid");
+        return 0;
     }
     f->idBase = (unsigned)fl->nB28 * N;  /* placeholder, fixed below */
     {   /* lowest free ID block among the live bursts */
@@ -2407,6 +2492,8 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
         f->idBase = blk * N;
     }
     fl->b28[fl->nB28++] = f;
+    char g_pc28fr[128]; memcpy(g_pc28fr, g_pc28.floorRays, sizeof(g_pc28fr));
+    ZeroMemory(&g_pc28, sizeof(g_pc28));                     /* v59: the next blast may start */
     if (removed)
         ShimLog("  fluid[%d] burst %d: removed %u boxes overlapping the blast (columns=%u slopes=%u slabs=%u walls=%u)",
                 f->fidx, f->bidx, removed, removedK[0], removedK[1], removedK[2], removedK[3]);
@@ -2421,12 +2508,12 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
         ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, STREAM of %u particles at %.0f/s from the impact point "
                 "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
                 f->fidx, f->bidx, fl->nB28, N, f->emRate28, f->emPos28[1] - cy, em->ax, em->ay, em->az, em->randAngle * 57.29578f,
-                em->ox, em->oy, em->oz, floorZ, nHits, floorMaskUsed ? "ground-mask" : "all-slot", g_floorRays, speed);
+                em->ox, em->oy, em->oz, floorZ, nHits, floorMaskUsed ? "ground-mask" : "all-slot", g_pc28fr, speed);
     else
     ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, %u particles (%u spawn spots inside boxes skipped), "
             "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
             f->fidx, f->bidx, fl->nB28, k, skipped, em->ox, em->oy, em->oz, floorZ, nHits,
-            floorMaskUsed ? "ground-mask" : "all-slot", g_floorRays, speed);
+            floorMaskUsed ? "ground-mask" : "all-slot", g_pc28fr, speed);
     if (mc)
         ShimLog("  fluid[%d] burst %d: REUSED the scan of burst %d (%.2f m away): %d boxes replayed",
                 f->fidx, f->bidx, f->cacheFrom28, sqrtf(f->covX28 * f->covX28 + f->covY28 * f->covY28), f->mBoxes28);
@@ -2437,7 +2524,42 @@ static BOOL Create28(DummyFluid* fl, DummyEmitter* em) {
             f->fidx, f->bidx, f->mSyncMs28, f->mRays28, f->mSyncCells28, g_nCells28, f->mSurf28,
             f->mBoxes28, f->mPushX28, f->mPushY28, f->mNearest28 < 1e29f ? f->mNearest28 : -1.0f,
             nAim ? " (burst aimed away from walls)" : "", f->mNBands28, F28_MAP_RAYS_FRAME);
-    return TRUE;
+    return 1;
+}
+
+/* Start (or carry on starting) the burst of this emitter. 1 = live, 0 = failed or
+ * skipped, 2 = still starting (call again next frame). */
+static int Create28(DummyFluid* fl, DummyEmitter* em) {
+    fl->tried28 = 1;
+    if (!Init28()) return 0;
+    if (g_pc28.f && (g_pc28.fl != fl || g_pc28.em != em)) return 2;     /* another blast is starting */
+    if (g_pc28.f && em->inUse && memcmp(&g_pc28.e0.ox, &em->ox, 12))
+        Start28Abort("its emitter was reused");                         /* then start this one */
+    LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
+    double used = 0.0;
+    g_recSBox28 = g_pc28.f ? 1 : 0;
+    for (;;) {
+        const int st = g_pc28.f ? g_pc28.stage : 0;
+        int r = !g_pc28.f ? Start28Setup(fl, em) : st == 1 ? Start28Walls() : st == 2 ? Start28Cells(t0, fq) : Start28Spawn();
+        QueryPerformanceCounter(&t1);
+        const double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, d = ms - used; used = ms;
+        if (r == 0) { g_recSBox28 = 0; return 0; }
+        Burst28* f = r == 1 ? fl->b28[fl->nB28 - 1] : g_pc28.f;
+        f->stMs28[st] += d;
+        if (r == 1) {
+            g_recSBox28 = 0;
+            f->stFrames28++; if (used > f->stMax28) f->stMax28 = used;
+            ShimLog("  fluid[%d] burst %d: start spread over %d frame(s): setup %.1f ms, walls %.1f, cells %.1f, spawn %.1f "
+                    "(most in one frame %.1f ms)", f->fidx, f->bidx, f->stFrames28,
+                    f->stMs28[0], f->stMs28[1], f->stMs28[2], f->stMs28[3], f->stMax28);
+            return 1;
+        }
+        if (used >= F28_START_MS || (st == 2 && g_pc28.stage == 2)) {   /* this frame's share is used */
+            g_recSBox28 = 0;
+            f->stFrames28++; if (used > f->stMax28) f->stMax28 = used;
+            return 2;
+        }
+    }
 }
 
 /* Real ground Z under a landed particle (world X,Y), or the plane height if
@@ -2615,6 +2737,60 @@ static int OffAgree2(const float* a, const float* b) {
 static int BlastsApart(const float* a, const float* b) {
     float dx = a[0] - b[0], dy = a[1] - b[1]; return dx * dx + dy * dy >= 9.0f;
 }
+
+/* v59: offsets measured on earlier runs (PhysXShim.offsets next to graw.exe). At start the
+ * most recently used one is taken straight away -- provisionally -- so chunk collision
+ * works from the first blast. The first estimate that comes in confirms it, or switches to
+ * another remembered offset it matches (another map), or, matching none, drops it and the
+ * offset is measured again as before. */
+#define REM_OFF_MAX 16
+static struct { float o[3]; unsigned long seq; int hits; } g_remOff[REM_OFF_MAX];
+static int g_nRemOff = 0, g_offProv = 0;
+static unsigned long g_remSeq = 0;
+static char g_remPath[MAX_PATH] = "";
+static void SaveRemOffsets() {
+    if (!g_remPath[0]) return;
+    FILE* fp = fopen(g_remPath, "w");
+    if (!fp) { ShimLog("chunks: could not save %s", g_remPath); return; }
+    fputs("; PhysX fix for GRAW: physics-scene offsets measured on earlier runs\n"
+          "; (x y z, last use, times confirmed). Safe to delete: they are measured again.\n", fp);
+    for (int i = 0; i < g_nRemOff; i++)
+        fprintf(fp, "%.3f %.3f %.3f %lu %d\n", g_remOff[i].o[0], g_remOff[i].o[1], g_remOff[i].o[2], g_remOff[i].seq, g_remOff[i].hits);
+    fclose(fp);
+}
+static void RememberOffset(const float* o) {
+    int k = -1;
+    for (int i = 0; i < g_nRemOff && k < 0; i++) if (OffAgree2(g_remOff[i].o, o)) k = i;
+    if (k < 0) {
+        if (g_nRemOff < REM_OFF_MAX) k = g_nRemOff++;
+        else { k = 0; for (int i = 1; i < g_nRemOff; i++) if (g_remOff[i].seq < g_remOff[k].seq) k = i; }
+        g_remOff[k].hits = 0;
+    }
+    memcpy(g_remOff[k].o, o, 12); g_remOff[k].seq = ++g_remSeq; g_remOff[k].hits++;
+    SaveRemOffsets();
+}
+static void LoadRemOffsets(const char* exeDir) {
+    _snprintf(g_remPath, sizeof(g_remPath), "%sPhysXShim.offsets", exeDir); g_remPath[MAX_PATH - 1] = 0;
+    FILE* fp = fopen(g_remPath, "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp) && g_nRemOff < REM_OFF_MAX) {
+        if (line[0] == ';') continue;
+        float x, y, z; unsigned long q; int h;
+        if (sscanf(line, "%f %f %f %lu %d", &x, &y, &z, &q, &h) != 5) continue;
+        if (!(fabsf(x) < 1e5f && fabsf(y) < 1e5f && fabsf(z) < 1e5f)) continue;
+        g_remOff[g_nRemOff].o[0] = x; g_remOff[g_nRemOff].o[1] = y; g_remOff[g_nRemOff].o[2] = z;
+        g_remOff[g_nRemOff].seq = q; g_remOff[g_nRemOff].hits = h; g_nRemOff++;
+        if (q > g_remSeq) g_remSeq = q;
+    }
+    fclose(fp);
+    if (!g_nRemOff || !g_cfgChunks) return;
+    int b = 0;
+    for (int i = 1; i < g_nRemOff; i++) if (g_remOff[i].seq > g_remOff[b].seq) b = i;
+    memcpy(g_off, g_remOff[b].o, 12); g_offLocked = 1; g_offProv = 1;
+    ShimLog("chunks: %d remembered offset(s); using the last one, (%.2f, %.2f, %.2f) -- chunk collision ACTIVE from the "
+            "first blast, checked against the next ones", g_nRemOff, g_off[0], g_off[1], g_off[2]);
+}
 static void ChunkCalibrate() {
     const DWORD now = GetTickCount();
     const float sc = (g_chunkUnits & 1) ? 0.01f : 1.0f;    /* (metres, Z-up in practice) */
@@ -2635,9 +2811,31 @@ static void ChunkCalibrate() {
 
         if (g_offLocked) {                                                   /* v57: keep checking */
             if (OffAgree2(e, g_off)) {
-                if (g_nChal) ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) agrees with the current offset again -- %d challenger(s) dropped", e[0], e[1], e[2], g_nChal);
+                if (g_offProv) {                                             /* v59 */
+                    ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f) confirms the remembered offset (%.2f, %.2f, %.2f)",
+                            e[0], e[1], e[2], bw[0], bw[1], g_off[0], g_off[1], g_off[2]);
+                    g_offProv = 0; RememberOffset(g_off);
+                } else if (g_nChal) ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) agrees with the current offset again -- %d challenger(s) dropped", e[0], e[1], e[2], g_nChal);
                 g_nChal = 0; continue;
             }
+            {   /* v59: another map's remembered offset? */
+                int rm = -1;
+                for (int r = 0; r < g_nRemOff && rm < 0; r++)
+                    if (OffAgree2(e, g_remOff[r].o) && !OffAgree2(g_remOff[r].o, g_off)) rm = r;
+                if (rm >= 0) {
+                    memcpy(g_off, g_remOff[rm].o, 12);
+                    ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f) matches a remembered offset -- switched to (%.2f, %.2f, %.2f)",
+                            e[0], e[1], e[2], bw[0], bw[1], g_off[0], g_off[1], g_off[2]);
+                    g_offProv = 0; g_nChal = 0; RememberOffset(g_off);
+                    continue;
+                }
+            }
+            if (g_offProv) {                                                 /* v59: wrong map -- measure again */
+                ShimLog("chunks: offset estimate (%.2f, %.2f, %.2f) from blast at (%.1f, %.1f) doesn't fit the remembered offset (%.2f, %.2f, %.2f) "
+                        "or any other -- chunk collision paused, measuring this map's offset", e[0], e[1], e[2], bw[0], bw[1], g_off[0], g_off[1], g_off[2]);
+                g_offLocked = 0; g_offProv = 0; g_nChal = 0; g_offN = 0;
+                g_off[0] = g_off[1] = g_off[2] = 0.0f;
+            } else {
             if (g_nChal == 4) { memmove(g_chal[0], g_chal[1], 3 * sizeof(g_chal[0])); memmove(g_chalBl[0], g_chalBl[1], 3 * sizeof(g_chalBl[0])); g_nChal = 3; }
             memcpy(g_chal[g_nChal], e, 12); g_chalBl[g_nChal][0] = bw[0]; g_chalBl[g_nChal][1] = bw[1]; g_nChal++;
             int m = -1;
@@ -2648,9 +2846,10 @@ static void ChunkCalibrate() {
             if (m >= 0) {
                 for (int c = 0; c < 3; c++) g_off[c] = 0.5f * (g_chal[m][c] + e[c]);
                 ShimLog("chunks: physics scenes' offset CHANGED to (%.2f, %.2f, %.2f) -- two blasts agree", g_off[0], g_off[1], g_off[2]);
-                g_nChal = 0;
+                g_nChal = 0; RememberOffset(g_off);
             }
             continue;
+            }
         }
 
         if (g_offN == 16) { memmove(g_offEst[0], g_offEst[1], 15 * sizeof(g_offEst[0])); memmove(g_offBl[0], g_offBl[1], 15 * sizeof(g_offBl[0])); g_offN = 15; }
@@ -2670,6 +2869,7 @@ static void ChunkCalibrate() {
         if (agree >= 2 && apart) {
             ShimLog("chunks: physics scenes are offset from the world by (%.2f, %.2f, %.2f) -- chunk collision ACTIVE", mo[0], mo[1], mo[2]);
             memcpy(g_off, mo, 12); g_offLocked = 1; g_nChal = 0;
+            RememberOffset(g_off);                                           /* v59: for next time */
         }
     }
 }
@@ -3039,7 +3239,14 @@ static int ChunkCandCmp(const void* a, const void* b) {
 }
 static void ChunkSync28(Burst28* f) {
     if (!g_cfgChunks || g_chunkState <= 0 || !f->scene28) return;
-    if (!g_offLocked) return;                      /* v54: offset not measured yet */
+    if (!g_offLocked) {                            /* v54: offset not measured yet */
+        if (f->nChunk28) {                         /* v59: a remembered offset was dropped -- its twins are misplaced */
+            __try { for (int k = 0; k < f->nChunk28; k++) if (f->chunk28[k].twin) ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, f->chunk28[k].twin); }
+            __except(EXCEPTION_EXECUTE_HANDLER) {}
+            f->nChunk28 = 0;
+        }
+        return;
+    }
     const DWORD tick = (DWORD)f->frames28 + 1;
     static ChunkCand28 cand[F28_CHUNK_MAX]; static BYTE has[F28_CHUNK_MAX];
     int nc = 0;
@@ -3255,6 +3462,7 @@ static void ReleaseFluidState(DummyFluid* f) {
     EnterCriticalSection(&g_fluidLock);
 #if ENABLE_PHYSX28_FLUID
     if (g28State > 0) Collect28All();      /* v50: releasing a scene is SDK-level */
+    if (g_pc28.f && g_pc28.fl == f) Start28Abort("its fluid was released");   /* v59 */
 #endif
     if (f->inUse) {
         for (int i = 0; i < f->nB28; i++) { Free28(f->b28[i]); HeapFree(GetProcessHeap(), 0, f->b28[i]); }
@@ -3310,6 +3518,9 @@ static void TickFluid(DummyFluid* f, float dt) {
      * only once particles actually spawn. */
     unsigned aliveNow = 0;
     for (unsigned i = 0; i < f->nParts; i++) if (f->parts[i].alive) aliveNow++;
+#if ENABLE_PHYSX28_FLUID
+    if (g_pc28.f && g_pc28.fl == f && !g_pc28.em->inUse) Create28(f, g_pc28.em);   /* v59: emitter gone -- finish starting anyway */
+#endif
     for (int e = 0; e < MAX_EMITTERS_PER_FLUID; e++) {
         DummyEmitter* em = &f->emitters[e];
         if (!em->inUse || em->emitted) continue;
@@ -3317,8 +3528,9 @@ static void TickFluid(DummyFluid* f, float dt) {
         /* v45: try a REAL 2.8.3 fluid first; fall back to the v44 sim below */
         /* v47j: every emitter (rapid rockets reuse the live fluid) gets its own burst */
         if (f->use28 || !f->tried28) {
-            BOOL ok = Create28(f, em);
-            if (ok) f->use28 = 1;
+            int ok = Create28(f, em);
+            if (ok) f->use28 = 1;                       /* v59: 2 = still starting over the next frames */
+            if (ok == 2) continue;
             if (f->use28) { em->emitted = 1; continue; }
         }
 #endif
@@ -4307,11 +4519,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v58 for GRAW (2.8.3 debris in the background, collides with the game's nearest chunks, optional stream style, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v59 for GRAW (2.8.3 debris in the background, start spread over frames, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
         LoadConfig(exeDir);
+        LoadRemOffsets(exeDir);                                                    /* v59 */
         g_shimMod = hModule;                                                       /* v51 */
         if (g_cfgProfile) { HANDLE h = CreateThread(NULL, 0, ProfThread, NULL, 0, NULL); if (h) CloseHandle(h); ShimLog("diagnostics: profiler ON"); }
         if (g_cfgTrace)   { HANDLE h = CreateThread(NULL, 0, TraceThread, NULL, 0, NULL); if (h) CloseHandle(h); ShimLog("diagnostics: PhysX call trace ON"); }
