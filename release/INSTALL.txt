@@ -32,7 +32,7 @@ Windows may ask for administrator permission to copy into Program Files.
 
 UNINSTALL
 ---------
-* Delete PhysXLoader.dll, PhysXShim.ini and PhysXShim.offsets, and rename
+* Delete PhysXLoader.dll and PhysXShim.ini, and rename
   PhysXLoader.dll.original back to PhysXLoader.dll.
 * If you ran step 4, copy graw.exe.bak over graw.exe.
 
@@ -53,10 +53,8 @@ look for:
 * "PhysX 2.8.3 loaded ... real CPU fluids ON" (after the first
   explosion) means the debris engine loaded. Without PhysX 2.8.3 the fix
   falls back to simpler built-in debris.
-* "chunk collision ACTIVE" appears after the first two or three
-  explosions on a new map. The fix then remembers it in PhysXShim.offsets,
-  and on later games collision works from the first explosion ("remembered
-  offset" in the log).
+* "chunk collision ACTIVE" appears with the first explosion in each area
+  of a map.
 * "memory:" lines show how much address space is left.
 
 Source and details: https://github.com/MarkPremier/GRAW-PhysX-Fix

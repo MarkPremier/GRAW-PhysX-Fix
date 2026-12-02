@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v62** (the latest release is v57).
+Current version: **v63** (the latest release is v57).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -201,13 +201,10 @@ fallback) are at the top of `PhysXLoader.cpp`.
   changes when two blasts from different spots agree on a new one. On the
   test map it measured (159.8, −367.8, 0) and held for every blast. Scripts are in
   `tools/physx233-re/`.
-- **Remembered offsets (v59).** Each measured offset is saved to
-  `PhysXShim.offsets` in the game folder. At start the most recently used one
-  is taken straight away, so chunk collision works from the first blast (log:
-  `remembered offset(s)`). The next estimate confirms it, switches to another
-  remembered offset it matches (a different map), or, matching none, drops it,
-  releases the chunk copies made with it and measures the offset as before.
-  Deleting the file only means measuring again.
+- **Remembered offsets (v59–v62, retired in v63).** Offsets were saved to
+  `PhysXShim.offsets` and reused at start. Since a set's offset depends on
+  where it was built (below), that only ever helped at the starting spot;
+  v63 no longer reads or writes the file, which can be deleted.
 - **The offset moves with the chunk scenes (v61).** It isn't fixed per map:
   GRAW builds its chunk scenes as a set (two or three `createScene` calls
   within a few ms) at the start and again when the fighting moves to another
@@ -225,6 +222,14 @@ fallback) are at the top of `PhysXLoader.cpp`.
   or replaces it if it's more than 2 m off. Agreeing estimates are averaged
   (up to 8) instead of ignored, so the offset settles rather than jumping
   between readings 1–2 m apart.
+- **An offset per set (v63).** Two sets can be alive at once (v62 test: one
+  near x≈132 and one near x≈143, with a blast's chunks in either), so one
+  shared offset flipped between them. Now each set has its own: taken from
+  its triggering blast, then refined by the estimates whose new actors
+  appeared in that set's scenes (agreeing ones averaged, a seed-only offset
+  replaced, otherwise two agreeing challengers from different spots).
+  Each captured chunk carries its scene's offset. Scenes in no set (one per
+  debris effect) use the most recently updated set's offset.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
   cores and the CUDA runtime all load into that space. Setting the flag (bit
