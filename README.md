@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v61** (the latest release is v57).
+Current version: **v62** (the latest release is v57).
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -216,8 +216,15 @@ fallback) are at the top of `PhysXLoader.cpp`.
   So the remembered offset only helps at the starting spot. Since v61 a new
   set is noticed, and the first estimate from that set's own scenes (20 or
   more new actors) sets the offset straight away, instead of two agreeing
-  estimates from different spots. Collision in a new area starts from the
-  second blast there.
+  estimates from different spots.
+- **Offset from the triggering blast (v62).** Each set turned out to sit
+  where the blast that made the game build it went off, within about 1 m
+  (the spread of the estimates themselves) and at z 0. So the offset is now
+  taken from that blast the moment the set appears, and collision works from
+  the first grenade in every area. The set's first estimate then averages in,
+  or replaces it if it's more than 2 m off. Agreeing estimates are averaged
+  (up to 8) instead of ignored, so the offset settles rather than jumping
+  between readings 1–2 m apart.
 - **4 GB patch.** `graw.exe` is 32-bit and limited to 2 GB of address space
   unless its large-address-aware flag is set. The 2.3.3 and 2.8.3 PhysX
   cores and the CUDA runtime all load into that space. Setting the flag (bit
