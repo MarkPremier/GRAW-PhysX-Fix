@@ -2493,6 +2493,7 @@ static int Start28Spawn() {
     }
     fl->b28[fl->nB28++] = f;
     char g_pc28fr[128]; memcpy(g_pc28fr, g_pc28.floorRays, sizeof(g_pc28fr));
+    DummyEmitter emLog = g_pc28.e0; em = &emLog;             /* the logs below outlive g_pc28 */
     ZeroMemory(&g_pc28, sizeof(g_pc28));                     /* v59: the next blast may start */
     if (removed)
         ShimLog("  fluid[%d] burst %d: removed %u boxes overlapping the blast (columns=%u slopes=%u slabs=%u walls=%u)",
