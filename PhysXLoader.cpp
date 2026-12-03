@@ -358,7 +358,7 @@ typedef struct Burst28 {
     int         mNBands28;
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
-    float       lvl28[16];              /* v67: ground heights used so far (flat snap) */
+    float       lvl28[64];              /* v67: ground heights used so far (flat snap; v68: 64, + slope corners) */
     int         nLvl28, mSnap28;
     int         mLow28, mHigh28;        /* v48g: missed cells recovered by the low / high retry */
     float       rayBot28;               /* v48h: downward rays end here (the plane is o28z) */
@@ -1532,6 +1532,18 @@ static int AddConvex28(Burst28* f, const float top[12], float thick, const float
     return 1;
 }
 
+/* v67/v68: a ground height snapped onto the levels this burst already uses (within
+ * F28_FLAT_SNAP), else added as a new level. Flat column tops AND slope-piece corners go
+ * through it, so a kerb ramp's foot meets the road boxes beside it exactly (v67 left a
+ * lip of up to 4 cm there: debris sliding down piled up in a line at the kerb base). */
+static float SnapLevel28(Burst28* f, float z) {
+    int best = -1; float bd = F28_FLAT_SNAP;
+    for (int i = 0; i < f->nLvl28; i++) { float d = fabsf(z - f->lvl28[i]); if (d <= bd) { bd = d; best = i; } }
+    if (best >= 0) { if (z != f->lvl28[best]) f->mSnap28++; return f->lvl28[best]; }
+    if (f->nLvl28 < 64) f->lvl28[f->nLvl28++] = z;
+    return z;
+}
+
 /* v50: surface height at a cell corner (world X,Y), near `pred` (the cell's own
  * plane there). Neighbouring cells share corners, so their pieces meet without steps.
  * Returns rays used. */
@@ -1542,6 +1554,7 @@ static int SlopeCorner28(Burst28* f, float wx, float wy, float pred, float* z) {
     float p[3], n[3];
     *z = pred;
     if (GrawRaySeg(wx, wy, pred + 0.5f, wx, wy, pred - 0.5f, p, n) && n[2] > 0.3f && fabsf(p[2] - pred) < 0.35f) *z = p[2];
+    *z = SnapLevel28(f, *z);                                                       /* v68 */
     if (f->nCorner28 < 256) {
         f->corner28[f->nCorner28][0] = wx; f->corner28[f->nCorner28][1] = wy; f->corner28[f->nCorner28][2] = *z;
         f->nCorner28++;
@@ -1722,12 +1735,7 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             f->mSlopes28++;
         }
     }
-    if (colTop == gz) {   /* v67: a flat top (not under a slope piece): snap to a level */
-        int best = -1; float bd = F28_FLAT_SNAP;
-        for (int i = 0; i < f->nLvl28; i++) { float d = fabsf(colTop - f->lvl28[i]); if (d <= bd) { bd = d; best = i; } }
-        if (best >= 0) { if (colTop != f->lvl28[best]) f->mSnap28++; colTop = f->lvl28[best]; }
-        else if (f->nLvl28 < 16) f->lvl28[f->nLvl28++] = colTop;
-    }
+    if (colTop == gz) colTop = SnapLevel28(f, colTop);   /* v67: a flat top (not under a slope piece) */
     float topL = colTop - f->o28z;
     g_raised28 = colTop > f->mFloor28 + F28_OBJ_MIN;       /* v48i: kinematic (slides) */
     if (topL > 0.03f) {
@@ -1968,7 +1976,7 @@ static void MapStep28(Burst28* f, int budget) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
                 "%d cells (%d objects scanned finer; first ray missed: %d found the street lower down, %d filled at floor height%s): "
-                "%d columns (%d heights snapped onto %d levels), %d slopes (%d cooked convex, %d of them on roofs; %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
+                "%d columns (%d heights snapped onto %d levels, corners included), %d slopes (%d cooked convex, %d of them on roofs; %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
                 f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSnap28, f->nLvl28, f->mSlopes28,
                 f->mCvx28, f->mRoofCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
@@ -4620,7 +4628,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v67 for GRAW (debris flows out like on the AGEIA card: no particle interaction, flat ground snapped, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v68 for GRAW (debris flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
