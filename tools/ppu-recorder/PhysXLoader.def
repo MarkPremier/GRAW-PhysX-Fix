@@ -1,0 +1,14 @@
+LIBRARY PhysXLoader
+EXPORTS
+    NxCreatePhysicsSDK
+    NxGetFoundationSDK
+    NxGetPhysicsSDK
+    NxGetPhysicsSDKAllocator
+    NxGetUtilLib
+    NxReleasePhysicsSDK
+    NpCreatePhysicsSDK
+    NpGetFoundationSDK
+    NpGetPhysicsSDK
+    NpGetPhysicsSDKAllocator
+    NpGetUtilLib
+    NpReleasePhysicsSDK

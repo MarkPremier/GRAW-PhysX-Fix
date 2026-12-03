@@ -1,0 +1,68 @@
+# GRAW PhysX recorder
+
+A pass-through `PhysXLoader.dll` that records what GRAW's physics did, frame by
+frame, and changes nothing. On a PC with a real AGEIA PhysX card it captures the
+original debris exactly as the card simulated it:
+
+- every debris particle's position, velocity and life on every frame;
+- the fluid and emitter settings the game passed (count, speed, rate, angle,
+  damping, stickiness and so on);
+- the game's flying chunks (only the ones that move) for 12 s after each blast;
+- the level geometry and chunk shapes the game put into the PhysX scenes.
+
+The same recorder in front of the GRAW PhysX fix records the fix, so the two can
+be compared number for number with `analyze.py`.
+
+## Build
+
+Run `build.bat` (Visual Studio with the x86 tools). The result is
+`out\PhysXLoader.dll`.
+
+## Recording on a PC with an AGEIA PhysX card
+
+1. You need Windows Vista or 7 (this build won't load on XP) and an AGEIA PhysX
+   card that shows up in the PhysX control panel. You also need a PhysX System
+   Software version that still supports the card. Version 9.09.0428 is reported
+   to be the last one that does.
+2. Check that GRAW uses the card. The effects should show in-game, and
+   `context.xml` should say `novodex="hardware"`.
+3. In the folder with `graw.exe`, rename the game's `PhysXLoader.dll` to
+   `PhysXLoader.dll.original`.
+4. Copy the recorder's `PhysXLoader.dll` into that folder.
+5. Play and throw grenades or fire the launcher:
+   - on open ground;
+   - next to a wall;
+   - on a slope or kerb;
+   - into the same places as reference videos, for example the truck and the
+     striped plaza in the first mission.
+
+   Quit the game normally.
+6. Next to `graw.exe` you'll find `PhysXRecord-<date>-<time>.bin` and `.log`. They
+   are a few MB per blast.
+7. To undo, delete the recorder's DLL and rename `PhysXLoader.dll.original` back.
+
+## Recording the fix
+
+Rename the fix's `PhysXLoader.dll` to `PhysXLoader.real.dll`, then copy the
+recorder in as `PhysXLoader.dll`. The recorder loads `PhysXLoader.real.dll` first
+and falls back to `PhysXLoader.dll.original`.
+
+## Reading a recording
+
+    python analyze.py PhysXRecord-....bin
+    python analyze.py PhysXRecord-....bin --csv out_dir --step 0.1 --until 7 --raw
+
+The output has these parts:
+
+- **Per fluid:** the description the game passed, with each non-zero field and its
+  offset.
+- **Per emitter:** its position, axis, speed, rate, maximum count, angle and life.
+- **A timeline from the blast, in 0.25 s steps:**
+  - how far out the particles are (median, 90th percentile, max);
+  - how high they are;
+  - how fast they move;
+  - the share at rest, sliding on the ground, and in the air.
+
+`--csv` writes every particle and every moving chunk to CSV for plotting.
+
+Units are the fluid's own frame: metres, Z up.
