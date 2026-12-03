@@ -2,7 +2,7 @@
 // sideways from a small ball 0.6 m above flat ground made of static boxes (one big slab,
 // or a grid of 0.5 m columns like the fix's scan), then timed: how far they get, how
 // fast they still are, and how high they bounce after first touching the ground.
-// Usage: probe17 method(1 SPH, 2 none) damping restitution friction grid(0/1) restPPM speed
+// Usage: probe17 method(1 SPH, 2 none) damping restitution friction grid(0/1) restPPM speed jitter(1 = 0.5..1.5x)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
     int method = argc > 1 ? atoi(argv[1]) : 1; float damp = argc > 2 ? (float)atof(argv[2]) : 0.6f;
     float rest = argc > 3 ? (float)atof(argv[3]) : 0.3f, fric = argc > 4 ? (float)atof(argv[4]) : 0.02f;
     int grid = argc > 5 ? atoi(argv[5]) : 1; float ppm = argc > 6 ? (float)atof(argv[6]) : 20.f;
-    float speed = argc > 7 ? (float)atof(argv[7]) : 6.f;
+    float speed = argc > 7 ? (float)atof(argv[7]) : 6.f, jit = argc > 8 ? (float)atof(argv[8]) : 1.0f;   // speed x (1-jit/2 .. 1+jit/2)
     LoadLibraryA("C:/Program Files (x86)/NVIDIA Corporation/PhysX/Common/cudart32_65.dll");
     HMODULE h = LoadLibraryA("C:/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/v2.8.3/PhysXCore.dll");
     Stream st; uint32_t sdkd[16] = { 0x10000, 256, 2048, 0, 1 }, err = 0;
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
         float x, y, z; do { x = rand() / (float)RAND_MAX * 2 - 1; y = rand() / (float)RAND_MAX * 2 - 1; z = rand() / (float)RAND_MAX * 2 - 1; } while (x*x+y*y+z*z > 1);
         ip[i*3] = x * 0.35f; ip[i*3+1] = 0.6f + y * 0.35f; ip[i*3+2] = z * 0.35f;
         float dx = x * 1.8f, dz = z * 1.8f, dy = 0.6f + 0.9f * (0.5f + 0.5f * y), l = sqrtf(dx*dx + dy*dy + dz*dz) + 1e-4f;
-        float s = speed * (0.5f + rand() / (float)RAND_MAX);
+        float s = speed * (1.0f - jit * 0.5f + jit * rand() / (float)RAND_MAX);
         iv[i*3] = dx / l * s; iv[i*3+1] = dy / l * s; iv[i*3+2] = dz / l * s;
     }
     nIn = N;
