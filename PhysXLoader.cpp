@@ -92,7 +92,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define LIFETIME_BONUS      0.0f    /* extra seconds added to every particle's life (v39: none) */
 #define WORLD_GRAVITY       9.8f    /* m/s^2 along -Z (world is Z-up) */
 #define HORIZONTAL_SPREAD   1.8f
-#define BURST_COUNT         1500    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
+#define BURST_COUNT         1800    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
 
 /* Per-particle world COLLISION (bounce/cascade down stairs & ledges).
  * Each moving particle sweeps an engine raycast along its path per frame;
@@ -144,6 +144,8 @@ static int      g_cfgColorMode = DIAG_TINT_RED ? 2 : 0; /* Color: 0 game, 1 fixe
 static DWORD    g_cfgColorRGB  = COLOR_OVERRIDE_RGB;
 static float    g_cfgGroundStick = -1.0f;            /* GroundStickiness (-1 = compiled F28_FRICTION) */
 static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = compiled F28_SLOPE_ADHESION) */
+static float    g_cfgBounce      = -1.0f;            /* v64 Bounce  (-1 = compiled F28_RESTITUTION) */
+static float    g_cfgDamping     = -1.0f;            /* v64 Damping (-1 = compiled F28_DAMPING) */
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
@@ -162,9 +164,15 @@ static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (defau
 #define F28_MOTION_LIMIT     7.0f    /* x spacing per step -> ~21 m/s speed cap     */
 #define F28_STIFFNESS        20.0f
 #define F28_VISCOSITY        6.0f
-#define F28_RESTITUTION      0.05f   /* bounce off the ground plane (0.3 re-bounced 90/500
-                                      * particles >15 cm; <=0.1 re-bounces none, same spread) */
-#define F28_FRICTION         0.9f    /* ground friction (0.9 stops slide ~11 m)     */
+/* v64: the game's own debris settings (GrenadeExplo_physx / GrenadeLauncherExplo_physx
+ * <fluid_properties> in patch.bundle) -- what the AGEIA card was told to simulate:
+ * damping 0.6, static restitution 0.3 / adhesion 0.02, dynamic 0.1 / 0.1, 1800 per
+ * emitter. Low adhesion + damping = debris slides out across the ground and slows.
+ * v63 look: GroundStickiness=0.9 Bounce=0.05 Damping=0. */
+#define F28_RESTITUTION      0.30f   /* static_collision_restitution (v63: 0.05)    */
+#define F28_FRICTION         0.02f   /* static_collision_adhesion (v63: 0.9)        */
+#define F28_DAMPING          0.60f   /* damping, per second (v63: 0)                */
+#define F28_DYN_RESTITUTION  0.10f   /* dynamic_collision_restitution               */
 #define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
 /* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
  * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
@@ -2496,10 +2504,11 @@ static int Start28Spawn() {
     U28(fd, 0x40) = N; F28(fd, 0x48) = F28_REST_PPM; F28(fd, 0x4C) = 1000.0f; F28(fd, 0x50) = 1.2f;
     F28(fd, 0x54) = F28_MOTION_LIMIT; F28(fd, 0x58) = 0.12f; U28(fd, 0x5C) = 16;
     F28(fd, 0x60) = F28_STIFFNESS; F28(fd, 0x64) = F28_VISCOSITY;
+    F28(fd, 0x6C) = g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING;   /* v64: damping (game: 0.6) */
     F28(fd, 0x84) = 1.0f;                                                 /* projection plane normal +Y */
-    F28(fd, 0x90) = F28_RESTITUTION;                                      /* static shapes  */
+    F28(fd, 0x90) = g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION; /* static shapes  */
     F28(fd, 0x94) = g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION;
-    F28(fd, 0xA0) = F28_RESTITUTION;                                      /* dynamic = kinematic pieces */
+    F28(fd, 0xA0) = F28_DYN_RESTITUTION;                                  /* dynamic = kinematic pieces */
     F28(fd, 0xA4) = g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION;
     F28(fd, 0xB0) = 0.2f; U28(fd, 0xB4) = stream ? 2 : F28_SIM_METHOD; U28(fd, 0xB8) = 3;   /* v58: stream = no particle interaction */
     U28(fd, 0xD4) = (DWORD)&f->n28; U28(fd, 0xD8) = (DWORD)f->pos28;      /* particlesWriteData */
@@ -4490,7 +4499,7 @@ static const char* k_iniTemplate =
     "; Changes take effect the next time the game starts.\n"
     "[Debris]\n"
     "; particles per explosion (100-3000). More = denser but costs more CPU.\n"
-    "DebrisCount=1500\n"
+    "DebrisCount=1800\n"
     "; sprite size, 1.0 = the game's own 9 cm flecks\n"
     "SizeScale=1.0\n"
     "; launch speed multiplier, 1.0 = the game's own speed (~6 m/s)\n"
@@ -4498,8 +4507,14 @@ static const char* k_iniTemplate =
     "; game = the effect's own colour (grey darkening to near-black), red = test tint,\n"
     "; or a fixed colour as RRGGBB hex, e.g. 201810 for blackish brown\n"
     "Color=game\n"
-    "; how much debris sticks where it lands on flat ground (0-1); lower slides further\n"
-    "GroundStickiness=0.9\n"
+    "; how much debris sticks where it lands on flat ground (0-1); lower slides further.\n"
+    "; 0.02 = the game's own value (debris slides out across the ground), 0.9 = v63 look\n"
+    "GroundStickiness=0.02\n"
+    "; how much debris bounces (0-1); 0.3 = the game's own value, 0.05 = v63 look\n"
+    "Bounce=0.3\n"
+    "; how quickly debris slows down in the air and while sliding (0-5, per second);\n"
+    "; 0.6 = the game's own value, 0 = v63 look\n"
+    "Damping=0.6\n"
     "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
     "SlideStickiness=0.1\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
@@ -4538,18 +4553,24 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgGroundStick = x; }
     GetPrivateProfileStringA("Debris", "SlideStickiness", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgSlideStick = x; }
+    GetPrivateProfileStringA("Debris", "Bounce", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgBounce = x; }
+    GetPrivateProfileStringA("Debris", "Damping", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 5.0f) g_cfgDamping = x; }
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
     GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
     if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "ChunkCollision=%d Style=%s Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f ChunkCollision=%d Style=%s Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
-            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION, g_cfgChunks,
+            g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION,
+            g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
+            g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgChunks,
             g_cfgStyle ? "stream" : "ball", g_cfgProfile, g_cfgTrace);
 }
 
@@ -4569,7 +4590,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v63 for GRAW (2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v64 for GRAW (the game's own slide/bounce/damping, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
