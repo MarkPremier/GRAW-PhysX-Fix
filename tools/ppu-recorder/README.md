@@ -95,3 +95,10 @@ Units are the fluid's own frame: metres, Z up.
   searches ±4 m).
 - **../levelmesh-test:** runs the shim's own geometry code (`LevelMesh.h`) on an
   exported scene.
+
+## Static shapes (v70)
+
+`census.py REC [SCENEHEX OFFX OFFY ...]` counts each scene's actors by shape kind
+(static / dynamic) and lists the static non-mesh shapes near each emitter. On the
+2026-12-04 map the cars, posts and street furniture are static boxes, capsules,
+spheres and convexes of the chunk scenes (not triangles); v70 copies them.

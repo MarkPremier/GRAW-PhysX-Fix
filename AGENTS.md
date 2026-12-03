@@ -373,20 +373,57 @@ The plan approved by the owner has four steps:
   `level triangles: N cells ... (no box)`.
 - `LevelMesh=0` in the ini switches it off.
 
+### v69 test (2026-12-04, recording `PhysXRecord-20261204-104319`)
+
+- Owner: "looks good", but small debris went **through cars**.
+- Log: every burst after the first used the triangles; fits 8–21 mm; the world's
+  5 m grid at about (5.0, 5.0) ≡ (0, 0); 168–430 prisms per burst, 11–35 ms
+  spread over 7–20 frames; max 2.3–3.3 ms in one start-up frame.
+- Cause (`tools/ppu-recorder/census.py` + a check of the triangles):
+  - the triangles under both cars are flat road (highest point 0.00 m);
+  - the car bodies are static **boxes** in the same chunk scenes, e.g. the burnt
+    car at (147.3, −376.6) is a box with half sizes 1.22 × 1.51 × 1.29 m turned
+    about 80°, and another is 1.2 × 3.1 × 0.92 m;
+  - lamp posts are 0.17 m capsules 8.85 m long; there are also small boxes, spheres
+    and convexes (street furniture).
+  - v69 left all of these to the ray map's 0.5–2 m columns, so debris slid through
+    the parts of a car the cell rays missed.
+  - Cars are not dynamic actors (no large dynamic shapes in the recording).
+
+### How v70 adds them
+
+- `LvlHarvest` also copies each static box / sphere / capsule / convex shape
+  (collision on) in a scene that has triangles: actor pose × shape pose, sizes, convex
+  points already posed, bounds (`LvlShape28`, `LvlShapeBounds`). Up to 1024 per
+  scene; convexes up to 256 points.
+- `MeshBegin28` takes those within 15 m of the blast, moved by the same offset as the
+  triangles.
+- `MeshShapes28` (first `MeshStep28` call, before the spawn) adds them as STATIC
+  actors: the rotation becomes P R Pᵀ (P swaps Y and Z), box half sizes swap the
+  same way, a capsule's axis is turned from column Z back to column Y (as in
+  `ChunkTwin28`), and a convex is re-cooked from its points. A shape whose top is at
+  or below the floor + 5 cm gets no spawn-check box (like flat prisms).
+- `MeshCellCovered28` / `MeshCoversWall28`: a ray hit within 10 cm of a copied shape
+  (`LvlShapeHas`; a convex is judged by its bounds) needs no v68 box. Such cells get
+  `cellHas28 = 3`, so they are never rechecked and never used as ground samples
+  for the offset fit.
+- New log text: the harvest line lists "N other static shapes (box, sphere, capsule,
+  convex)"; the burst line "+ N static shapes"; the map line "M of them on a copied
+  car/post/box shape" and "(K bands on copied shapes)"; the done line "N static
+  shapes".
+
 ### Next
 
-- The owner tests v69. Read `PhysXShim.log`:
-  - fits used, and the grid phase (should be ≈ 2.5, 2.5 on the 2026-12-04 map);
-  - prisms per burst and their ms;
-  - cells covered vs boxed, and start-up frames.
-- If the fit never pins (flat areas), consider casting extra rays across the kerb edges
-  the triangles predict near the blast.
+- The owner tests v70 near cars and posts. Check in the log that the shapes are added,
+  that none fail, and how many cells and walls they cover.
+- Anything the debris still passes through is either not in the game's PhysX at all
+  (check with `census.py` and the triangles) or a convex judged by its bounds.
 - Possible follow-ups:
   - cache cooked prisms across bursts (they are SDK-level);
   - cook on a worker thread (cooking isn't SDK-level; lock it against the game
     thread's slope cooking);
-  - copy the chunk scenes' static boxes, capsules and convexes too (props: 95 boxes,
-    36 capsules, 26 convexes over 3 scenes).
+  - if the fit never pins (flat areas), cast extra rays across the kerb edges the
+    triangles predict near the blast.
 
 ## Code map (`PhysXLoader.cpp`, ~4.5k lines)
 
@@ -395,7 +432,7 @@ The plan approved by the owner has four steps:
 | 2.8.3 loading | `Init28`, `Scene28Desc`, `Mem28Stream`, `g28Cook`, `DrainMeshes28` |
 | Burst start, staged across frames | `Start28Setup` → `Start28Walls` / `Start28Replay` → `Start28Cells` → `Start28Spawn`; `Create28` |
 | Ground map | `MapCellOne28` (columns, split cells), `ConvexSlope28`, `SlopeCorner28`, `SnapLevel28`, `AddBox28`, `AddConvex28`, `MapWallDir28`, `MapStep28` (per frame), `RecheckStep28`, `CacheStore28` / `CacheFind28` / `CacheReplay*` |
-| Level triangles (v69) | `LvlHarvest`, `LvlOffset`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
+| Level triangles (v69) and static shapes (v70) | `LvlHarvest`, `LvlOffset`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshOnShape28` / `LvlShapeHas`, `MeshShapes28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
 | Chunks | `ChunkCapture233` (per game scene after its fetch), `ChunkSnapshot28`, `ChunkSync28`, `ChunkTwin28`, `ChunkConvex28`, offset sets (`OffSet28`, `SceneOffset`, `ChunkSeed`, `ChunkCalibrate`) |
 | Per frame | `TickBurst28`, `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
 | Hooks | `Hook_CreateFluid`, `Hook_CreateEmitter`, `Hook_SetParticlesWriteData`, `Hook_ReleaseEmitter`, `Hook_ReleaseFluid`; the version banner is near `ShimLog("=== PhysX Shim v..` |

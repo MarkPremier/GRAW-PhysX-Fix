@@ -424,6 +424,9 @@ typedef struct Burst28 {
     int         mNPoly28, mPolyCur28, mPrisms28, mPrismFail28, mPrismFrames28, mPrismDone28;
     double      mPrismMs28, mMeshSetupMs28;
     int         mMeshCells28, mMeshMiss28, mMeshWalls28, mMeshWallMiss28;
+    /* v70: the scene's static boxes, spheres, capsules and convexes (cars, posts, kerb stones) */
+    struct LvlShape28* mShp28; int mNShp28; float* mShpV28;   /* world, Z-up; convex points pooled */
+    int         mShpAdded28, mShpFail28, mShpCells28, mShpWalls28, mShpCount28[6];
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -1208,6 +1211,7 @@ static void Free28(Burst28* f) {
     free(f->mTri28); f->mTri28 = NULL; f->mNTri28 = 0;               /* v69 */
     free(f->mOrd28); f->mOrd28 = NULL; free(f->mPolyD28); f->mPolyD28 = NULL;
     LmGridFree(&f->mGrid28); LmMergedFree(&f->mMerged28); f->mNPoly28 = 0;
+    free(f->mShp28); f->mShp28 = NULL; free(f->mShpV28); f->mShpV28 = NULL; f->mNShp28 = 0;   /* v70 */
 }
 
 static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes); }
@@ -2011,9 +2015,10 @@ static void MapStep28(Burst28* f, int budget) {
                 f->mCvx28, f->mRoofCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->mesh28)
-            ShimLog("  fluid[%d] burst %d: level triangles: %d cells had their first ray hit on them (no box), %d didn't "
-                    "(a car, crate, chunk or gap: v68 boxes); walls: %d on them, %d boxed",
-                    f->fidx, f->bidx, f->mMeshCells28, f->mMeshMiss28, f->mMeshWalls28, f->mMeshWallMiss28);
+            ShimLog("  fluid[%d] burst %d: level triangles: %d cells had their first ray hit on them (no box; %d of them on "
+                    "a copied car/post/box shape), %d didn't (something not in the game's PhysX, a chunk or a gap: v68 boxes); "
+                    "walls: %d on them (%d bands on copied shapes), %d boxed",
+                    f->fidx, f->bidx, f->mMeshCells28, f->mShpCells28, f->mMeshMiss28, f->mMeshWalls28, f->mShpWalls28, f->mMeshWallMiss28);
         MeshAfterMap28(f);                                                    /* v69: fit a scene's offset to these rays */
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -3019,6 +3024,24 @@ static void ChunkSeed() {
 #define F28_MB_CELL           0.5f       /* a burst's bucket grid (m) */
 #define F28_REG_MAX           8          /* offset fits per session */
 #define F28_REG_MIN_RAYS      80
+/* v70: GRAW's cars, posts, kerb stones, crates... are NOT in the triangles (the 2026-12-04
+ * recording: flat road under both cars) but static boxes / spheres / capsules / convexes
+ * of the same chunk scenes (the burnt car: a 2.4 x 3.0 x 2.6 m box; lamp posts: 0.17 m
+ * capsules 8.85 m long). v69 left them to the ray map's coarse columns (0.5-2 m cells),
+ * and the debris slid through the parts of a car the cell rays missed. Each burst now
+ * copies them exactly (static, same offset as the triangles); a cell or wall ray whose
+ * hit is on one of them needs no box. */
+#define LVL_MAX_SHAPES        1024
+#define LVL_MAX_CVX_PTS       256
+#define F28_SHAPE_TOL         0.10f      /* a ray hit this close to a copied shape: covered */
+
+struct LvlShape28 {
+    int   kind;                          /* 1 sphere, 2 box, 3 capsule, 5 convex */
+    float M[12];                         /* shape -> scene (or world), row-major rotation, then position */
+    float d[3];                          /* box half sizes / sphere radius / capsule radius, height */
+    int   nv, v0;                        /* convex: points (already posed) at v0 in the pool */
+    float lo[3], hi[3];                  /* bounds */
+};
 
 typedef struct {
     void*  scene; DWORD checkAt, harvestAt;
@@ -3028,6 +3051,7 @@ typedef struct {
     LmGrid grid;
     float  ph[2]; int phN, phOk;         /* the mesh actors' 5 m grid phase */
     float  regOff[2], regCost, regDist; int reg;   /* fitted to rays */
+    LvlShape28* shp; int nShp; float* shpV; int nShpV;   /* v70: static non-mesh shapes, scene-local */
 } LevelScene28;
 static LevelScene28 g_lvl[32];
 static float  g_lvlP0[2];                /* the world's 5 m grid phase: first fit + mean of the rest */
@@ -3037,7 +3061,40 @@ static int    g_lvlPn = 0, g_nReg = 0;
 static void LvlFree(int si) {
     if (si < 0 || si >= 32) return;
     free(g_lvl[si].tri); LmGridFree(&g_lvl[si].grid);
+    free(g_lvl[si].shp); free(g_lvl[si].shpV);
     memset(&g_lvl[si], 0, sizeof(g_lvl[si]));
+}
+/* v70: a shape's bounds from its pose (and its posed points, for a convex). */
+static void LvlShapeBounds(LvlShape28* s, const float* pool) {
+    const float* R = s->M; const float* t = s->M + 9;
+    for (int i = 0; i < 3; i++) {
+        float e;
+        if (s->kind == 2) e = fabsf(R[i * 3]) * s->d[0] + fabsf(R[i * 3 + 1]) * s->d[1] + fabsf(R[i * 3 + 2]) * s->d[2];
+        else if (s->kind == 3) e = fabsf(R[i * 3 + 1]) * 0.5f * s->d[1] + s->d[0];   /* along the shape's Y */
+        else e = s->d[0];
+        s->lo[i] = t[i] - e; s->hi[i] = t[i] + e;
+    }
+    if (s->kind == 5 && s->nv > 0) {
+        for (int i = 0; i < 3; i++) { s->lo[i] = 1e30f; s->hi[i] = -1e30f; }
+        for (int k = 0; k < s->nv; k++) for (int i = 0; i < 3; i++) {
+            const float v = pool[(s->v0 + k) * 3 + i];
+            if (v < s->lo[i]) s->lo[i] = v; if (v > s->hi[i]) s->hi[i] = v;
+        }
+    }
+}
+/* v70: is world point p on (or within tol of) shape s? A convex is judged by its bounds. */
+static int LvlShapeHas(const LvlShape28* s, const float p[3], float tol) {
+    for (int i = 0; i < 3; i++) if (p[i] < s->lo[i] - tol || p[i] > s->hi[i] + tol) return 0;
+    if (s->kind == 5) return 1;
+    const float q[3] = { p[0] - s->M[9], p[1] - s->M[10], p[2] - s->M[11] };
+    float l[3];
+    for (int j = 0; j < 3; j++) l[j] = s->M[j] * q[0] + s->M[3 + j] * q[1] + s->M[6 + j] * q[2];   /* R^T q */
+    if (s->kind == 2) return fabsf(l[0]) <= s->d[0] + tol && fabsf(l[1]) <= s->d[1] + tol && fabsf(l[2]) <= s->d[2] + tol;
+    if (s->kind == 3) {
+        const float hh = 0.5f * s->d[1];
+        l[1] = l[1] > hh ? l[1] - hh : l[1] < -hh ? l[1] + hh : 0.0f;
+    }
+    return l[0] * l[0] + l[1] * l[1] + l[2] * l[2] <= (s->d[0] + tol) * (s->d[0] + tol);
 }
 static void LvlWorldPhase(float P[2]) {
     for (int c = 0; c < 2; c++) P[c] = LmMod5(g_lvlP0[c] + (float)(g_lvlPd[c] / (g_lvlPn ? g_lvlPn : 1)));
@@ -3079,6 +3136,9 @@ static void LvlHarvest(int si, void* scene) {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
     float* tri = (float*)malloc((size_t)want * 36);
     if (!tri) return;
+    LvlShape28* shp = (LvlShape28*)malloc(LVL_MAX_SHAPES * sizeof(LvlShape28));   /* v70 */
+    int nShp = 0, nShpV = 0, capV = 0, shpSkip = 0, nKind[6] = { 0 };
+    float* shpV = NULL;
     float phx[256], phy[256]; int nph = 0, n = 0, nAct = 0, skipped = 0;
     __try {
         for (DWORD i = 0; i < na; i++) {
@@ -3090,7 +3150,51 @@ static void LvlHarvest(int si, void* scene) {
             void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
             for (DWORD k = 0; k < ns && k < 16 && sh; k++) {
                 void* x = sh[k];
-                if (!Vt233(x, RVA233_TRIMESH_VT)) continue;
+                if (!Vt233(x, RVA233_TRIMESH_VT)) {
+                    /* v70: a static box / sphere / capsule / convex: copy it, posed */
+                    const int kind = Vt233(x, RVA233_BOX_VT) ? 2 : Vt233(x, RVA233_SPHERE_VT) ? 1
+                                   : Vt233(x, RVA233_CAPSULE_VT) ? 3 : Vt233(x, RVA233_CONVEX_VT) ? 5 : 0;
+                    if (!kind || !shp) continue;
+                    if (((PFN233_U1)VT28(x, 6))(x, NULL, 0x7 | 0x10 | 0x1000) || nShp >= LVL_MAX_SHAPES) { shpSkip++; continue; }
+                    LvlShape28* s = &shp[nShp];
+                    memset(s, 0, sizeof(*s)); s->kind = kind;
+                    if (kind == 2) ((PFN233_Out)VT28(x, 34))(x, NULL, s->d);
+                    else if (kind == 1) s->d[0] = ((PFN233_F0)VT28(x, 34))(x, NULL);
+                    else if (kind == 3) { s->d[0] = ((PFN233_F0)VT28(x, 35))(x, NULL); s->d[1] = ((PFN233_F0)VT28(x, 37))(x, NULL); }
+                    if (!(s->d[0] > 0.0f && s->d[0] < 500.0f) && kind != 5) { shpSkip++; continue; }
+                    if ((kind == 2 && !(s->d[1] > 0.0f && s->d[1] < 500.0f && s->d[2] > 0.0f && s->d[2] < 500.0f))
+                        || (kind == 3 && !(s->d[1] >= 0.0f && s->d[1] < 500.0f))) { shpSkip++; continue; }
+                    float lp[12]; ((PFN233_Out)VT28(x, 10))(x, NULL, lp);       /* getLocalPose */
+                    for (int r = 0; r < 3; r++) {
+                        for (int c = 0; c < 3; c++) s->M[r * 3 + c] = m[r * 3] * lp[c] + m[r * 3 + 1] * lp[3 + c] + m[r * 3 + 2] * lp[6 + c];
+                        s->M[9 + r] = m[r * 3] * lp[9] + m[r * 3 + 1] * lp[10] + m[r * 3 + 2] * lp[11] + m[9 + r];
+                    }
+                    if (kind == 5) {
+                        void* mm = ((PFN233_P0)VT28(x, 34))(x, NULL);
+                        if (!Vt233(mm, RVA233_CVXMESH_VT)) { shpSkip++; continue; }
+                        const DWORD nv = ((PFN233_U2)VT28(mm, 2))(mm, NULL, 0, 1), st = ((PFN233_U2)VT28(mm, 5))(mm, NULL, 0, 1);
+                        const DWORD fm = ((PFN233_U2)VT28(mm, 3))(mm, NULL, 0, 1);
+                        const BYTE* v = (const BYTE*)((PFN233_P2)VT28(mm, 4))(mm, NULL, 0, 1);
+                        if (!v || nv < 4 || nv > LVL_MAX_CVX_PTS || fm != 1 || st < 12) { shpSkip++; continue; }
+                        if (nShpV + (int)nv > capV) {
+                            const int nc = capV ? capV * 2 + (int)nv : 4096;
+                            float* np2 = (float*)realloc(shpV, (size_t)nc * 12);
+                            if (!np2) { shpSkip++; continue; }
+                            shpV = np2; capV = nc;
+                        }
+                        const float* M = s->M;
+                        for (DWORD q = 0; q < nv; q++) {
+                            const float* p = (const float*)(v + q * st); float* o = shpV + (nShpV + q) * 3;
+                            o[0] = M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[9];
+                            o[1] = M[3] * p[0] + M[4] * p[1] + M[5] * p[2] + M[10];
+                            o[2] = M[6] * p[0] + M[7] * p[1] + M[8] * p[2] + M[11];
+                        }
+                        s->nv = (int)nv; s->v0 = nShpV; nShpV += (int)nv;
+                    }
+                    LvlShapeBounds(s, shpV);
+                    nKind[kind]++; nShp++;
+                    continue;
+                }
                 if (((PFN233_U1)VT28(x, 6))(x, NULL, 0x7 | 0x10 | 0x1000)) { skipped++; continue; }   /* trigger / no collision */
                 void* mm = ((PFN233_P0)VT28(x, 34))(x, NULL);
                 if (!Vt233(mm, RVA233_TRIMESHMESH_VT)) continue;
@@ -3124,9 +3228,11 @@ static void LvlHarvest(int si, void* scene) {
                 }
             }
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) { free(tri); ShimLog("level mesh: scene[%d]: exception reading its triangles", si); return; }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { free(tri); free(shp); free(shpV); ShimLog("level mesh: scene[%d]: exception reading its triangles", si); return; }
     free(L->tri); LmGridFree(&L->grid); L->tri = NULL; L->nTri = 0;
-    if (!n) { free(tri); return; }
+    free(L->shp); free(L->shpV); L->shp = NULL; L->shpV = NULL; L->nShp = L->nShpV = 0;
+    if (!n) { free(tri); free(shp); free(shpV); return; }
+    L->shp = shp; L->nShp = shp ? nShp : 0; L->shpV = shpV; L->nShpV = nShpV;         /* v70 */
     float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
     for (int i = 0; i < n * 3; i++) for (int c = 0; c < 2; c++) {
         if (tri[i * 3 + c] < lo[c]) lo[c] = tri[i * 3 + c]; if (tri[i * 3 + c] > hi[c]) hi[c] = tri[i * 3 + c];
@@ -3138,9 +3244,11 @@ static void LvlHarvest(int si, void* scene) {
     L->phN = cx < cy ? cx : cy;
     L->phOk = L->phN >= 4 && L->phN * 10 >= nph * 4;
     QueryPerformanceCounter(&t1);
-    ShimLog("level mesh: scene[%d] 0x%08X: %d static triangle meshes, %d triangles (%d shapes skipped) read in %.1f ms; "
+    ShimLog("level mesh: scene[%d] 0x%08X: %d static triangle meshes, %d triangles (%d shapes skipped), "
+            "%d other static shapes (%d box, %d sphere, %d capsule, %d convex; %d skipped) read in %.1f ms; "
             "local (%.1f, %.1f)-(%.1f, %.1f); 5 m tile grid phase (%.3f, %.3f) shared by %d of %d%s",
-            si, (DWORD)scene, nAct, n, skipped, (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
+            si, (DWORD)scene, nAct, n, skipped, L->nShp, nKind[2], nKind[1], nKind[3], nKind[5], shpSkip,
+            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
             lo[0], lo[1], hi[0], hi[1], L->ph[0], L->ph[1], L->phN, nph, L->phOk ? "" : " -- NO clear grid");
 }
 
@@ -3258,14 +3366,43 @@ static int MeshBegin28(Burst28* f) {
     qsort(ks, np, sizeof(MeshKey28), MeshKeyCmp);
     for (int i = 0; i < np; i++) { f->mOrd28[i] = ks[i].i; f->mPolyD28[i] = ks[i].d; }
     free(ks);
+    /* v70: the scene's static boxes / spheres / capsules / convexes within reach, to world */
+    if (L->nShp && (f->mShp28 = (LvlShape28*)malloc(L->nShp * sizeof(LvlShape28)))) {
+        int nv = 0;
+        for (int i = 0; i < L->nShp; i++) if (L->shp[i].kind == 5) nv += L->shp[i].nv;
+        if (nv) f->mShpV28 = (float*)malloc((size_t)nv * 12);
+        int ns = 0, vp = 0;
+        for (int i = 0; i < L->nShp; i++) {
+            const LvlShape28* s = &L->shp[i];
+            if (s->hi[2] < zlo || s->lo[2] > zhi) continue;
+            const float ddx = bx < s->lo[0] ? s->lo[0] - bx : bx > s->hi[0] ? bx - s->hi[0] : 0.0f;
+            const float ddy = by < s->lo[1] ? s->lo[1] - by : by > s->hi[1] ? by - s->hi[1] : 0.0f;
+            if (ddx * ddx + ddy * ddy > R * R) continue;
+            if (s->kind == 5 && !f->mShpV28) continue;
+            LvlShape28* o = &f->mShp28[ns++];
+            *o = *s;
+            o->M[9] += off[0]; o->M[10] += off[1];
+            o->lo[0] += off[0]; o->hi[0] += off[0]; o->lo[1] += off[1]; o->hi[1] += off[1];
+            if (s->kind == 5) {
+                for (int k = 0; k < s->nv; k++) {
+                    const float* p = L->shpV + (s->v0 + k) * 3; float* q = f->mShpV28 + (vp + k) * 3;
+                    q[0] = p[0] + off[0]; q[1] = p[1] + off[1]; q[2] = p[2];
+                }
+                o->v0 = vp; vp += s->nv;
+            }
+            f->mShpCount28[s->kind]++;
+        }
+        f->mNShp28 = ns;
+    }
     f->mTri28 = sel; f->mNTri28 = n; f->mTriCut28 = cut;
     f->mNPoly28 = np; f->mPolyCur28 = 0;
     f->meshScene28 = si; f->meshHow28 = how; f->meshOff28[0] = off[0]; f->meshOff28[1] = off[1];
     QueryPerformanceCounter(&t1);
     f->mMeshSetupMs28 = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
     ShimLog("  fluid[%d] burst %d: ground = the game's level triangles: scene[%d] at offset (%.3f, %.3f) (%s); "
-            "%d triangles within %.0f m%s -> %d convex prisms to cook (%.1f ms)",
-            f->fidx, f->bidx, si, off[0], off[1], LvlHow(how), n, R, cut ? " (more cut)" : "", np, f->mMeshSetupMs28);
+            "%d triangles within %.0f m%s -> %d convex prisms to cook; + %d static shapes (%d box, %d sphere, %d capsule, %d convex) (%.1f ms)",
+            f->fidx, f->bidx, si, off[0], off[1], LvlHow(how), n, R, cut ? " (more cut)" : "", np,
+            f->mNShp28, f->mShpCount28[2], f->mShpCount28[1], f->mShpCount28[3], f->mShpCount28[5], f->mMeshSetupMs28);
     return 1;
 }
 
@@ -3278,13 +3415,23 @@ static int MeshDownZ28(Burst28* f, float wx, float wy, float* z) {
     return 1;
 }
 /* A map cell whose first ray hit (hit = 0: missed) is on the triangles needs no box. */
+/* v70: a world point on one of the burst's copied static shapes. */
+static int MeshOnShape28(const Burst28* f, float x, float y, float z) {
+    const float p[3] = { x, y, z };
+    for (int i = 0; i < f->mNShp28; i++) if (LvlShapeHas(&f->mShp28[i], p, F28_SHAPE_TOL)) return 1;
+    return 0;
+}
 static int MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz) {
     if (!f->mesh28) return 0;
     float mz;
     const int has = MeshDownZ28(f, f->o28x + dx, f->o28y + dy, &mz);
-    if (!has || (hit && fabsf(mz - hz) > F28_MESH_TOL)) { f->mMeshMiss28++; return 0; }
+    int cov = has && (!hit || fabsf(mz - hz) <= F28_MESH_TOL), onShape = 0;
+    if (!cov && hit && MeshOnShape28(f, f->o28x + dx, f->o28y + dy, hz)) cov = onShape = 1;   /* v70: a car, a post... */
+    if (!cov) { f->mMeshMiss28++; return 0; }
     if (!hit) hz = mz;
-    f->cellHas28[idx] = hit ? 1 : 3; f->cellTop28[idx] = hz;
+    /* 3 for a shape's top: never rechecked, and not a ground sample for the offset fits */
+    f->cellHas28[idx] = hit && !onShape ? 1 : 3; f->cellTop28[idx] = hz;
+    if (onShape) f->mShpCells28++;
     if (dx == 0.0f && dy == 0.0f) f->mSurf28 = hz <= f->mBlastZ28 + 0.55f ? hz : f->mFloor28;
     f->mMeshCells28++;
     g_cell28 = -1;
@@ -3294,7 +3441,9 @@ static int MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, f
 static int MeshCoversWall28(Burst28* f, float px, float py, float z, float ux, float uy) {
     const float p0[3] = { px - ux * 0.1f, py - uy * 0.1f, z }, p1[3] = { px + ux * 0.1f, py + uy * 0.1f, z };
     float t;
-    return LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) >= 0;
+    if (LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) >= 0) return 1;
+    if (MeshOnShape28(f, px, py, z)) { f->mShpWalls28++; return 1; }            /* v70 */
+    return 0;
 }
 
 /* A cooked convex piece from np points (local Y-up); c/h/rot = its oriented box. */
@@ -3379,10 +3528,61 @@ static int MeshPrism28(Burst28* f, const LmPoly* P) {
     g_noSBox28 = 0; g_cell28 = -1;
     return ok;
 }
+/* v70: the copied static shapes as static actors in this burst's scene (local Y-up).
+ * The game's rotation R (Z-up, row-major) becomes P R P^T with P swapping Y and Z, so a
+ * box's half sizes swap the same way; a capsule's axis (its Y) then sits in column Z and
+ * is turned back into column Y; a convex is re-cooked from its posed points. */
+static void MeshShapes28(Burst28* f) {
+    static const int q[3] = { 0, 2, 1 };
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    g_kind28 = 0; g_raised28 = 0; g_cell28 = -3; g_noSBox28 = 0;
+    for (int i = 0; i < f->mNShp28; i++) {
+        const LvlShape28* s = &f->mShp28[i];
+        float rot[9], c[3], h[3];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) rot[a * 3 + b] = s->M[q[a] * 3 + q[b]];
+        c[0] = s->M[9] - f->o28x; c[1] = s->M[11] - f->o28z; c[2] = s->M[10] - f->o28y;
+        int ok = 0;
+        g_noSBox28 = s->hi[2] <= f->mFloor28 + 0.05f;           /* ground-level slab: as a flat prism */
+        if (s->kind == 2) {
+            h[0] = s->d[0]; h[1] = s->d[2]; h[2] = s->d[1];
+            ok = AddBox28(f, c, h, rot);
+        } else if (s->kind == 1 || s->kind == 3) {
+            Box28Desc* d = &g_box28;
+            if (s->kind == 3)
+                for (int r = 0; r < 3; r++) { const float y = rot[r * 3 + 1]; rot[r * 3 + 1] = rot[r * 3 + 2]; rot[r * 3 + 2] = -y; }
+            const int cap = s->kind == 3 && s->d[1] > 0.001f;
+            d->type = cap ? 3 : 1;
+            memcpy(d->localPose, cap ? rot : I, 36);
+            d->localPose[9] = c[0]; d->localPose[10] = c[1]; d->localPose[11] = c[2];
+            d->shapeFlags = 8; d->group = 0; d->materialIndex = 0; d->ccdSkeleton = NULL;
+            d->density = 1.0f; d->mass = -1.0f; d->skinWidth = -1.0f; d->userData = NULL; d->name = NULL;
+            ZeroMemory(d->groupsMask, sizeof(d->groupsMask)); d->nonInteractingCompartmentTypes = 0;
+            d->dims[0] = s->d[0];
+            if (cap) { d->dims[1] = s->d[1]; *(DWORD*)&d->dims[2] = 0; } else { d->dims[1] = 0.0f; d->dims[2] = 0.0f; }
+            h[0] = h[2] = s->d[0]; h[1] = s->d[0] + (cap ? 0.5f * s->d[1] : 0.0f);
+            ok = AddActor28(f, d, c, h, cap ? rot : I, NULL, NULL, 0.0f);
+        } else if (s->kind == 5 && s->nv >= 4 && s->nv <= LVL_MAX_CVX_PTS) {
+            float pts[LVL_MAX_CVX_PTS * 3], lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+            for (int k = 0; k < s->nv; k++) {
+                const float* p = f->mShpV28 + (s->v0 + k) * 3; float* o = pts + k * 3;
+                o[0] = p[0] - f->o28x; o[1] = p[2] - f->o28z; o[2] = p[1] - f->o28y;
+                for (int a = 0; a < 3; a++) { if (o[a] < lo[a]) lo[a] = o[a]; if (o[a] > hi[a]) hi[a] = o[a]; }
+            }
+            for (int a = 0; a < 3; a++) { c[a] = 0.5f * (lo[a] + hi[a]); h[a] = 0.5f * (hi[a] - lo[a]); }
+            ok = AddPrism28(f, pts, s->nv, c, h, I);
+        }
+        if (ok) f->mShpAdded28++; else f->mShpFail28++;
+    }
+    g_cell28 = -1; g_noSBox28 = 0;
+}
+
 /* Cook prisms nearest first, until budgetMs is used or the next is beyond maxDist. */
 static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
-    if (!f->mesh28 || f->mPolyCur28 >= f->mNPoly28) return;
+    if (!f->mesh28) return;
+    const int shapes = f->mNShp28 && !f->mShpAdded28 && !f->mShpFail28;
+    if (!shapes && f->mPolyCur28 >= f->mNPoly28) return;
     LARGE_INTEGER t0, t, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    if (shapes) MeshShapes28(f);                          /* v70: first, all at once */
     int did = 0;
     while (f->mPolyCur28 < f->mNPoly28 && f->mPolyD28[f->mPolyCur28] <= maxDist) {
         if (did) {
@@ -3399,8 +3599,9 @@ static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
     if (f->mPolyCur28 >= f->mNPoly28 && !f->mPrismDone28) {
         f->mPrismDone28 = 1;
         ShimLog("  fluid[%d] burst %d: level-triangle ground done: %d prisms (%d triangles merged into %d convex polygons%s), "
-                "%.1f ms over %d frames%s", f->fidx, f->bidx, f->mPrisms28, f->mNTri28, f->mNPoly28,
-                f->mTriCut28 ? ", some cut: too many" : "", f->mPrismMs28, f->mPrismFrames28,
+                "%d static shapes%s, %.1f ms over %d frames%s", f->fidx, f->bidx, f->mPrisms28, f->mNTri28, f->mNPoly28,
+                f->mTriCut28 ? ", some cut: too many" : "", f->mShpAdded28, f->mShpFail28 ? " (some FAILED)" : "",
+                f->mPrismMs28, f->mPrismFrames28,
                 f->mPrismFail28 ? " -- some cooking FAILED" : "");
     }
 }
@@ -5153,7 +5354,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v69 for GRAW (debris lands on the game's own level triangles, as cooked prisms; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v70 for GRAW (debris lands on the game's own level triangles, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
