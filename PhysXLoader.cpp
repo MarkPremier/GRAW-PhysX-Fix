@@ -176,8 +176,15 @@ static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (defau
  * + restitution 0: r90 ~10 m, furthest ~14 m, still sliding at 1.9 m/s 0.5 s after landing,
  * at rest by ~4.5 s, no bounce. */
 #define F28_RESTITUTION      0.00f   /* bounce on static ground (game 0.3; v64 0.3; v63 0.05) */
-#define F28_FRICTION         0.005f  /* sliding friction (game adhesion 0.02; v65 0.01; v64 0.02; v63 0.9) */
-#define F28_DAMPING          0.20f   /* damping, per second (game 0.6; v65 0.3; v64 0.6; v63 0) */
+#define F28_FRICTION         0.008f  /* sliding friction (game adhesion 0.02; v66 0.005; v65 0.01; v64 0.02; v63 0.9) */
+#define F28_DAMPING          0.30f   /* damping, per second (game 0.6; v66 0.2; v65 0.3; v64 0.6; v63 0) */
+/* v67 (user: v66 debris mills around like ants and leaves squares where it stops): the
+ * SPH pushing between particles made them swarm once friction was low -- the game asks
+ * for no interaction (simulationMethod 2). probe17, method 2, damping 0.3, friction
+ * 0.008: r50 ~7 m at 3 s, ~7.6 m at 5 s, speed 0.6 m/s at 3 s, 0.13 m/s at 5 s. */
+#define F28_FLAT_SNAP        0.04f   /* v67: ground columns within this of a level already used
+                                      * by this burst take that level's height exactly -- 1-2 cm
+                                      * steps between cells stopped sliding debris in squares */
 #define F28_DYN_RESTITUTION  0.00f   /* bounce on chunks / kinematic pieces (game 0.1)        */
 /* v66 (user: still not far enough, not dense enough; v65 recording): particles died at
  * 0.42-0.98 x 5 s (LIFETIME_SCALE 0.7 x 0.6..1.4), so only ~1050 of 1800 were left at 3 s
@@ -187,7 +194,7 @@ static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (defau
 #define F28_LIFE_SCALE       1.0f    /* x the emitter's life (v65: 0.7)                       */
 #define F28_LIFE_MIN         0.95f   /* each particle lives 0.95..1.0 x that (v65: 0.6..1.4)  */
 #define F28_SPEED_JITTER     0.2f    /* launch speed 0.9..1.1 x (v65: 0.5..1.5)               */
-#define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
+#define F28_SIM_METHOD       2       /* 1 = SPH, 2 = no interaction (the game asks for 2; v67) */
 /* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
  * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
  * drawn at the REAL ground under them, found by an engine raycast (cached
@@ -351,6 +358,8 @@ typedef struct Burst28 {
     int         mNBands28;
     int         mRays28, mFrames28, mBoxes28, mFail28;
     int         mCols28, mSlopes28, mOver28, mWalls28, mMiss28;
+    float       lvl28[16];              /* v67: ground heights used so far (flat snap) */
+    int         nLvl28, mSnap28;
     int         mLow28, mHigh28;        /* v48g: missed cells recovered by the low / high retry */
     float       rayBot28;               /* v48h: downward rays end here (the plane is o28z) */
     int         mSplit28;               /* v48i: object cells scanned at half size */
@@ -1713,6 +1722,12 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             f->mSlopes28++;
         }
     }
+    if (colTop == gz) {   /* v67: a flat top (not under a slope piece): snap to a level */
+        int best = -1; float bd = F28_FLAT_SNAP;
+        for (int i = 0; i < f->nLvl28; i++) { float d = fabsf(colTop - f->lvl28[i]); if (d <= bd) { bd = d; best = i; } }
+        if (best >= 0) { if (colTop != f->lvl28[best]) f->mSnap28++; colTop = f->lvl28[best]; }
+        else if (f->nLvl28 < 16) f->lvl28[f->nLvl28++] = colTop;
+    }
     float topL = colTop - f->o28z;
     g_raised28 = colTop > f->mFloor28 + F28_OBJ_MIN;       /* v48i: kinematic (slides) */
     if (topL > 0.03f) {
@@ -1953,9 +1968,9 @@ static void MapStep28(Burst28* f, int budget) {
         f->mDone28 = 1;
         ShimLog("  fluid[%d] burst %d: map done%s: %.1f ms up front + %.1f ms over %d frames (max %.1f ms/frame), %d rays; "
                 "%d cells (%d objects scanned finer; first ray missed: %d found the street lower down, %d filled at floor height%s): "
-                "%d columns, %d slopes (%d cooked convex, %d of them on roofs; %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
+                "%d columns (%d heights snapped onto %d levels), %d slopes (%d cooked convex, %d of them on roofs; %d corner rays%s), %d overhangs, %d wall boxes -> %d boxes%s",
                 f->fidx, f->bidx, f->fromCache28 ? " (reused scan)" : "", f->mSyncMs28, f->mMs28, f->mFrames28,
-                f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSlopes28,
+                f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSnap28, f->nLvl28, f->mSlopes28,
                 f->mCvx28, f->mRoofCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
@@ -2325,6 +2340,7 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     }
     f->mRays28 = f->mFrames28 = f->mBoxes28 = f->mFail28 = 0;
     f->mCols28 = f->mSlopes28 = f->mOver28 = f->mWalls28 = f->mMiss28 = 0;
+    f->nLvl28 = f->mSnap28 = 0;
     f->mLow28 = f->mHigh28 = 0;
     f->mMs28 = f->mMaxMs28 = f->mSyncMs28 = 0.0;
 
@@ -4522,13 +4538,13 @@ static const char* k_iniTemplate =
     "; or a fixed colour as RRGGBB hex, e.g. 201810 for blackish brown\n"
     "Color=game\n"
     "; how much debris sticks where it lands on flat ground (0-1); lower slides further.\n"
-    "; 0.005 = slides out like on the AGEIA card, 0.01 = v65, 0.02 = v64, 0.9 = v63\n"
-    "GroundStickiness=0.005\n"
+    "; 0.008 = flows out like on the AGEIA card, 0.005 = v66, 0.01 = v65, 0.9 = v63\n"
+    "GroundStickiness=0.008\n"
     "; how much debris bounces (0-1); 0 = like the card (no bounce), 0.3 = v64, 0.05 = v63\n"
     "Bounce=0\n"
     "; how quickly debris slows down in the air and while sliding (0-5, per second);\n"
-    "; 0.2 = like the card, 0.3 = v65, 0.6 = v64, 0 = v63\n"
-    "Damping=0.2\n"
+    "; 0.3 = like the card, 0.2 = v66, 0.6 = v64, 0 = v63\n"
+    "Damping=0.3\n"
     "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
     "SlideStickiness=0.02\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
@@ -4604,7 +4620,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v66 for GRAW (debris slides out like on the AGEIA card, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v67 for GRAW (debris flows out like on the AGEIA card: no particle interaction, flat ground snapped, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
