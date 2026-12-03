@@ -87,7 +87,8 @@ built against AGEIA PhysX 2.3.3 and passes SDK version 0x02030300.
 
 | Folder | What |
 |---|---|
-| `tools/ppu-recorder` | Pass-through `PhysXLoader.dll` that records particles, fluid/emitter descs, actors and triangle meshes; `analyze.py`, `topdown.py`. See its README (format v2) |
+| `tools/ppu-recorder` | Pass-through `PhysXLoader.dll` that records particles, fluid/emitter descs, actors and triangle meshes; `analyze.py`, `topdown.py`; v69: `meshes.py` (which scene holds the level triangles, their poses, `--obj` export) and `register.py` (each scene's offset from the resting debris). See its README (format v2) |
+| `tools/levelmesh-test` | `export.py` (one scene's triangles + test ray hits from a recording) and `lmtest.exe` (runs `LevelMesh.h` — the shim's merge / ray / offset-fit code — on them). `build.bat` |
 | `tools/physx28-probe` | Stand-alone 2.8.3 experiments (`probeNN.cpp`, header comment = question + usage). `probe17` = slide/bounce tuning on boxes; `probe18` = triangle mesh vs convex prisms vs box ground (see below) |
 | `tools/physx233-re` | Disassembly scripts that mapped the 2.3.3 vtables (no headers/RTTI). See its README |
 
@@ -238,7 +239,7 @@ The game's emitters: 600 cm/s, 4000/s, max 1800, life 5 s.
 
   The particle write data follows.
 
-## Where the tuning stands (v68, installed as PhysXLoader.real.dll)
+## Where the tuning stands (v68 constants; v69 keeps them and changes only the ground)
 
 The owner's feedback drove each version:
 
@@ -297,34 +298,95 @@ The plan approved by the owner has four steps:
      - Cost is ~0.037 ms per prism to cook and add (840 in 31 ms). Convex meshes are
        SDK-level, so cache them per world triangle and reuse them across blasts.
      - Merging coplanar triangle pairs would halve the count.
-4. **To do:** feed those prisms from the game's own geometry. Two candidate sources:
-   - **The fluid scene's static actors:** world frame, no offset. These are what the
-     effect file's `sample mirror_radius=600` asks for, so they are the most authentic.
-     A v67 recording saw static convex pieces there once.
-   - **The chunk scenes' static triangle meshes, boxes and capsules:** physics frame =
-     world − set offset. There are 15–22 per scene. The offset is only an estimate
-     (about 1 m off once) and needs centimetre accuracy for ground. Align it with the
-     ray hits the shim already casts (floor rays plus the 16 "low" rays), or prove the
-     set origin equals the creating blast's position exactly.
+4. **Done (v69, built and installed as `PhysXLoader.real.dll`, waiting for the owner's
+   test; v68 is backed up as `PhysXLoader.dll.v68`):** the prisms come from the game's
+   own triangles.
 
-   **Next:** get one recording with recorder v2, then read it with `analyze.py`. The
-   "triangle meshes recorded" section and the per-scene actor descriptions show which
-   scene has the triangles near the blast, how many there are, and when they appear
-   (before or after `createEmitter`).
+### What the recording showed (`PhysXRecord-20261204-101603`, 6 grenades, v68 behind recorder v2)
 
-   **Then implement it in the shim:**
-   - **Harvest:** right after each game scene's fetch, like `ChunkCapture233`, copy the
-     static triangles in world coordinates. Re-harvest when the actor count changes.
-   - **Per burst:** take the triangles within the map radius and the height window, and
-     check them against the ray floor (fall back to the ray map on any mismatch).
-   - **Build prisms:** fix the winding for the axis swap, and extrude along the game
-     normal mapped to local.
-   - **Skip covered cells:** skip the ray cells the prisms cover. Keep the wall rays
-     (the spawn push uses them) and the chunk twins.
-   - **Log it:** prisms built, cached and reused, and cells skipped.
+- **The level triangles live only in the chunk scenes**, not in the debris (fluid)
+  scene: 26–34 static triangle-mesh actors and 13–15k triangles per chunk scene
+  (`meshes.py`). Each chunk scene holds the same level, shifted by its own offset
+  (world = local + offset, z offset 0). Scenes of one set differ by a few cm
+  (e.g. 157.42 vs 157.36 in x).
+- **The heights are exact.** At the true offset the triangles match the shim's own
+  ground rays to a few mm (blast 1: −0.07 / −0.03; blast 2: the 1.70 m ledge; blast 5:
+  −0.12 road / −0.15 gutter).
+- **The 5 m tile grid.** Level pieces sit on a 5 m grid: in every scene the mesh
+  actors' positions share one residue mod 5 m (e.g. x ≡ 0.08, y ≡ 1.40). With the
+  fitted offsets, both sets put the world's tile centres at x ≡ 2.5, y ≡ 2.5 (to ~2 cm).
+  So a scene's offset = its set's rough estimate snapped to the lattice
+  `P − phase (mod 5)`, once the world phase P is known. The rough estimate only has to
+  be within 2.5 m. v68's estimate was 0.1 m off on set #1 and 0.6 m off on set #2.
+- **Winding is consistent.** Front faces are never blocked within 0.5 m (400 samples),
+  and solids are mostly ≥ 0.25 m thick behind a face.
+- Counts: 700–1200 triangles within 14 m of a blast. Merging coplanar neighbours
+  gives 260–410 convex polygons.
 
-   Bump the banner to v69, build, install as `PhysXLoader.real.dll`, commit locally,
-   and ask the owner to test.
+### How v69 works (`PhysXLoader.cpp`, block "v69: the game's own level triangles"; geometry in `LevelMesh.h`)
+
+- **Harvest** (`LvlHarvest`, from `ChunkCapture233` after each game scene's fetch):
+  copies the static triangle meshes, scene-local, into `g_lvl[slot]`. It builds a 2 m
+  bucket grid and the tile phase (`LmPhase`). It re-checks every 2 s and re-reads when
+  the static actor count changes. `SceneSlotReset` frees it.
+- **Offset** (`LvlOffset`): once the world phase is known, the offset is the scene's set
+  estimate (or its own fit) snapped to the 5 m lattice. Before that, a fitted scene
+  uses its fit.
+- **Fit** (`MeshAfterMap28` → `LmRegister`, at map done):
+  - It rasterises the triangles' first surface below `mTop28` at 5 cm.
+  - It searches ±2.6 m around the set estimate (10 cm, then 1 cm) for the offset that
+    puts the burst's cell ray hits onto it (mean of min(|dz|, 0.15)).
+  - It accepts a fit ≤ 25 mm that is ≥ 1.5 mm better than 0.3 m away. Flat ground
+    pins nothing.
+  - It takes ~7 ms and runs at most 8 times a session. The world phase is the mean of
+    the accepted fits; one more than 15 cm from the mean is logged and ignored.
+  - Offline (`lmtest`, exact rays) it lands within 0–11 cm from 0.3 m and 2.5 m off;
+    the lattice then makes it exact.
+- **Per burst** (`MeshBegin28` in `Start28Setup`):
+  - It picks the scene covering the blast and copies its triangles within 15 m and
+    `rayBot28..mTop28+1` (world).
+  - It buckets them (0.5 m) and merges them (`LmMerge`: same plane within 3 mm /
+    0.6°, convex, ≤ 24 corners), sorted nearest first.
+  - The first bursts of a session use the ray map until a fit has pinned the world
+    phase, and the log says why.
+- **Prisms** (`MeshPrism28` / `AddPrism28`, `MeshStep28`):
+  - Each polygon's corners plus the same pushed `T` into the surface along the normal
+    (local Y-up). `T` = 0.30 m, or less where a centroid ray finds the back face sooner.
+  - They are cooked as convex meshes (hull from points, so the axis-swap reflection
+    doesn't matter) and are STATIC, so they use the flat-ground fluid settings.
+  - The ones within spawn radius + push + 1 m are built in `Start28Cells` before the
+    spawn; the rest at 2 ms a frame in `TickBurst28`.
+  - Spawn checks get an oriented box. Flat ground at or below the floor is not recorded
+    (`g_noSBox28`).
+  - Prism meshes are released with the burst (no cross-burst cache yet). The scan
+    cache is off for these bursts.
+- **Ray map kept as the check and fallback** (`MeshCellCovered28`, `MeshCoversWall28`):
+  - A cell whose first ray hit is within 4 cm of the triangles' first surface along the
+    same ray gets no box; a miss over triangles gets none either.
+  - Anything else gets its v68 boxes: cars, crates, chunks, gaps.
+  - A wall hit with triangles within 10 cm along the ray gets no wall box, but still
+    feeds the spawn push.
+  - The chunk twins are unchanged.
+- **Log lines to look for:** `level mesh: scene[..] ... read`, `level mesh: scene[..]
+  fitted ... USED`, `the world's 5 m tile grid is at`, `ground = the game's level
+  triangles` / `ground = ray map (v68): <why>`, `level-triangle ground done`,
+  `level triangles: N cells ... (no box)`.
+- `LevelMesh=0` in the ini switches it off.
+
+### Next
+
+- The owner tests v69. Read `PhysXShim.log`:
+  - fits used, and the grid phase (should be ≈ 2.5, 2.5 on the 2026-12-04 map);
+  - prisms per burst and their ms;
+  - cells covered vs boxed, and start-up frames.
+- If the fit never pins (flat areas), consider casting extra rays across the kerb edges
+  the triangles predict near the blast.
+- Possible follow-ups:
+  - cache cooked prisms across bursts (they are SDK-level);
+  - cook on a worker thread (cooking isn't SDK-level; lock it against the game
+    thread's slope cooking);
+  - copy the chunk scenes' static boxes, capsules and convexes too (props: 95 boxes,
+    36 capsules, 26 convexes over 3 scenes).
 
 ## Code map (`PhysXLoader.cpp`, ~4.5k lines)
 
@@ -333,6 +395,7 @@ The plan approved by the owner has four steps:
 | 2.8.3 loading | `Init28`, `Scene28Desc`, `Mem28Stream`, `g28Cook`, `DrainMeshes28` |
 | Burst start, staged across frames | `Start28Setup` → `Start28Walls` / `Start28Replay` → `Start28Cells` → `Start28Spawn`; `Create28` |
 | Ground map | `MapCellOne28` (columns, split cells), `ConvexSlope28`, `SlopeCorner28`, `SnapLevel28`, `AddBox28`, `AddConvex28`, `MapWallDir28`, `MapStep28` (per frame), `RecheckStep28`, `CacheStore28` / `CacheFind28` / `CacheReplay*` |
+| Level triangles (v69) | `LvlHarvest`, `LvlOffset`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
 | Chunks | `ChunkCapture233` (per game scene after its fetch), `ChunkSnapshot28`, `ChunkSync28`, `ChunkTwin28`, `ChunkConvex28`, offset sets (`OffSet28`, `SceneOffset`, `ChunkSeed`, `ChunkCalibrate`) |
 | Per frame | `TickBurst28`, `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
 | Hooks | `Hook_CreateFluid`, `Hook_CreateEmitter`, `Hook_SetParticlesWriteData`, `Hook_ReleaseEmitter`, `Hook_ReleaseFluid`; the version banner is near `ShimLog("=== PhysX Shim v..` |

@@ -80,3 +80,18 @@ Units are the fluid's own frame: metres, Z up.
   - the vertices as floats, in mesh-local game units;
   - the triangles as u32 indices.
 - **analyze.py:** lists the recorded meshes with their sizes and local bounds.
+
+## Level triangles (v69)
+
+- **meshes.py:** every static triangle-mesh actor:
+  - which scene it is in, its pose, and its world bounds;
+  - for each emitter, the triangle heights under it in every scene.
+
+  `--obj OUT.obj` exports them all for Blender. On the 2026-12-04 recording the
+  triangles were only in the chunk scenes, each shifted by its own offset.
+- **register.py:** finds each chunk scene's offset (world = local + offset). It slides
+  the scene's walkable triangles under the debris that came to rest and keeps the
+  offset where the heights agree best. Give `--around X Y` as the starting guess (it
+  searches ±4 m).
+- **../levelmesh-test:** runs the shim's own geometry code (`LevelMesh.h`) on an
+  exported scene.

@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <math.h>
+#include "LevelMesh.h"  /* v69: the game's level triangles as the debris ground (shared with tools/levelmesh-test) */
 
 /* Master switch: 1 = simulate + render fluid debris particles,
  * 0 = stable crash-fix only (fluids stubbed inert; no particles drawn). */
@@ -150,6 +151,7 @@ static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debr
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
 static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (default, v48-v57 look), 1 stream (the effect's own emitter) */
+static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the ground is the game's own level triangles (0 = v68 ray map) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -412,10 +414,25 @@ typedef struct Burst28 {
     float       emPos28[3];             /* local Y-up */
     float       emAx28[3];              /* world Z-up, unit */
     float       aim28[WHIT28_MAX][2]; int nAim28;   /* walls to spray away from */
+    /* v69: the game's own level triangles as the ground (see "v69" below) */
+    int         mesh28, meshScene28, meshHow28;     /* 1 = on; the game scene they came from; how its offset is known */
+    float       meshOff28[2];                       /* that scene's offset (world = local + offset) */
+    float*      mTri28; int mNTri28, mTriCut28;     /* the triangles near the blast (world, Z-up) */
+    LmGrid      mGrid28;                            /* ...bucketed, for the ray checks */
+    LmMerged    mMerged28;                          /* ...merged into convex polygons */
+    int*        mOrd28; float* mPolyD28;            /* polygons nearest first, and their distance */
+    int         mNPoly28, mPolyCur28, mPrisms28, mPrismFail28, mPrismFrames28, mPrismDone28;
+    double      mPrismMs28, mMeshSetupMs28;
+    int         mMeshCells28, mMeshMiss28, mMeshWalls28, mMeshWallMiss28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
 static int ChunkHit28(float wx, float wy, float wz, float* bottomZ);   /* v51 */
+static int  MeshBegin28(Burst28* f);                                   /* v69 */
+static int  MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz);
+static int  MeshCoversWall28(Burst28* f, float px, float py, float z, float ux, float uy);
+static void MeshStep28(Burst28* f, double budgetMs, float maxDist);
+static void MeshAfterMap28(Burst28* f);
 static void ChunkUnits28(float ox, float oy, float oz);               /* v51 */
 static void TraceActors();                                            /* v51 */
 static void ChunkDiagBlast(float x, float y, float z, void* owner);   /* v53b */
@@ -997,7 +1014,7 @@ static int  AnyFly28();
 typedef bool (__cdecl *PFN28_CookInit)(void*, void*);
 typedef bool (__cdecl *PFN28_CookCvx)(const void*, void*);
 static PFN28_CookCvx g28Cook = NULL;
-#define F28_MESHQ 4096
+#define F28_MESHQ 8192   /* v69: 4096 -> 8192 (a level-triangle burst frees 300-400 prisms) */
 static void* g28MeshQ[F28_MESHQ]; static int g28nMeshQ = 0; static LONG g28MeshLost = 0;
 static CRITICAL_SECTION g28MeshLock;
 class Mem28Stream {                 /* NxStream (2.8): dtor, read x6, store x6 */
@@ -1188,6 +1205,9 @@ static void Free28(Burst28* f) {
     f->id28 = NULL; f->gok28 = NULL;
     if (f->rec28) HeapFree(GetProcessHeap(), 0, f->rec28);
     f->rec28 = NULL; f->nRec28 = f->capRec28 = 0;
+    free(f->mTri28); f->mTri28 = NULL; f->mNTri28 = 0;               /* v69 */
+    free(f->mOrd28); f->mOrd28 = NULL; free(f->mPolyD28); f->mPolyD28 = NULL;
+    LmGridFree(&f->mGrid28); LmMergedFree(&f->mMerged28); f->mNPoly28 = 0;
 }
 
 static void* Alloc28(size_t bytes) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes); }
@@ -1444,6 +1464,7 @@ static void InitBody28() {
 /* One actor in this burst's scene (local Y-up frame); kind = g_kind28. `shape` is a
  * filled-in shape desc; c/h/rot are recorded (for a convex piece: its bounding box). */
 static int g_raised28 = 0;   /* v48i: the column being added stands above the floor (an object) */
+static int g_noSBox28 = 0;   /* v69: a level-triangle prism no spawn point can be in (flat ground at/below the floor) */
 static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3], const float* rot,
                       void* mesh, const float* cvTop, float thick) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
@@ -1476,7 +1497,7 @@ static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3
     }
     if (f->nRec28 < f->capRec28) f->rec28[f->nRec28++] = r;
     else QueueMesh28(mesh);                           /* can't track it: never leak the mesh */
-    if (g_recSBox28 && g_nSBox28 < SBOX28_MAX) {
+    if (g_recSBox28 && !g_noSBox28 && g_nSBox28 < SBOX28_MAX) {
         float hm = h[0] > h[1] ? h[0] : h[1]; if (h[2] > hm) hm = h[2];
         if (sqrtf(c[0] * c[0] + c[2] * c[2]) - hm < 3.5f) g_sbox28[g_nSBox28++] = r;   /* near the blast */
     }
@@ -1617,6 +1638,7 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
     int rays = 1;
     g_cell28 = idx;
     if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, p1, n1)) {
+        if (MeshCellCovered28(f, dx, dy, idx, 0, 0.0f)) return rays;     /* v69: the triangles have ground here */
         /* v48g: a miss left a HOLE the debris fell through (v48f log: 33-36 of 238 cells
          * for street-level blasts, whose rays start only F28_MAP_UP above the street --
          * inside buildings / thick overhead structures, which report nothing). Retry:
@@ -1647,6 +1669,7 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
                 if (GrawRaySeg(wx, wy, cb - 0.05f, wx, wy, f->rayBot28, p2, n2)) { memcpy(p1, p2, 12); memcpy(n1, n2, 12); }
             }
         }
+        if (MeshCellCovered28(f, dx, dy, idx, 1, p1[2])) return rays;    /* v69: the hit is on the triangles: no box */
         f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
         /* v48i: an object (car, crate...) near the blast: four half-size cells instead */
         const float rise = p1[2] - f->mFloor28;
@@ -1802,6 +1825,12 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         float m = 1.0f / (b1 - b0 + 1);
         px *= m; py *= m; d *= m;
         float nx = N[b0][0], ny = N[b0][1];
+        if (f->mesh28) {                                     /* v69: a wall in the triangles needs no box */
+            int cov = 1;
+            for (int b = b0; b <= b1 && cov; b++) cov = MeshCoversWall28(f, P[b][0], P[b][1], P[b][2], ux, uy);
+            if (cov) { f->mMeshWalls28++; b0 = b1 + 1; continue; }
+            f->mMeshWallMiss28++;
+        }
         float zlo = P[b0][2] - 0.5f, zhi = P[b1][2] + 0.5f;
         float wd = d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f; if (wd < 0.2f) wd = 0.2f;
         /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
@@ -1832,7 +1861,7 @@ static MapCache28 g_mcache28[F28_CACHE_SLOTS];
 static MapCache28* g_replayC28 = NULL;      /* being replayed: CacheStore28 leaves it alone */
 
 static void CacheStore28(const Burst28* f) {
-    if (f->fromCache28 || !f->nRec28) return;
+    if (f->fromCache28 || !f->nRec28 || f->mesh28) return;   /* v69: a triangle-ground burst rebuilds its prisms anyway */
     int slot = 0;
     if (&g_mcache28[0] == g_replayC28) slot = 1;           /* v61: never the one being replayed */
     for (int i = 0; i < F28_CACHE_SLOTS; i++) {            /* free slot, else the oldest */
@@ -1981,6 +2010,11 @@ static void MapStep28(Burst28* f, int budget) {
                 f->mMaxMs28, f->mRays28, g_nCells28, f->mSplit28, f->mLow28, f->mMiss28, f->mHigh28 ? " (!)" : "", f->mCols28, f->mSnap28, f->nLvl28, f->mSlopes28,
                 f->mCvx28, f->mRoofCvx28, f->mCornerRays28, f->mCvxFail28 ? ", some cooking FAILED" : "", f->mOver28,
                 f->mWalls28, f->mBoxes28, f->mFail28 ? " (some FAILED)" : "");
+        if (f->mesh28)
+            ShimLog("  fluid[%d] burst %d: level triangles: %d cells had their first ray hit on them (no box), %d didn't "
+                    "(a car, crate, chunk or gap: v68 boxes); walls: %d on them, %d boxed",
+                    f->fidx, f->bidx, f->mMeshCells28, f->mMeshMiss28, f->mMeshWalls28, f->mMeshWallMiss28);
+        MeshAfterMap28(f);                                                    /* v69: fit a scene's offset to these rays */
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
 }
@@ -2376,7 +2410,8 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     g_pc28.speed = speed; g_pc28.life = life;
     /* v47l: reuse a recent scan of this spot (walls and cells come with it), else scan */
     g_nSBox28 = 0; g_nWHit28 = 0; g_recSBox28 = 1;
-    MapCache28* mc = CacheFind28(em->ox, em->oy, floorZ, em->oz);
+    f->mesh28 = MeshBegin28(f);                              /* v69: the game's level triangles, if known here */
+    MapCache28* mc = f->mesh28 ? NULL : CacheFind28(em->ox, em->oy, floorZ, em->oz);
     if (mc) {
         CacheReplayBegin28(f, mc);                           /* v61: wall hits now, boxes over frames */
         g_pc28.usedCache = 1; g_pc28.mc = mc; g_pc28.boxI = 0;
@@ -2411,6 +2446,18 @@ static int Start28Cells(LARGE_INTEGER t0, LARGE_INTEGER fq) {
     const float r = g_pc28.spawnR + F28_MAP_SYNC_PAD, bx = g_pc28.sx, bz = g_pc28.sz;
     LARGE_INTEGER a, t; QueryPerformanceCounter(&a);
     int did = 0;
+    if (f->mesh28 && f->mPolyCur28 < f->mNPoly28) {         /* v69: the triangles around the spawn first */
+        QueryPerformanceCounter(&t);
+        double left = F28_START_MS - (t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+        const float push = sqrtf(bx * bx + bz * bz);
+        MeshStep28(f, left > 0.3 ? left : 0.3, r + push + 1.0f);
+        if (f->mPolyCur28 < f->mNPoly28 && f->mPolyD28[f->mPolyCur28] <= r + push + 1.0f) {   /* more next frame */
+            QueryPerformanceCounter(&t);
+            f->mSyncMs28 += (t.QuadPart - a.QuadPart) * 1000.0 / fq.QuadPart;
+            return 2;
+        }
+        did = 1;
+    }
     while (g_pc28.cellI < g_nCells28) {
         if (did) {
             QueryPerformanceCounter(&t);
@@ -2940,11 +2987,483 @@ static void ChunkSeed() {
         OffSetUse(k);
     }
 }
+/* ── v69: the game's own level triangles as the debris ground ─────────
+ * GRAW keeps its level collision (roads, kerbs, steps, walls) as static triangle meshes:
+ * not in the debris scene, but in every chunk scene, each shifted by its own offset
+ * (2026-12-04 recording: 26-34 static mesh actors, 13-15k triangles per scene; their
+ * heights match the engine's rays to a few mm). The card's debris collided with exactly
+ * these triangles; the v47-v68 ray map only approximated them with boxes (the strips,
+ * squares and kerb pile-ups). A 2.8.3 software fluid leaks through a plain triangle mesh
+ * (probe18), so each burst copies the triangles near the blast into its scene as cooked
+ * convex PRISMS: coplanar neighbours merged into convex polygons first (LmMerge, about
+ * half as many), each pushed 30 cm into its surface (less where the object is thinner).
+ * All static: the flat-ground fluid settings everywhere (GroundStickiness).
+ * The ray map still runs: a cell whose first hit is on the triangles gets no box,
+ * anything else (a car, a crate, a chunk, a gap) gets its v68 boxes; wall boxes only
+ * where the wall isn't in the triangles. Walls still give the spawn push.
+ * Offsets: the level pieces sit on a 5 m grid. Each scene's grid phase (its mesh actors'
+ * positions mod 5 m) and the world's (learned by fitting a burst's ground rays to the
+ * triangles, LmRegister, ~7 ms, a few times a session) pin a scene's offset exactly from
+ * its set's rough estimate (which only has to be within 2.5 m). Until the world's grid is
+ * known, a burst uses the ray map. */
+#define RVA233_TRIMESH_VT     0x1271A8   /* NxTriangleMeshShape: [34] getTriangleMesh */
+#define RVA233_TRIMESHMESH_VT 0x12B800   /* NxTriangleMesh: [2] getCount [3] getFormat [4] getBase [5] getStride
+                                            (submesh 0; array 0 = triangles (u32 or u16), 1 = vertices) */
+#define LVL_MAX_TRIS          65536
+#define LVL_BUCKET            2.0f       /* a scene's bucket grid (m) */
+#define F28_MESH_R            15.0f      /* triangles this close (horizontally) to the blast become prisms */
+#define F28_MESH_MAX_TRIS     6000
+#define F28_MESH_TOL          0.04f      /* a ray hit this close to the triangles' surface: covered */
+#define F28_MESH_MS           2.0        /* prism cooking per frame (ms) once the burst is live */
+#define F28_MESH_DEPTH        0.30f      /* how far a prism reaches into its surface (probe18) */
+#define F28_MB_CELL           0.5f       /* a burst's bucket grid (m) */
+#define F28_REG_MAX           8          /* offset fits per session */
+#define F28_REG_MIN_RAYS      80
+
+typedef struct {
+    void*  scene; DWORD checkAt, harvestAt;
+    DWORD  nStatic; int nMeshAct, nHarvest;
+    float* tri; int nTri;                /* scene-local metres, Z up */
+    float  lo[2], hi[2];
+    LmGrid grid;
+    float  ph[2]; int phN, phOk;         /* the mesh actors' 5 m grid phase */
+    float  regOff[2], regCost, regDist; int reg;   /* fitted to rays */
+} LevelScene28;
+static LevelScene28 g_lvl[32];
+static float  g_lvlP0[2];                /* the world's 5 m grid phase: first fit + mean of the rest */
+static double g_lvlPd[2];
+static int    g_lvlPn = 0, g_nReg = 0;
+
+static void LvlFree(int si) {
+    if (si < 0 || si >= 32) return;
+    free(g_lvl[si].tri); LmGridFree(&g_lvl[si].grid);
+    memset(&g_lvl[si], 0, sizeof(g_lvl[si]));
+}
+static void LvlWorldPhase(float P[2]) {
+    for (int c = 0; c < 2; c++) P[c] = LmMod5(g_lvlP0[c] + (float)(g_lvlPd[c] / (g_lvlPn ? g_lvlPn : 1)));
+}
+
+/* Right after a game scene's fetch (it is idle): copy its static triangle meshes (scene-
+ * local), and again when its static actor count changes (checked every 2 s). */
+static void LvlHarvest(int si, void* scene) {
+    if (!g_cfgMesh || si < 0 || si >= 32 || g_chunkUnits != 0) return;
+    LevelScene28* L = &g_lvl[si];
+    const DWORD now = GetTickCount();
+    if (L->scene == scene && now - L->checkAt < 2000) return;
+    if (L->scene != scene) { LvlFree(si); L->scene = scene; }
+    L->checkAt = now;
+    DWORD na = 0, nStatic = 0; void** acts = NULL; int want = 0;
+    __try {
+        if (!Vt233(scene, RVA233_SCENE_VT)) return;
+        na = ((PFN233_U0)VT28(scene, 27))(scene, NULL);
+        acts = ((PFN233_PP)VT28(scene, 28))(scene, NULL);
+        if (!acts || na > 20000) return;
+        for (DWORD i = 0; i < na; i++) {
+            void* a = acts[i];
+            if (!Vt233(a, RVA233_ACTOR_VT)) return;
+            if (((PFN233_B0)VT28(a, 26))(a, NULL)) continue;                      /* dynamic */
+            nStatic++;
+            DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
+            void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
+            for (DWORD k = 0; k < ns && k < 16 && sh; k++) {
+                if (!Vt233(sh[k], RVA233_TRIMESH_VT)) continue;
+                void* mm = ((PFN233_P0)VT28(sh[k], 34))(sh[k], NULL);
+                if (Vt233(mm, RVA233_TRIMESHMESH_VT)) want += (int)((PFN233_U2)VT28(mm, 2))(mm, NULL, 0, 0);
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (nStatic == L->nStatic && (L->tri || !want)) return;                    /* unchanged */
+    L->nStatic = nStatic;
+    if (want <= 0) return;
+    if (want > LVL_MAX_TRIS) want = LVL_MAX_TRIS;
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    float* tri = (float*)malloc((size_t)want * 36);
+    if (!tri) return;
+    float phx[256], phy[256]; int nph = 0, n = 0, nAct = 0, skipped = 0;
+    __try {
+        for (DWORD i = 0; i < na; i++) {
+            void* a = acts[i];
+            if (((PFN233_B0)VT28(a, 26))(a, NULL)) continue;
+            if (((PFN233_U1)VT28(a, 25))(a, NULL, 0x1 | 0x2)) continue;           /* collision / response off */
+            float m[12]; ((PFN233_Out)VT28(a, 9))(a, NULL, m);                   /* getGlobalPose */
+            DWORD ns = ((PFN233_U0)VT28(a, 19))(a, NULL);
+            void** sh = ((PFN233_PP)VT28(a, 20))(a, NULL);
+            for (DWORD k = 0; k < ns && k < 16 && sh; k++) {
+                void* x = sh[k];
+                if (!Vt233(x, RVA233_TRIMESH_VT)) continue;
+                if (((PFN233_U1)VT28(x, 6))(x, NULL, 0x7 | 0x10 | 0x1000)) { skipped++; continue; }   /* trigger / no collision */
+                void* mm = ((PFN233_P0)VT28(x, 34))(x, NULL);
+                if (!Vt233(mm, RVA233_TRIMESHMESH_VT)) continue;
+                const DWORD nv = ((PFN233_U2)VT28(mm, 2))(mm, NULL, 0, 1), nt = ((PFN233_U2)VT28(mm, 2))(mm, NULL, 0, 0);
+                const DWORD vf = ((PFN233_U2)VT28(mm, 3))(mm, NULL, 0, 1), tf = ((PFN233_U2)VT28(mm, 3))(mm, NULL, 0, 0);
+                const DWORD vs = ((PFN233_U2)VT28(mm, 5))(mm, NULL, 0, 1), ts = ((PFN233_U2)VT28(mm, 5))(mm, NULL, 0, 0);
+                const BYTE* v = (const BYTE*)((PFN233_P2)VT28(mm, 4))(mm, NULL, 0, 1);
+                const BYTE* t = (const BYTE*)((PFN233_P2)VT28(mm, 4))(mm, NULL, 0, 0);
+                if (!v || !t || vf != 1 || vs < 12 || (tf != 4 && tf != 3) || ts < (tf == 4 ? 12u : 6u)) { skipped++; continue; }
+                float lp[12]; ((PFN233_Out)VT28(x, 10))(x, NULL, lp);           /* getLocalPose */
+                float M[12];                                                      /* actor pose * shape pose, row-major */
+                for (int r = 0; r < 3; r++) {
+                    for (int c = 0; c < 3; c++) M[r * 3 + c] = m[r * 3] * lp[c] + m[r * 3 + 1] * lp[3 + c] + m[r * 3 + 2] * lp[6 + c];
+                    M[9 + r] = m[r * 3] * lp[9] + m[r * 3 + 1] * lp[10] + m[r * 3 + 2] * lp[11] + m[9 + r];
+                }
+                if (nph < 256) { phx[nph] = M[9]; phy[nph] = M[10]; nph++; }
+                nAct++;
+                for (DWORD q = 0; q < nt && n < want; q++) {
+                    DWORD id[3];
+                    if (tf == 4) memcpy(id, t + q * ts, 12);
+                    else { const WORD* w = (const WORD*)(t + q * ts); id[0] = w[0]; id[1] = w[1]; id[2] = w[2]; }
+                    if (id[0] >= nv || id[1] >= nv || id[2] >= nv) continue;
+                    float* o = tri + n * 9;
+                    for (int c = 0; c < 3; c++) {
+                        const float* p = (const float*)(v + id[c] * vs);
+                        o[c * 3]     = M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[9];
+                        o[c * 3 + 1] = M[3] * p[0] + M[4] * p[1] + M[5] * p[2] + M[10];
+                        o[c * 3 + 2] = M[6] * p[0] + M[7] * p[1] + M[8] * p[2] + M[11];
+                    }
+                    n++;
+                }
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { free(tri); ShimLog("level mesh: scene[%d]: exception reading its triangles", si); return; }
+    free(L->tri); LmGridFree(&L->grid); L->tri = NULL; L->nTri = 0;
+    if (!n) { free(tri); return; }
+    float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
+    for (int i = 0; i < n * 3; i++) for (int c = 0; c < 2; c++) {
+        if (tri[i * 3 + c] < lo[c]) lo[c] = tri[i * 3 + c]; if (tri[i * 3 + c] > hi[c]) hi[c] = tri[i * 3 + c];
+    }
+    if (!LmGridBuild(&L->grid, tri, n, lo[0] - 0.01f, lo[1] - 0.01f, hi[0] + 0.01f, hi[1] + 0.01f, LVL_BUCKET)) { free(tri); return; }
+    L->tri = tri; L->nTri = n; L->nMeshAct = nAct; L->harvestAt = now; L->nHarvest++;
+    memcpy(L->lo, lo, 8); memcpy(L->hi, hi, 8);
+    const int cx = LmPhase(phx, nph, 0.03f, &L->ph[0]), cy = LmPhase(phy, nph, 0.03f, &L->ph[1]);
+    L->phN = cx < cy ? cx : cy;
+    L->phOk = L->phN >= 4 && L->phN * 10 >= nph * 4;
+    QueryPerformanceCounter(&t1);
+    ShimLog("level mesh: scene[%d] 0x%08X: %d static triangle meshes, %d triangles (%d shapes skipped) read in %.1f ms; "
+            "local (%.1f, %.1f)-(%.1f, %.1f); 5 m tile grid phase (%.3f, %.3f) shared by %d of %d%s",
+            si, (DWORD)scene, nAct, n, skipped, (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
+            lo[0], lo[1], hi[0], hi[1], L->ph[0], L->ph[1], L->phN, nph, L->phOk ? "" : " -- NO clear grid");
+}
+
+/* This scene's offset (world = local + offset), if it is pinned. *how: 1 = its set's
+ * estimate snapped onto the 5 m grid, 2 = its own fit snapped onto the grid, 3 = its own fit. */
+static int LvlOffset(int si, float off[2], int* how) {
+    const LevelScene28* L = &g_lvl[si];
+    if (!L->tri || g_chunkUnits != 0) return 0;
+    const float* so = SceneOffset(si);
+    if (g_lvlPn && L->phOk && (L->reg || so)) {
+        float P[2]; LvlWorldPhase(P);
+        const float* base = L->reg ? L->regOff : so;
+        for (int c = 0; c < 2; c++) off[c] = base[c] + LmWrap5(P[c] - L->ph[c] - base[c]);
+        *how = L->reg ? 2 : 1;
+        return 1;
+    }
+    if (L->reg) { off[0] = L->regOff[0]; off[1] = L->regOff[1]; *how = 3; return 1; }
+    return 0;
+}
+static const char* LvlHow(int how) {
+    return how == 1 ? "its set's estimate on the 5 m tile grid" : how == 2 ? "fitted to rays, on the 5 m tile grid"
+         : how == 3 ? "fitted to rays" : "?";
+}
+/* The scene whose triangles cover (wx, wy), preferring a fitted offset, then the newest. */
+static int LvlPick(float wx, float wy, float off[2], int* how) {
+    int best = -1, bestRank = 0;
+    for (int si = 0; si < g_sceneCount && si < 32; si++) {
+        float o[2]; int h;
+        if (!LvlOffset(si, o, &h)) continue;
+        const LevelScene28* L = &g_lvl[si];
+        const float lx = wx - o[0], ly = wy - o[1];
+        if (lx < L->lo[0] + 3.0f || lx > L->hi[0] - 3.0f || ly < L->lo[1] + 3.0f || ly > L->hi[1] - 3.0f) continue;
+        const int rank = h == 2 ? 3 : h == 3 ? 2 : 1;
+        if (best < 0 || rank > bestRank || (rank == bestRank && L->harvestAt > g_lvl[best].harvestAt)) {
+            best = si; bestRank = rank; off[0] = o[0]; off[1] = o[1]; *how = h;
+        }
+    }
+    return best;
+}
+
+typedef struct { float d; int i; } MeshKey28;
+static int MeshKeyCmp(const void* a, const void* b) {
+    const float x = ((const MeshKey28*)a)->d, y = ((const MeshKey28*)b)->d; return x < y ? -1 : x > y;
+}
+/* Burst setup: the triangles near the blast (world), bucketed and merged into convex
+ * polygons, nearest first. 1 = this burst's ground is the level triangles. */
+static int MeshBegin28(Burst28* f) {
+    if (!g_cfgMesh || !g28Cook) return 0;
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    float off[2]; int how = 0;
+    const int si = LvlPick(f->o28x, f->o28y, off, &how);
+    if (si < 0) {
+        int any = 0;
+        for (int s = 0; s < 32; s++) if (g_lvl[s].tri) any++;
+        ShimLog("  fluid[%d] burst %d: ground = ray map (v68): %s", f->fidx, f->bidx,
+                !any ? "no level triangles read yet (the game builds its chunk scenes at the first blast)"
+                : !g_lvlPn ? "the level triangles' offset isn't pinned yet (fitted to a burst's ground rays once its map is done)"
+                : "no scene with level triangles covers this spot");
+        return 0;
+    }
+    const LevelScene28* L = &g_lvl[si];
+    const float bx = f->o28x - off[0], by = f->o28y - off[1], R = F28_MESH_R;
+    const float zlo = f->rayBot28, zhi = f->mTop28 + 1.0f;
+    unsigned char* seen = (unsigned char*)calloc(L->nTri, 1);
+    float* sel = (float*)malloc(F28_MESH_MAX_TRIS * 36);
+    int n = 0, cut = 0, i0, j0, i1, j1;
+    if (seen && sel && LmGridRange(&L->grid, bx - R, by - R, bx + R, by + R, &i0, &j0, &i1, &j1))
+    for (int bj = j0; bj <= j1; bj++) for (int bi = i0; bi <= i1; bi++) {
+        const int b = bj * L->grid.w + bi;
+        for (int q = L->grid.start[b]; q < L->grid.start[b + 1]; q++) {
+            const int t = L->grid.idx[q];
+            if (seen[t]) continue;
+            seen[t] = 1;
+            const float* a = L->tri + t * 9;
+            float x0 = a[0], x1 = a[0], y0 = a[1], y1 = a[1], z0 = a[2], z1 = a[2];
+            for (int k = 1; k < 3; k++) {
+                if (a[k * 3] < x0) x0 = a[k * 3]; if (a[k * 3] > x1) x1 = a[k * 3];
+                if (a[k * 3 + 1] < y0) y0 = a[k * 3 + 1]; if (a[k * 3 + 1] > y1) y1 = a[k * 3 + 1];
+                if (a[k * 3 + 2] < z0) z0 = a[k * 3 + 2]; if (a[k * 3 + 2] > z1) z1 = a[k * 3 + 2];
+            }
+            if (z1 < zlo || z0 > zhi) continue;
+            const float ddx = bx < x0 ? x0 - bx : bx > x1 ? bx - x1 : 0.0f, ddy = by < y0 ? y0 - by : by > y1 ? by - y1 : 0.0f;
+            if (ddx * ddx + ddy * ddy > R * R) continue;
+            if (n >= F28_MESH_MAX_TRIS) { cut++; continue; }
+            float* o = sel + n * 9;
+            for (int k = 0; k < 3; k++) { o[k * 3] = a[k * 3] + off[0]; o[k * 3 + 1] = a[k * 3 + 1] + off[1]; o[k * 3 + 2] = a[k * 3 + 2]; }
+            n++;
+        }
+    }
+    free(seen);
+    MeshKey28* ks = NULL;
+    if (!n || !LmMerge(sel, n, &f->mMerged28)
+        || !LmGridBuild(&f->mGrid28, sel, n, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, F28_MB_CELL)
+        || !(ks = (MeshKey28*)malloc(f->mMerged28.nPoly * sizeof(MeshKey28) + 8))
+        || !(f->mOrd28 = (int*)malloc(f->mMerged28.nPoly * sizeof(int) + 4))
+        || !(f->mPolyD28 = (float*)malloc(f->mMerged28.nPoly * sizeof(float) + 4))) {
+        free(sel); free(ks); free(f->mOrd28); free(f->mPolyD28); f->mOrd28 = NULL; f->mPolyD28 = NULL;
+        LmMergedFree(&f->mMerged28); LmGridFree(&f->mGrid28);
+        ShimLog("  fluid[%d] burst %d: ground = ray map (v68): %s", f->fidx, f->bidx,
+                n ? "out of memory for the level triangles" : "no level triangles within reach");
+        return 0;
+    }
+    const int np = f->mMerged28.nPoly;
+    for (int i = 0; i < np; i++) {                        /* distance from the blast to the polygon's box */
+        const LmPoly* P = &f->mMerged28.poly[i];
+        float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+        for (int k = 0; k < P->nv; k++) {
+            const float* p = f->mMerged28.vert + P->v[k] * 3;
+            if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+        }
+        const float ddx = f->o28x < x0 ? x0 - f->o28x : f->o28x > x1 ? f->o28x - x1 : 0.0f;
+        const float ddy = f->o28y < y0 ? y0 - f->o28y : f->o28y > y1 ? f->o28y - y1 : 0.0f;
+        ks[i].d = sqrtf(ddx * ddx + ddy * ddy); ks[i].i = i;
+    }
+    qsort(ks, np, sizeof(MeshKey28), MeshKeyCmp);
+    for (int i = 0; i < np; i++) { f->mOrd28[i] = ks[i].i; f->mPolyD28[i] = ks[i].d; }
+    free(ks);
+    f->mTri28 = sel; f->mNTri28 = n; f->mTriCut28 = cut;
+    f->mNPoly28 = np; f->mPolyCur28 = 0;
+    f->meshScene28 = si; f->meshHow28 = how; f->meshOff28[0] = off[0]; f->meshOff28[1] = off[1];
+    QueryPerformanceCounter(&t1);
+    f->mMeshSetupMs28 = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    ShimLog("  fluid[%d] burst %d: ground = the game's level triangles: scene[%d] at offset (%.3f, %.3f) (%s); "
+            "%d triangles within %.0f m%s -> %d convex prisms to cook (%.1f ms)",
+            f->fidx, f->bidx, si, off[0], off[1], LvlHow(how), n, R, cut ? " (more cut)" : "", np, f->mMeshSetupMs28);
+    return 1;
+}
+
+/* First triangle under (wx, wy) along the cells' own ray (mTop28 down to rayBot28). */
+static int MeshDownZ28(Burst28* f, float wx, float wy, float* z) {
+    const float p0[3] = { wx, wy, f->mTop28 }, p1[3] = { wx, wy, f->rayBot28 };
+    float t;
+    if (LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) < 0) return 0;
+    *z = f->mTop28 + (f->rayBot28 - f->mTop28) * t;
+    return 1;
+}
+/* A map cell whose first ray hit (hit = 0: missed) is on the triangles needs no box. */
+static int MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz) {
+    if (!f->mesh28) return 0;
+    float mz;
+    const int has = MeshDownZ28(f, f->o28x + dx, f->o28y + dy, &mz);
+    if (!has || (hit && fabsf(mz - hz) > F28_MESH_TOL)) { f->mMeshMiss28++; return 0; }
+    if (!hit) hz = mz;
+    f->cellHas28[idx] = hit ? 1 : 3; f->cellTop28[idx] = hz;
+    if (dx == 0.0f && dy == 0.0f) f->mSurf28 = hz <= f->mBlastZ28 + 0.55f ? hz : f->mFloor28;
+    f->mMeshCells28++;
+    g_cell28 = -1;
+    return 1;
+}
+/* A wall ray hit (world) with the triangles within 10 cm along the ray. */
+static int MeshCoversWall28(Burst28* f, float px, float py, float z, float ux, float uy) {
+    const float p0[3] = { px - ux * 0.1f, py - uy * 0.1f, z }, p1[3] = { px + ux * 0.1f, py + uy * 0.1f, z };
+    float t;
+    return LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) >= 0;
+}
+
+/* A cooked convex piece from np points (local Y-up); c/h/rot = its oriented box. */
+static int AddPrism28(Burst28* f, const float* pts, int np, const float c[3], const float h[3], const float* rot) {
+    if (!g28Cook) return 0;
+    BYTE cd[0x1C]; ZeroMemory(cd, sizeof(cd));
+    U28(cd, 0x00) = np; U28(cd, 0x08) = 12; U28(cd, 0x10) = (DWORD)pts; U28(cd, 0x18) = 0x4;   /* NX_CF_COMPUTE_CONVEX */
+    void* mesh = NULL;
+    Mem28Stream st;
+    Sdk28Ready();
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        if (g28Cook(cd, &st)) mesh = ((PFN28_Make)VT28(g28Sdk, 18))(g28Sdk, NULL, &st);   /* createConvexMesh */
+    } __except(EXCEPTION_EXECUTE_HANDLER) { mesh = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    if (!mesh) return 0;
+    static Box28Desc d;                              /* reused as the convex shape desc */
+    static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    d.type = 5;
+    memcpy(d.localPose, I, 36); d.localPose[9] = d.localPose[10] = d.localPose[11] = 0.0f;
+    d.shapeFlags = 8; d.group = 0; d.materialIndex = 0; d.ccdSkeleton = NULL;
+    d.density = 1.0f; d.mass = -1.0f; d.skinWidth = -1.0f; d.userData = NULL; d.name = NULL;
+    ZeroMemory(d.groupsMask, sizeof(d.groupsMask)); d.nonInteractingCompartmentTypes = 0;
+    *(void**)&d.dims[0] = mesh;                       /* meshData  @0x6C */
+    *(DWORD*)&d.dims[1] = 0;                          /* meshFlags @0x70 */
+    return AddActor28(f, &d, c, h, rot, mesh, NULL, 0.0f);
+}
+/* One polygon as a prism: its corners, and the same pushed T into the surface. */
+static int MeshPrism28(Burst28* f, const LmPoly* P) {
+    const float* V = f->mMerged28.vert;
+    const float* n = P->n;
+    float c[3] = { 0, 0, 0 }, ztop = -1e30f;
+    for (int k = 0; k < P->nv; k++) {
+        const float* p = V + P->v[k] * 3;
+        c[0] += p[0] / P->nv; c[1] += p[1] / P->nv; c[2] += p[2] / P->nv;
+        if (p[2] > ztop) ztop = p[2];
+    }
+    float T = F28_MESH_DEPTH, t;                        /* less where the object is thinner */
+    const float p0[3] = { c[0] - n[0] * 0.002f, c[1] - n[1] * 0.002f, c[2] - n[2] * 0.002f };
+    const float p1[3] = { c[0] - n[0] * (F28_MESH_DEPTH + 0.01f), c[1] - n[1] * (F28_MESH_DEPTH + 0.01f), c[2] - n[2] * (F28_MESH_DEPTH + 0.01f) };
+    if (LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) >= 0) {
+        T = 0.002f + (F28_MESH_DEPTH + 0.008f) * t - 0.005f;
+        if (T < 0.03f) T = 0.03f; if (T > F28_MESH_DEPTH) T = F28_MESH_DEPTH;
+    }
+    float pts[LM_MAXV * 2 * 3];
+    const float nl[3] = { n[0], n[2], n[1] };                         /* world Z-up -> local Y-up */
+    for (int k = 0; k < P->nv; k++) {
+        const float* p = V + P->v[k] * 3;
+        float* a = pts + k * 3, *b = pts + (P->nv + k) * 3;
+        a[0] = p[0] - f->o28x; a[1] = p[2] - f->o28z; a[2] = p[1] - f->o28y;
+        b[0] = a[0] - nl[0] * T; b[1] = a[1] - nl[1] * T; b[2] = a[2] - nl[2] * T;
+    }
+    const int np = P->nv * 2;
+    float ax[3][3];                                      /* oriented box: an edge, the normal, their cross */
+    memcpy(ax[1], nl, 12);
+    {
+        float e[3] = { pts[3] - pts[0], pts[4] - pts[1], pts[5] - pts[2] };
+        const float d = e[0] * nl[0] + e[1] * nl[1] + e[2] * nl[2];
+        e[0] -= d * nl[0]; e[1] -= d * nl[1]; e[2] -= d * nl[2];
+        float l = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+        if (l < 1e-6f) { e[0] = nl[1]; e[1] = -nl[0]; e[2] = 0.0f; l = sqrtf(e[0] * e[0] + e[1] * e[1]); if (l < 1e-6f) { e[0] = 1.0f; e[1] = 0.0f; l = 1.0f; } }
+        ax[0][0] = e[0] / l; ax[0][1] = e[1] / l; ax[0][2] = e[2] / l;
+    }
+    ax[2][0] = ax[0][1] * ax[1][2] - ax[0][2] * ax[1][1];
+    ax[2][1] = ax[0][2] * ax[1][0] - ax[0][0] * ax[1][2];
+    ax[2][2] = ax[0][0] * ax[1][1] - ax[0][1] * ax[1][0];
+    float rot[9], cc[3] = { 0, 0, 0 }, hh[3];
+    for (int a = 0; a < 3; a++) {
+        float lo = 1e30f, hi = -1e30f;
+        for (int k = 0; k < np; k++) {
+            const float d = pts[k * 3] * ax[a][0] + pts[k * 3 + 1] * ax[a][1] + pts[k * 3 + 2] * ax[a][2];
+            if (d < lo) lo = d; if (d > hi) hi = d;
+        }
+        hh[a] = 0.5f * (hi - lo);
+        const float mid = 0.5f * (hi + lo);
+        cc[0] += ax[a][0] * mid; cc[1] += ax[a][1] * mid; cc[2] += ax[a][2] * mid;
+        rot[a] = ax[a][0]; rot[3 + a] = ax[a][1]; rot[6 + a] = ax[a][2];
+    }
+    g_kind28 = 0; g_raised28 = 0; g_cell28 = -3;         /* static; never rebuilt by the recheck */
+    g_noSBox28 = n[2] > 0.7f && ztop <= f->mFloor28 + 0.05f;
+    const int ok = AddPrism28(f, pts, np, cc, hh, rot);
+    g_noSBox28 = 0; g_cell28 = -1;
+    return ok;
+}
+/* Cook prisms nearest first, until budgetMs is used or the next is beyond maxDist. */
+static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
+    if (!f->mesh28 || f->mPolyCur28 >= f->mNPoly28) return;
+    LARGE_INTEGER t0, t, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    int did = 0;
+    while (f->mPolyCur28 < f->mNPoly28 && f->mPolyD28[f->mPolyCur28] <= maxDist) {
+        if (did) {
+            QueryPerformanceCounter(&t);
+            if ((t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart >= budgetMs) break;
+        }
+        did = 1;
+        const LmPoly* P = &f->mMerged28.poly[f->mOrd28[f->mPolyCur28++]];
+        if (MeshPrism28(f, P)) f->mPrisms28++; else f->mPrismFail28++;
+    }
+    QueryPerformanceCounter(&t);
+    f->mPrismMs28 += (t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    f->mPrismFrames28++;
+    if (f->mPolyCur28 >= f->mNPoly28 && !f->mPrismDone28) {
+        f->mPrismDone28 = 1;
+        ShimLog("  fluid[%d] burst %d: level-triangle ground done: %d prisms (%d triangles merged into %d convex polygons%s), "
+                "%.1f ms over %d frames%s", f->fidx, f->bidx, f->mPrisms28, f->mNTri28, f->mNPoly28,
+                f->mTriCut28 ? ", some cut: too many" : "", f->mPrismMs28, f->mPrismFrames28,
+                f->mPrismFail28 ? " -- some cooking FAILED" : "");
+    }
+}
+
+/* Map done: fit the offset of a scene covering this blast (not fitted yet) to the burst's
+ * ground rays, and from it the world's 5 m tile grid. */
+static void MeshAfterMap28(Burst28* f) {
+    if (!g_cfgMesh || g_nReg >= F28_REG_MAX || g_chunkUnits != 0 || f->fromCache28) return;
+    int si = -1;
+    for (int s = 0; s < g_sceneCount && s < 32; s++) {
+        const LevelScene28* L = &g_lvl[s];
+        if (!L->tri || L->reg) continue;
+        const float* so = SceneOffset(s);
+        if (!so) continue;
+        const float lx = f->o28x - so[0], ly = f->o28y - so[1];
+        if (lx < L->lo[0] + 3.0f || lx > L->hi[0] - 3.0f || ly < L->lo[1] + 3.0f || ly > L->hi[1] - 3.0f) continue;
+        if (si < 0 || L->harvestAt > g_lvl[si].harvestAt) si = s;
+    }
+    if (si < 0) return;
+    LevelScene28* L = &g_lvl[si];
+    static float smp[1024 * 3];
+    int ns = 0;
+    for (int i = 0; i < g_nCells28 && i < 1024; i++)
+        if (f->cellHas28[i] == 1) {
+            smp[ns * 3] = f->o28x + g_cells28[i].dx; smp[ns * 3 + 1] = f->o28y + g_cells28[i].dy; smp[ns * 3 + 2] = f->cellTop28[i]; ns++;
+        }
+    if (ns < F28_REG_MIN_RAYS) return;
+    const float* so = SceneOffset(si);
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    float ox, oy, cost, dist;
+    if (!LmRegister(L->tri, L->nTri, &L->grid, smp, ns, f->mTop28, so[0], so[1], 2.6f, &ox, &oy, &cost, &dist)) return;
+    QueryPerformanceCounter(&t1);
+    g_nReg++;
+    const int ok = cost <= 0.025f && dist >= 0.0015f;
+    ShimLog("level mesh: scene[%d] fitted to burst %d's %d ground rays: offset (%.3f, %.3f) (its set's estimate (%.2f, %.2f)), "
+            "fit %.1f mm, 0.3 m off +%.1f mm, %.1f ms -- %s", si, f->bidx, ns, ox, oy, so[0], so[1], cost * 1000.0f, dist * 1000.0f,
+            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
+            ok ? "USED" : cost > 0.025f ? "not used (poor fit)" : "not used (flat ground: nothing pins the offset)");
+    if (!ok) return;
+    L->reg = 1; L->regOff[0] = ox; L->regOff[1] = oy; L->regCost = cost; L->regDist = dist;
+    if (!L->phOk) return;
+    const float P[2] = { LmMod5(ox + L->ph[0]), LmMod5(oy + L->ph[1]) };
+    if (g_lvlPn) {
+        float A[2]; LvlWorldPhase(A);
+        const float ex = LmWrap5(P[0] - A[0]), ey = LmWrap5(P[1] - A[1]);
+        if (fabsf(ex) > 0.15f || fabsf(ey) > 0.15f) {
+            ShimLog("level mesh: this fit puts the world's 5 m tile grid at (%.3f, %.3f), %.2f / %.2f m from the earlier fits -- not used for the grid",
+                    P[0], P[1], ex, ey);
+            return;
+        }
+    } else { g_lvlP0[0] = P[0]; g_lvlP0[1] = P[1]; }
+    g_lvlPd[0] += LmWrap5(P[0] - g_lvlP0[0]); g_lvlPd[1] += LmWrap5(P[1] - g_lvlP0[1]); g_lvlPn++;
+    float A[2]; LvlWorldPhase(A);
+    ShimLog("level mesh: the world's 5 m tile grid is at (%.3f, %.3f) (from %d fit%s) -- every scene's offset follows from its own grid",
+            A[0], A[1], g_lvlPn, g_lvlPn > 1 ? "s" : "");
+}
+
 static void ChunkCapture233(void* scene) {
     int si = -1;
     for (int i = 0; i < g_sceneCount; i++) if (g_scenes[i] == scene) { si = i; break; }
     if (si < 0) return;
     g_nCap[si] = 0; g_capScanned[si] = 0;
+    if (g_hPhysXCore && g_chunkState >= 0) LvlHarvest(si, scene);      /* v69: its level triangles */
     if (!g_cfgChunks || g_chunkState < 0 || !g_hPhysXCore) return;
     ChunkSeed();                                                       /* v62 */
     if (g_cfgTrace && Vt233(scene, RVA233_SCENE_VT)) ChunkDiagScene(si, scene);   /* v53b (PhysXTrace=1) */
@@ -3522,6 +4041,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     if (late) { f->late28++; return; }                  /* v60: its scene is busy -- no stream/map/chunks/kick */
     if (mine == 0 && n > 0) { f->dead28 = 1; return; }  /* everything faded out */
     if (f->stream28) StreamEmit28(f, dt);               /* v58: this tick's share of the stream */
+    if (f->mesh28 && f->mPolyCur28 < f->mNPoly28) MeshStep28(f, F28_MESH_MS, 1e30f);   /* v69: more prisms */
     if (!f->mDone28) MapStep28(f, F28_MAP_RAYS_FRAME);   /* add the next ring of boxes */
     else RecheckStep28(f, F28_MAP_RAYS_FRAME);           /* drop boxes of things that moved */
     ChunkSync28(f);                                      /* v51: the game's flying chunks */
@@ -4363,6 +4883,7 @@ static void SceneSlotReset(int si) {           /* v57: a (re)used slot starts cl
     g_nCap[si] = 0; g_capScanned[si] = 0; g_capAt[si] = 0; g_prevN[si] = 0; g_nBatch[si] = 0;
     g_sceneFly[si] = 0; g_sceneSimAt[si] = g_sceneBorn[si] = GetTickCount();
     g_sceneSet[si] = 0;                        /* v63: in no set until a set claims it */
+    LvlFree(si);                               /* v69: its level triangles (read again at its first fetch) */
 }
 static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* desc) {
     (void)edx;
@@ -4560,6 +5081,9 @@ static const char* k_iniTemplate =
     "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
     "; impact point the way the game's effect files describe it (flecks don't push each other)\n"
     "Style=ball\n"
+    "; 1 = debris lands on the game's own level triangles (roads, kerbs, steps, walls), like\n"
+    ";     the card (v69); 0 = the v68 ground built from engine rays\n"
+    "LevelMesh=1\n"
     "\n"
     "[Diagnostics]\n"
     "; 1 = every 10 s, log where the game thread's time goes (module shares, physics hot spots)\n"
@@ -4598,10 +5122,11 @@ static void LoadConfig(const char* exeDir) {
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
     GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
     if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
+    g_cfgMesh    = GetPrivateProfileIntA("Debris", "LevelMesh", 1, ini) != 0;   /* v69 */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f ChunkCollision=%d Style=%s Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f ChunkCollision=%d Style=%s LevelMesh=%d Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
@@ -4609,7 +5134,7 @@ static void LoadConfig(const char* exeDir) {
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
             g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgChunks,
-            g_cfgStyle ? "stream" : "ball", g_cfgProfile, g_cfgTrace);
+            g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgProfile, g_cfgTrace);
 }
 
 /* ── DLL entry point ─────────────────────────────────────────────── */
@@ -4628,7 +5153,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v68 for GRAW (debris flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v69 for GRAW (debris lands on the game's own level triangles, as cooked prisms; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
