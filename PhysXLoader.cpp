@@ -168,11 +168,17 @@ static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (defau
  * <fluid_properties> in patch.bundle) -- what the AGEIA card was told to simulate:
  * damping 0.6, static restitution 0.3 / adhesion 0.02, dynamic 0.1 / 0.1, 1800 per
  * emitter. Low adhesion + damping = debris slides out across the ground and slows.
- * v63 look: GroundStickiness=0.9 Bounce=0.05 Damping=0. */
-#define F28_RESTITUTION      0.30f   /* static_collision_restitution (v63: 0.05)    */
-#define F28_FRICTION         0.02f   /* static_collision_adhesion (v63: 0.9)        */
-#define F28_DAMPING          0.60f   /* damping, per second (v63: 0)                */
-#define F28_DYN_RESTITUTION  0.10f   /* dynamic_collision_restitution               */
+ * v63 look: GroundStickiness=0.9 Bounce=0.05 Damping=0.
+ * v65: the same numbers don't mean the same thing in 2.8.3 (probe17, 600 particles thrown
+ * out at 6 m/s onto 0.5 m columns): 2.8 applies friction every sub-step, so 0.02 stopped
+ * sliding debris within ~1 s of landing (r90 7 m), and restitution 0.3 made 90% of it hop
+ * up to 18 cm -- neither happens on the card (user, PPU video). Friction 0.01 + damping 0.3
+ * + restitution 0: r90 ~10 m, furthest ~14 m, still sliding at 1.9 m/s 0.5 s after landing,
+ * at rest by ~4.5 s, no bounce. */
+#define F28_RESTITUTION      0.00f   /* bounce on static ground (game 0.3; v64 0.3; v63 0.05) */
+#define F28_FRICTION         0.01f   /* sliding friction (game adhesion 0.02; v64 0.02; v63 0.9) */
+#define F28_DAMPING          0.30f   /* damping, per second (game 0.6; v64 0.6; v63 0)        */
+#define F28_DYN_RESTITUTION  0.00f   /* bounce on chunks / kinematic pieces (game 0.1)        */
 #define F28_SIM_METHOD       1       /* 1 = SPH (real fluid), 2 = no interaction    */
 /* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
  * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
@@ -4508,13 +4514,13 @@ static const char* k_iniTemplate =
     "; or a fixed colour as RRGGBB hex, e.g. 201810 for blackish brown\n"
     "Color=game\n"
     "; how much debris sticks where it lands on flat ground (0-1); lower slides further.\n"
-    "; 0.02 = the game's own value (debris slides out across the ground), 0.9 = v63 look\n"
-    "GroundStickiness=0.02\n"
-    "; how much debris bounces (0-1); 0.3 = the game's own value, 0.05 = v63 look\n"
-    "Bounce=0.3\n"
+    "; 0.01 = slides out like on the AGEIA card, 0.02 = v64, 0.9 = v63 (stops where it lands)\n"
+    "GroundStickiness=0.01\n"
+    "; how much debris bounces (0-1); 0 = like the card (no bounce), 0.3 = v64, 0.05 = v63\n"
+    "Bounce=0\n"
     "; how quickly debris slows down in the air and while sliding (0-5, per second);\n"
-    "; 0.6 = the game's own value, 0 = v63 look\n"
-    "Damping=0.6\n"
+    "; 0.3 = like the card, 0.6 = v64, 0 = v63\n"
+    "Damping=0.3\n"
     "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
     "SlideStickiness=0.1\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
@@ -4590,7 +4596,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v64 for GRAW (the game's own slide/bounce/damping, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v65 for GRAW (debris slides out like on the AGEIA card, no bounce, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
