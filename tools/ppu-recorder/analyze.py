@@ -17,7 +17,7 @@ import struct
 import sys
 
 R_SDK, R_SCENE, R_SIMULATE, R_FLUID, R_FLUID_REL, R_EMITTER, R_EMITTER_REL, R_WRITEDATA, \
-    R_PARTICLES, R_ACTORS, R_ACTOR_INFO, R_FETCH, R_NOTE = range(1, 14)
+    R_PARTICLES, R_ACTORS, R_ACTOR_INFO, R_FETCH, R_NOTE, R_TRIMESH = range(1, 15)
 KINDS = {0: "unknown", 1: "sphere", 2: "box", 3: "capsule", 4: "convex", 5: "plane", 6: "triangle mesh"}
 
 
@@ -80,6 +80,7 @@ def main():
     live = {}         # fluid ptr -> current key
     scenes = {}
     actor_info = []
+    trimeshes = []    # recorder v2: (t, mesh, nVerts, nTris, min, max)
     actor_frames = 0
     moving = {}       # scene -> list of (t, n)
     notes = []
@@ -180,6 +181,12 @@ def main():
                 shapes.append((rva, kind, d, nv))
                 o += 72 + nv * 12
             actor_info.append((t, sc, a, dyn, m[9:12], shapes))
+        elif typ == R_TRIMESH:                  # recorder v2: a triangle mesh's vertices and triangles
+            mp, nv, nt, tf = struct.unpack_from("<IIII", p, 0)
+            vs = struct.unpack_from("<%df" % (nv * 3), p, 16)
+            xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]
+            trimeshes.append((t, mp, nv, nt, (min(xs), min(ys), min(zs)) if nv else (0, 0, 0),
+                              (max(xs), max(ys), max(zs)) if nv else (0, 0, 0)))
 
     if csv_p:
         csv_p.close()
@@ -208,6 +215,12 @@ def main():
             len(st), kinds(st) or "-", len(dy), kinds(dy) or "-", actor_frames))
         for sc, lst in moving.items():
             print("  scene %08X: up to %d actors moving in one frame" % (sc, max(n for _, n in lst)))
+    if trimeshes:
+        print("\n== triangle meshes recorded: %d (%d triangles in all)" % (len(trimeshes), sum(x[3] for x in trimeshes)))
+        for t, mp, nv, nt, lo, hi in trimeshes[:40]:
+            print("  %8.2f s  mesh %08X  %6d verts %6d tris  local box (%.1f %.1f %.1f)-(%.1f %.1f %.1f)" % (t, mp, nv, nt, *lo, *hi))
+        if len(trimeshes) > 40:
+            print("  ...")
 
     for key, f in sorted(fluids.items(), key=lambda kv: kv[1]["t"]):
         fl = key[0]

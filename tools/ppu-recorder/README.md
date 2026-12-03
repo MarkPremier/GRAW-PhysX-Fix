@@ -66,3 +66,17 @@ The output has these parts:
 `--csv` writes every particle and every moving chunk to CSV for plotting.
 
 Units are the fluid's own frame: metres, Z up.
+
+## Recording format v2 (v69)
+
+- **Actor re-use:** an actor is described again when its address comes back in the same
+  scene with a different shape count or first shape. GRAW releases and re-creates actors
+  all the time, and v1 described each address only once, so it missed most of the
+  geometry.
+- **Triangle meshes:** for a triangle-mesh shape, the actor description's size field holds
+  the mesh pointer, the vertex count and the triangle count (as u32). Each mesh's
+  vertices and triangles go once into an `R_TRIMESH` record (type 14):
+  - mesh pointer, vertex count, triangle count, triangle format;
+  - the vertices as floats, in mesh-local game units;
+  - the triangles as u32 indices.
+- **analyze.py:** lists the recorded meshes with their sizes and local bounds.

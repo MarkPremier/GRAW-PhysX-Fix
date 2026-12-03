@@ -1,0 +1,341 @@
+# Handoff notes for coding agents (Codex, Claude, ...)
+
+Read this first. It covers how the fix works, how to build and test it, the binary
+facts we rely on, and where the work stands. User-facing docs are `README.md` and
+`release/INSTALL.txt`.
+
+## Ground rules
+
+- **Commits:** author `Mark P <95424852+MarkPremier@users.noreply.github.com>`. Never put
+  the owner's real e-mail address in commits, files or requests.
+- **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
+  every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
+  The latest release is v63; everything since is local commits.
+- **Settings to keep:**
+  - The 6 m/s debris throw (`ThrowScale 1`).
+  - The owner plays with `Style=ball`.
+- **The goal:** debris that looks like GRAW on a real AGEIA PPU (see the screenshots and
+  video the owner supplied). Dense, it slides and flows out across the ground, stops only
+  against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
+  has no PPU card.
+
+## What the fix is
+
+`PhysXLoader.cpp` builds a replacement `PhysXLoader.dll`, 32-bit, for GRAW 1. GRAW was
+built against AGEIA PhysX 2.3.3 and passes SDK version 0x02030300.
+
+- **Rigid bodies:** these calls go to NVIDIA's legacy 2.3.3 core
+  (`C:\Program Files (x86)\NVIDIA Corporation\PhysX\Engine\v2.3.3\PhysXCore.dll`).
+- **Fluids:** the 2.3.3 software core can't run the game's PPU-only fluids (debris,
+  sparks). The shim fakes the 2.3.3 fluid and emitter objects the game sees. Each blast
+  ("burst") runs as a real **PhysX 2.8.3 CPU fluid** in its own 2.8.3 scene:
+  - 2.8.3's `PhysXCore.dll` and `PhysXCooking.dll` are loaded next to the 2.3.3 core.
+  - Scenes are pooled, and steps run on PhysX's own thread during the game's frame.
+  - A worker thread does the clean-up.
+- **Particle positions:** each frame they are copied back into the game's
+  `NxParticleData` buffers (`setParticlesWriteData`), and the game renders them.
+- **Ground:** the 2.8.3 scene doesn't have the level, so the shim maps it.
+  - It casts rays with GRAW's own Diesel `RayQuery` (world centimetres, Z-up) on a
+    cell grid around the blast. 14 m scan radius, cells fine near the blast.
+  - Each cell becomes a static box column, or a cooked convex slope piece on slopes.
+  - Horizontal rays in height bands become wall boxes.
+  - Scans are cached per spot and replayed for repeat blasts.
+- **Local 2.8.3 frame:** Y-up, origin at the blast X/Y,
+  `local = (wx - blastX, wz - o28z, wy - blastY)`. This swap of Y and Z is a reflection:
+  triangle winding flips, so swap two indices when converting game triangles.
+- **Chunk twins:** GRAW's flying chunks (real 2.3.3 actors) are copied into each burst
+  as kinematic twins (box, sphere, capsule, cooked convex), so debris piles against them.
+  - GRAW's 2.3.3 "chunk" scenes are offset from the world, and the shim measures an
+    offset per *set*. GRAW builds 3 scenes per set: 2 chunk scenes and 1 fluid scene.
+    See `ChunkSeed`, `OffSetEstimate`, `ChunkCalibrate`.
+  - The seed is the blast that made the set, which suggests the game centres each new
+    set on a blast.
+- **Fallback:** a built-in particle sim (v44), used if 2.8.3 can't load.
+- **Settings:** in `PhysXShim.ini` (template in the repo; the game folder has its own).
+  The log is `PhysXShim.log` in the game folder.
+
+## Build and test loop
+
+- **Shim:** run `build.bat` in the repo root. It finds VS 2026 (`...\Microsoft Visual
+  Studio\18\Community\VC\Auxiliary\Build\vcvars32.bat`) or 2022. Output:
+  `PhysXLoader.dll` in the repo root. From PowerShell or bash, call it through `cmd /c`
+  with the full path. If that fails, call `vcvars32.bat`, then
+  `cl /nologo /O2 /MT /W3 /LD /D _CRT_SECURE_NO_WARNINGS PhysXLoader.cpp /Fe:PhysXLoader.dll /link /DEF:PhysXLoader.def advapi32.lib /MACHINE:X86`.
+- **Game folder:** `C:\Program Files (x86)\Ubisoft\Ghost Recon Advanced Warfighter`.
+  During development:
+  - `PhysXLoader.dll` is the **recorder** (`tools/ppu-recorder`, pass-through).
+  - `PhysXLoader.real.dll` is the **shim build under test**.
+  - Older builds are kept as `PhysXLoader.dll.vNN`.
+  - To test a new shim, copy it over `PhysXLoader.real.dll` and keep a backup of the
+    previous one.
+- **Each run produces:**
+  - `PhysXShim.log`: the shim's own log, with a version banner at the top and per-burst
+    map stats.
+  - `PhysXRecord-<date>-<time>.bin/.log`: the recorder's output. Read it with
+    `python tools/ppu-recorder/analyze.py <bin>` (per-fluid desc, timeline of spread,
+    height, speed, rest/slide/air) and `topdown.py <bin> <outdir> --times 0.5,1,2,3,4`
+    (BMP top-down debris maps).
+- **Testing is manual:** only the owner can play. After building, install, commit
+  locally, and ask them to test (throw grenades on open road, at kerbs, next to walls,
+  on slopes and stairs).
+- **Python:** has `pefile` and `capstone`. Don't use `python -I` for the RE scripts,
+  because capstone is a user-site package.
+- **Bash heredocs:** they turn `\\n` inside Python string literals into real newlines and
+  break C sources. Write scripts with a file-writing tool instead.
+
+## Tools
+
+| Folder | What |
+|---|---|
+| `tools/ppu-recorder` | Pass-through `PhysXLoader.dll` that records particles, fluid/emitter descs, actors and triangle meshes; `analyze.py`, `topdown.py`. See its README (format v2) |
+| `tools/physx28-probe` | Stand-alone 2.8.3 experiments (`probeNN.cpp`, header comment = question + usage). `probe17` = slide/bounce tuning on boxes; `probe18` = triangle mesh vs convex prisms vs box ground (see below) |
+| `tools/physx233-re` | Disassembly scripts that mapped the 2.3.3 vtables (no headers/RTTI). See its README |
+
+**Building a probe:**
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars32.bat"
+cl /nologo /O2 /EHsc probe18.cpp /Fe:probe18.exe
+```
+
+Probes load the installed NVIDIA 2.8.3 runtime from `C:\Program Files (x86)\NVIDIA
+Corporation\PhysX\Engine\v2.8.3\`.
+
+## Binary facts
+
+### PhysX 2.3.3 (game side, NVIDIA legacy core)
+
+**Vtable slots:**
+
+| Object | Slots |
+|---|---|
+| SDK | 4 `createScene` |
+| Scene | 27 `getNbActors`, 28 `getActors`, 69 `createFluid`, 70 `releaseFluid`, 81 `simulate`, 83 `fetchResults` |
+| Fluid | 1 `createEmitter`, 2 `releaseEmitter`, 9 `setParticlesWriteData` |
+| Actor | 9 `getGlobalPose(NxMat34*)`, 19 `getNbShapes`, 20 `getShapes`, 25 `readActorFlag`, 26 `isDynamic` |
+| Shape (all kinds) | 6 `getFlag(mask)`, 10 `getLocalPose`, 16 `getGlobalPose` |
+| Box | 34 `getDimensions(out)` |
+| Sphere | 34 `getRadius` |
+| Capsule | 35 `getRadius`, 37 `getHeight` |
+| Convex | 34 `getConvexMesh` |
+| Triangle mesh | 34 `getTriangleMesh` |
+| Mesh, convex or triangle | 2 `getCount`, 3 `getFormat`, 4 `getBase`, 5 `getStride`, each called with `(submesh 0, array)` |
+
+Mesh arrays: 0 = triangles (int, stride 12), 1 = vertices (float, stride 12).
+
+**Vtable RVAs in the known core:**
+
+| Object | RVA |
+|---|---|
+| Scene | 0x12B190 |
+| Actor | 0x1277D0 |
+| Sphere | 0x126F08 |
+| Box | 0x126FB0 |
+| Capsule | 0x127058 |
+| Convex shape | 0x127108 |
+| Plane | 0x126E68 |
+| Triangle-mesh shape | 0x1271A8 |
+| Convex mesh | 0x128B18 |
+| Triangle mesh | 0x12B800 |
+| SDK | 0x129C18 |
+
+Always check an object's vtable against these RVAs before calling into it (`Vt233()`).
+
+**Game's NxFluidDesc (2.3.3), as recorded:**
+
+| Offset | Field | Value |
+|---|---|---|
+| 0x44 | maxParticles | 2000 |
+| 0x48 | restParticlesPerMeter | 50 |
+| 0x4C | restDensity | 1000 |
+| 0x50 | kernelRadiusMultiplier | 1.2 |
+| 0x54 | motionLimit | 3.6 |
+| 0x5C | stiffness | 0.1 |
+| 0x60 | viscosity | 30 |
+| 0x64 | damping | 0.6 |
+| 0x68–0x70 | externalAcceleration | (0, 0, 6800) |
+| 0x74 | staticRestitution | 0.3 |
+| 0x78 | staticAdhesion | 0.02 |
+| 0x7C | dynamicRestitution | 0.1 |
+| 0x80 | dynamicAdhesion | 0.1 |
+| 0x8C | simulationMethod | 2 (no particle interaction) |
+| 0x90 | collisionMethod | 3 |
+
+The shim's `FD_EXTERNAL_ACCEL 0x74` is wrong; only the v44 fallback uses it.
+NxSceneDesc 2.3.3: gravity at +0x04, simType at +0x30.
+
+**Emitter desc:**
+
+| Offset | Field |
+|---|---|
+| 0x24 | pos |
+| 0x38 | maxParticles |
+| 0x54 | randomAngle |
+| 0x58 | velocity |
+| 0x5C | rate |
+| 0x60 | lifetime |
+
+The game's emitters: 600 cm/s, 4000/s, max 1800, life 5 s.
+
+**Effect file:** it asks the game to mirror level triangles within 6 m into the fluid scene:
+
+```xml
+<sample mirror_radius="600" slot_mask="1 13 20 15 16 17" dynamic="true" collide_as_ray="true" min_area="1000"/>
+```
+
+### PhysX 2.8.3 (debris side)
+
+**Vtable slots:**
+
+| Object | Slots |
+|---|---|
+| SDK | 4 `createScene`, 5 `releaseScene`, 8 `createTriangleMesh`, 9 `releaseTriangleMesh`, 18 `createConvexMesh`, 19 `releaseConvexMesh` |
+| Scene | 7 `createActor`, 126 `createFluid`, 140 `simulate`, 142 `fetchResults` |
+
+**Cooking** (`PhysXCooking.dll`): `NxInitCooking(NULL, stream)`,
+`NxCookConvexMesh(desc, stream)`, `NxCookTriangleMesh(desc, stream)`. Use an in-memory
+`NxStream`: `Mem28Stream` in the shim, `MemStream` in `probe18`.
+
+**Desc layouts:**
+
+- **NxSimpleTriangleMesh:**
+  - 0x00 numVertices
+  - 0x04 numTriangles
+  - 0x08 pointStride
+  - 0x0C triangleStride
+  - 0x10 points
+  - 0x14 triangles
+  - 0x18 flags
+- **NxTriangleMeshDesc:** adds materialIndexStride 0x1C, materialIndices 0x20,
+  heightFieldVerticalAxis 0x24, heightFieldVerticalExtent 0x28, pmap 0x2C,
+  convexEdgeThreshold 0x30. Size 0x34.
+- **NxConvexMeshDesc:** 0x1C bytes; flags 4 = `NX_CF_COMPUTE_CONVEX`.
+- **Shape desc:** the NxShapeDesc base has a vptr, and its type is at +4. Mesh and convex
+  data sit at +0x6C, meshFlags at +0x70, paging at +0x74. Shape types: 2 box, 5 convex,
+  6 triangle mesh.
+- **NxFluidDesc (0x15C):**
+
+  | Offset | Field |
+  |---|---|
+  | 0x40 | maxParticles |
+  | 0x48 | restPPM |
+  | 0x4C | restDensity |
+  | 0x50 | kernelRadiusMultiplier |
+  | 0x54 | motionLimit |
+  | 0x58 | collisionDistanceMultiplier |
+  | 0x5C | packetSizeMultiplier |
+  | 0x60 | stiffness |
+  | 0x64 | viscosity |
+  | 0x6C | damping |
+  | 0x90 | staticRestitution |
+  | 0x94 | staticFriction (2.3 "adhesion"; applied per sub-step, so far stronger than it sounds) |
+  | 0xA0 | dynamicRestitution |
+  | 0xA4 | dynamicFriction |
+  | 0xB0 | collisionResponse |
+  | 0xB4 | simulationMethod |
+  | 0xB8 | collisionMethod |
+  | 0x13C | flags |
+
+  The particle write data follows.
+
+## Where the tuning stands (v68, installed as PhysXLoader.real.dll)
+
+The owner's feedback drove each version:
+
+| Version | Feedback | Changes |
+|---|---|---|
+| v64 | — | Took the game's own slide, bounce and damping from the recorded desc |
+| v65 | "particles don't slide out far enough and they bounce a bit" | Restitution 0, lower friction |
+| v66 | "don't flow out far enough and not as dense" | Full 5 s life, even launch speed (±10%), further slide, 14 m scan, 1800 particles |
+| v67 | "move too much… like ants… squares" | `simulationMethod 2` (no particle interaction, as the game asks); flat ground heights snapped to shared levels (`F28_FLAT_SNAP`) |
+| v68 | "strips… swarm to one side… bunch up off a curb" | Kerb-ramp corners snap onto the same levels as the flat boxes (`SnapLevel28`) |
+
+**Current v68 constants:**
+
+| Constant | Value |
+|---|---|
+| `F28_RESTITUTION` | 0 |
+| `F28_FRICTION` | 0.008 |
+| `F28_DAMPING` | 0.30 |
+| `F28_DYN_RESTITUTION` | 0 |
+| `F28_LIFE_SCALE` | 1 |
+| `F28_LIFE_MIN` | 0.95 |
+| `F28_SPEED_JITTER` | 0.2 |
+| `F28_SIM_METHOD` | 2 |
+| `F28_FLAT_SNAP` | 0.04 |
+| `F28_SLOPE_ADHESION` | 0.02 |
+| `F28_MAP_RADIUS` | 14 |
+| `F28_WALL_RANGE` | 13 |
+| `BURST_COUNT` | 1800 |
+
+The ini can override `Bounce`, `Damping`, `GroundStickiness` and `SlideStickiness`.
+
+**Why the strips, steps and kerb pile-ups remain:** the card collided with the game's
+real triangles; the fix collides with ray-built boxes. That is the next step.
+
+## Current work: use the game's own level triangles as the debris ground (v69)
+
+The plan approved by the owner has four steps:
+
+1. **Done:** recorder v2 re-describes actors on address reuse and dumps triangle meshes.
+   It is built and installed as the game's `PhysXLoader.dll`; the old recorder is
+   backed up as `PhysXLoader.dll.rec1`.
+2. **Done:** the 2.3.3 triangle-mesh accessors are mapped (see Binary facts).
+3. **Done:** `probe18`, a 2.8.3 fluid on a cooked ground. Results:
+   - **A plain static triangle mesh is not usable.**
+     - 2.8.3 software fluids only collide with a static triangle mesh in fluid packets
+       whose x index ≤ 0, i.e. world x < packet size (16 × kernel radius = 0.96 m at
+       `restPPM` 20).
+     - Anywhere at positive x every particle falls through. This doesn't depend on mesh
+       position, size, tessellation, double-sided or paging flags, or y/z.
+     - Even at negative x, particles slip through the seam where a road meets a vertical
+       kerb face, because the mesh is one-sided with no volume.
+     - Reversed winding: everything falls through.
+   - **One cooked convex prism per triangle works:** the triangle extruded 0.3 m along
+     its inward normal. There are no leaks anywhere, the kerb holds, and the slide
+     matches a flat box slab (r50 7.46 m vs 7.74 m after 5 s over 840 seams).
+     - Cost is ~0.037 ms per prism to cook and add (840 in 31 ms). Convex meshes are
+       SDK-level, so cache them per world triangle and reuse them across blasts.
+     - Merging coplanar triangle pairs would halve the count.
+4. **To do:** feed those prisms from the game's own geometry. Two candidate sources:
+   - **The fluid scene's static actors:** world frame, no offset. These are what the
+     effect file's `sample mirror_radius=600` asks for, so they are the most authentic.
+     A v67 recording saw static convex pieces there once.
+   - **The chunk scenes' static triangle meshes, boxes and capsules:** physics frame =
+     world − set offset. There are 15–22 per scene. The offset is only an estimate
+     (about 1 m off once) and needs centimetre accuracy for ground. Align it with the
+     ray hits the shim already casts (floor rays plus the 16 "low" rays), or prove the
+     set origin equals the creating blast's position exactly.
+
+   **Next:** get one recording with recorder v2, then read it with `analyze.py`. The
+   "triangle meshes recorded" section and the per-scene actor descriptions show which
+   scene has the triangles near the blast, how many there are, and when they appear
+   (before or after `createEmitter`).
+
+   **Then implement it in the shim:**
+   - **Harvest:** right after each game scene's fetch, like `ChunkCapture233`, copy the
+     static triangles in world coordinates. Re-harvest when the actor count changes.
+   - **Per burst:** take the triangles within the map radius and the height window, and
+     check them against the ray floor (fall back to the ray map on any mismatch).
+   - **Build prisms:** fix the winding for the axis swap, and extrude along the game
+     normal mapped to local.
+   - **Skip covered cells:** skip the ray cells the prisms cover. Keep the wall rays
+     (the spawn push uses them) and the chunk twins.
+   - **Log it:** prisms built, cached and reused, and cells skipped.
+
+   Bump the banner to v69, build, install as `PhysXLoader.real.dll`, commit locally,
+   and ask the owner to test.
+
+## Code map (`PhysXLoader.cpp`, ~4.5k lines)
+
+| Area | Functions |
+|---|---|
+| 2.8.3 loading | `Init28`, `Scene28Desc`, `Mem28Stream`, `g28Cook`, `DrainMeshes28` |
+| Burst start, staged across frames | `Start28Setup` → `Start28Walls` / `Start28Replay` → `Start28Cells` → `Start28Spawn`; `Create28` |
+| Ground map | `MapCellOne28` (columns, split cells), `ConvexSlope28`, `SlopeCorner28`, `SnapLevel28`, `AddBox28`, `AddConvex28`, `MapWallDir28`, `MapStep28` (per frame), `RecheckStep28`, `CacheStore28` / `CacheFind28` / `CacheReplay*` |
+| Chunks | `ChunkCapture233` (per game scene after its fetch), `ChunkSnapshot28`, `ChunkSync28`, `ChunkTwin28`, `ChunkConvex28`, offset sets (`OffSet28`, `SceneOffset`, `ChunkSeed`, `ChunkCalibrate`) |
+| Per frame | `TickBurst28`, `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
+| Hooks | `Hook_CreateFluid`, `Hook_CreateEmitter`, `Hook_SetParticlesWriteData`, `Hook_ReleaseEmitter`, `Hook_ReleaseFluid`; the version banner is near `ShimLog("=== PhysX Shim v..` |
+
+Edits are usually small scripted replacements (assert the old text occurs exactly once,
+then replace). Every version bumps the banner and the ini template comments.

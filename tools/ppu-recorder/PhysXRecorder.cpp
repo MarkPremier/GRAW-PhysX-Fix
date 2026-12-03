@@ -28,13 +28,14 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
-#define REC_VERSION 1
+#define REC_VERSION 2   /* v2: actors re-described on address re-use; R_TRIMESH */
 
 enum {
     R_SDK = 1, R_SCENE = 2, R_SIMULATE = 3, R_FLUID = 4, R_FLUID_REL = 5, R_EMITTER = 6,
     R_EMITTER_REL = 7, R_WRITEDATA = 8, R_PARTICLES = 9, R_ACTORS = 10, R_ACTOR_INFO = 11,
-    R_FETCH = 12, R_NOTE = 13
+    R_FETCH = 12, R_NOTE = 13, R_TRIMESH = 14
 };
 
 /* known 2.3.3 PhysXCore (NVIDIA's legacy copy of AGEIA's build) vtable RVAs */
@@ -46,6 +47,13 @@ enum {
 #define RVA_CONVEX_VT  0x127108
 #define RVA_PLANE_VT   0x126E68
 #define RVA_TRIMESH_VT 0x1271A8
+/* NxTriangleMesh (public wrapper): [2] getCount [3] getFormat [4] getBase [5] getStride
+ * (submesh 0; array 0 = triangles, NX_FORMAT_INT = 4, stride 12; array 1 = vertices,
+ * NX_FORMAT_FLOAT = 1, stride 12) -- same slots as NxConvexMesh; from the disassembly of
+ * the internal mesh 0x125950 (tools/physx233-re/vt233n.py). Trimesh shape [34] getTriangleMesh. */
+#define RVA_TRIMESHMESH_VT 0x12B800
+#define MAX_TRI_VERTS  65536
+#define MAX_TRIS       131072
 
 #define ACTIVE_MS      12000   /* record actors this long after the last createEmitter */
 #define MAX_PARTICLES  8192
@@ -194,18 +202,70 @@ static FluidRec* FindFluid(void* f) {
     return NULL;
 }
 
-/* seen actors (static ones are described once; dynamic ones once, then poses) */
+/* seen actors (static ones are described once; dynamic ones once, then poses).
+ * v2: keyed by (scene, actor) and a signature (shape count + first shape pointer): GRAW
+ * releases and re-creates actors all the time and the allocator hands out the same
+ * addresses, so v1 (actor pointer only) never described a re-used address again and
+ * recordings missed most of the geometry the game copied into the debris scenes. */
 #define SEEN_N 16384
 static void* g_seen[SEEN_N];
+static void* g_seenScene[SEEN_N];
+static DWORD g_seenSig[SEEN_N];
 static float g_lastPos[SEEN_N][3];
-static int SeenSlot(void* a, int* isNew) {
-    DWORD h = ((DWORD)a >> 4) * 2654435761u;
+static int SeenSlot(void* scene, void* a, DWORD sig, int* isNew) {
+    DWORD h = (((DWORD)a >> 4) ^ ((DWORD)scene >> 6)) * 2654435761u;
     for (int k = 0; k < 64; k++) {
         int i = (h + k) & (SEEN_N - 1);
-        if (g_seen[i] == a) { *isNew = 0; return i; }
-        if (!g_seen[i]) { g_seen[i] = a; *isNew = 1; g_lastPos[i][0] = 1e30f; return i; }
+        if (g_seen[i] == a && g_seenScene[i] == scene) {
+            if (g_seenSig[i] != sig) { g_seenSig[i] = sig; *isNew = 1; g_lastPos[i][0] = 1e30f; }
+            else *isNew = 0;
+            return i;
+        }
+        if (!g_seen[i]) { g_seen[i] = a; g_seenScene[i] = scene; g_seenSig[i] = sig; *isNew = 1; g_lastPos[i][0] = 1e30f; return i; }
     }
     *isNew = 0; return -1;
+}
+
+/* triangle meshes recorded so far (mesh pointer + counts: a re-used address with other
+ * counts is recorded again) */
+#define MESH_N 4096
+static struct { void* m; DWORD nv, nt; } g_meshSeen[MESH_N];
+static int g_nMeshSeen = 0;
+static long g_nTrimeshRecs = 0;
+static BYTE* g_meshBuf = NULL;
+/* R_TRIMESH: mesh ptr, nVerts, nTris, triFormat (4 int / 3 short), then nVerts * 3 floats
+ * (mesh-local, game units), then nTris * 3 u32 indices. */
+static void RecordTriMesh(void* mm, DWORD* nvOut, DWORD* ntOut) {
+    *nvOut = *ntOut = 0;
+    if (!mm || !g_coreKnown || (DWORD)*(void**)mm - g_coreBase != RVA_TRIMESHMESH_VT) return;
+    DWORD nv = ((PFN_U2)VT(mm, 2))(mm, NULL, 0, 1), nt = ((PFN_U2)VT(mm, 2))(mm, NULL, 0, 0);
+    DWORD vf = ((PFN_U2)VT(mm, 3))(mm, NULL, 0, 1), tf = ((PFN_U2)VT(mm, 3))(mm, NULL, 0, 0);
+    DWORD vs = ((PFN_U2)VT(mm, 5))(mm, NULL, 0, 1), ts = ((PFN_U2)VT(mm, 5))(mm, NULL, 0, 0);
+    const BYTE* v = (const BYTE*)((PFN_P2)VT(mm, 4))(mm, NULL, 0, 1);
+    const BYTE* t = (const BYTE*)((PFN_P2)VT(mm, 4))(mm, NULL, 0, 0);
+    *nvOut = nv; *ntOut = nt;
+    for (int i = 0; i < g_nMeshSeen; i++)
+        if (g_meshSeen[i].m == mm && g_meshSeen[i].nv == nv && g_meshSeen[i].nt == nt) return;
+    if (!v || !t || vf != 1 || vs < 12 || (tf != 4 && tf != 3) || ts < (tf == 4 ? 12u : 6u)) return;
+    if (nv > MAX_TRI_VERTS || nt > MAX_TRIS) { Log("triangle mesh %08X too big to record: %u verts, %u tris", (DWORD)mm, nv, nt); return; }
+    if (!g_meshBuf) g_meshBuf = (BYTE*)malloc(16 + MAX_TRI_VERTS * 12 + MAX_TRIS * 12);
+    if (!g_meshBuf) return;
+    DWORD n = 0;
+    *(DWORD*)(g_meshBuf + n) = (DWORD)mm; n += 4;
+    *(DWORD*)(g_meshBuf + n) = nv; n += 4;
+    *(DWORD*)(g_meshBuf + n) = nt; n += 4;
+    *(DWORD*)(g_meshBuf + n) = tf; n += 4;
+    for (DWORD k = 0; k < nv; k++) { memcpy(g_meshBuf + n, v + k * vs, 12); n += 12; }
+    for (DWORD k = 0; k < nt; k++) {
+        DWORD* o = (DWORD*)(g_meshBuf + n);
+        if (tf == 4) memcpy(o, t + k * ts, 12);
+        else { const WORD* w = (const WORD*)(t + k * ts); o[0] = w[0]; o[1] = w[1]; o[2] = w[2]; }
+        n += 12;
+    }
+    Rec(R_TRIMESH, g_meshBuf, n);
+    g_nTrimeshRecs++;
+    int slot = g_nMeshSeen < MESH_N ? g_nMeshSeen++ : (int)(g_nTrimeshRecs % MESH_N);
+    g_meshSeen[slot].m = mm; g_meshSeen[slot].nv = nv; g_meshSeen[slot].nt = nt;
 }
 
 static void HookFluidVtable(void* fluid);
@@ -244,6 +304,12 @@ static void DescribeActor(void* scene, void* a, int dyn) {
             if (kind == 2) ((PFN_Out)VT(s, 34))(s, NULL, d);
             else if (kind == 1) d[0] = ((PFN_F0)VT(s, 34))(s, NULL);
             else if (kind == 3) { d[0] = ((PFN_F0)VT(s, 35))(s, NULL); d[1] = ((PFN_F0)VT(s, 37))(s, NULL); }
+            else if (kind == 6) {      /* v2: d = mesh pointer, vertex count, triangle count (as u32) */
+                void* mm = ((PFN_P0)VT(s, 34))(s, NULL);
+                DWORD cv = 0, ct = 0;
+                RecordTriMesh(mm, &cv, &ct);
+                ((DWORD*)d)[0] = (DWORD)mm; ((DWORD*)d)[1] = cv; ((DWORD*)d)[2] = ct;
+            }
             else if (kind == 4) {
                 void* mm = ((PFN_P0)VT(s, 34))(s, NULL);
                 if (mm) {
@@ -278,10 +344,14 @@ static void RecordActors(void* scene) {
     if (na > MAX_ACTORS) na = MAX_ACTORS;
     DWORD n = 8, cnt = 0;
     for (DWORD i = 0; i < na; i++) {
-        void* a = NULL; int dyn = 0;
-        __try { a = acts[i]; dyn = ((PFN_B0)VT(a, 26))(a, NULL) ? 1 : 0; }
+        void* a = NULL; int dyn = 0; DWORD sig = 0;
+        __try {
+            a = acts[i]; dyn = ((PFN_B0)VT(a, 26))(a, NULL) ? 1 : 0;
+            DWORD ns = ((PFN_U0)VT(a, 19))(a, NULL); void** sh = ((PFN_PP)VT(a, 20))(a, NULL);
+            sig = (ns << 24) ^ (ns && sh ? (DWORD)sh[0] : 0);
+        }
         __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
-        int isNew = 0, si = SeenSlot(a, &isNew);
+        int isNew = 0, si = SeenSlot(scene, a, sig, &isNew);
         if (isNew) DescribeActor(scene, a, dyn);
         if (!dyn || si < 0) continue;
         float m[12];
@@ -414,8 +484,8 @@ static int __fastcall H_Fetch(void* scene, void* edx, unsigned type, unsigned bl
     static DWORD lastSum = 0; DWORD now = GetTickCount();
     if (now - lastSum > 10000) {
         lastSum = now;
-        Log("so far: %ld fluids, %ld emitters, %ld particle frames, %ld actor frames", g_nFluids, g_nEmitters,
-            g_nParticleRecs, g_nActorRecs);
+        Log("so far: %ld fluids, %ld emitters, %ld particle frames, %ld actor frames, %ld triangle meshes", g_nFluids, g_nEmitters,
+            g_nParticleRecs, g_nActorRecs, g_nTrimeshRecs);
     }
     return r;
 }
