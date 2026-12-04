@@ -623,6 +623,48 @@ The plan approved by the owner has four steps:
   - Damping 0.15 at 4.32 only reached r50 5.1 m.
 - Backup of v74: `PhysXLoader.dll.v74`.
 
+### PPU video: how fast the card's flecks moved (2026-12-04)
+
+The owner asked why the card spread so far with a 4.32 m/s cap.
+
+**Video and method**
+- Video: `Recording 2026-12-03 234615.mp4`, 30 fps, blast at 7.45 s.
+- About 1 frame in 5 is a duplicate; drop them and use real timestamps.
+- Scale:
+  - Horizon at y 413, a level camera (the kerb stripes fit it).
+  - Eye height 1.8 m; the truck's 4.4 m wheelbase and 1.04 m wheels agree.
+  - f = 1200 px, from the vanishing points of the square checker tiles; the kerb
+    stripes give 1220. That is about a 63° horizontal FOV.
+  - The truck is about 23 m from the camera.
+- Specks: OpenCV blackhat blobs, linked with a constant-velocity tracker (3 px gate,
+  at least 5 frames), on the road left of the gun.
+
+**Results**
+- Flecks reach about 10 m from the blast by 1.7 s and are still doing 3.5 m/s there.
+  - A 4.32 cap can't do that: that is over 7.3 m in 1.7 s.
+- Median ground speed: 2.5 m/s at 1.5–2 s, 1.9 at 2–2.5, 1.3 at 2.5–3, 1.0 at 3–3.5,
+  0.7 at 3.5–4.
+- They stop about 12–13 m out, against the near kerb.
+- Speeds fall smoothly, with no constant-speed plateau. So the "cap only limits each
+  step, the 600 m/s survives inside" idea is wrong.
+- 2.8's limit cuts the speed itself: probe19 launched at 600 m/s gives the same spread as
+  at 4.32.
+
+**What fits**
+- A launch of about 8.6 m/s, which is 7.2 cm per step at 120 steps/s.
+- So the card most likely stepped its fluid twice per 1/60 s. This is inferred, not
+  proven.
+- probe19 mode 2 at 8.64 m/s with the current friction and damping:
+
+  | | 2.0 s | 2.5 s | 3.0 s | 3.5 s |
+  |---|---|---|---|---|
+  | v50 (m/s) | 2.5 | 1.7 | 1.1 | 0.8 |
+
+  - This matches the video's medians.
+  - r90 is 10.2 m at 2 s and 13.2 m at the end.
+- The owner's ini now has `SpeedCap=8.64` to test; the build default is still 6.
+- The ini backup is `PhysXShim.ini.v74b`.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:
