@@ -14,3 +14,4 @@ PhysXShim.log
 *.mkv
 *.mov
 dist/
+tools/levelmesh-test/fillcode.h

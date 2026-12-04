@@ -7,6 +7,7 @@
  *  - LmMerge:    coplanar neighbouring triangles merged into convex polygons (about half
  *                as many pieces to cook).
  *  - LmRegister: the offset (world = local + offset) that puts ray hits onto the triangles.
+ *  - LmRegisterWide (v86): the same over a wide window, with how unique the answer is.
  *
  * Triangles are 9 floats (a, b, c), metres, Z up. */
 #pragma once
@@ -260,10 +261,10 @@ static float LmRegCost(const float* H, int w, int h, float rx, float ry, float c
  * triangle surface below zTop. tri/g/nTri: local triangles and their grid. *cost: mean
  * height error (m, capped at 0.15 per sample); *distinct: how much worse 0.3 m off is
  * (small = flat ground, the offset isn't pinned). 0 = no samples / out of memory. */
-static int LmRegister(const float* tri, int nTri, const LmGrid* g, const float* smp, int ns, float zTop,
-                      float cx, float cy, float halfW, float* ox, float* oy, float* cost, float* distinct) {
-    if (ns < 1) return 0;
-    const float cell = 0.05f;
+/* The highest walkable surface below zTop per `cell` (local), over every offset within
+ * halfW of (cx, cy) the samples can take; -1e30 = none. NULL = too big / out of memory. */
+static float* LmRegRaster(const float* tri, int nTri, const LmGrid* g, const float* smp, int ns, float zTop,
+                          float cx, float cy, float halfW, float cell, float* rxOut, float* ryOut, int* wOut, int* hOut) {
     float sx0 = smp[0], sx1 = smp[0], sy0 = smp[1], sy1 = smp[1];
     for (int k = 1; k < ns; k++) {
         if (smp[k * 3] < sx0) sx0 = smp[k * 3]; if (smp[k * 3] > sx1) sx1 = smp[k * 3];
@@ -271,10 +272,10 @@ static int LmRegister(const float* tri, int nTri, const LmGrid* g, const float* 
     }
     const float rx = sx0 - cx - halfW - 0.5f, ry = sy0 - cy - halfW - 0.5f;
     const int w = (int)((sx1 - sx0 + 2 * halfW + 1.0f) / cell) + 1, h = (int)((sy1 - sy0 + 2 * halfW + 1.0f) / cell) + 1;
-    if (w > 1600 || h > 1600) return 0;
+    if (w > 1600 || h > 1600) return NULL;
     float* H = (float*)malloc((size_t)w * h * sizeof(float));
     unsigned char* seen = (unsigned char*)calloc(nTri + 1, 1);
-    if (!H || !seen) { free(H); free(seen); return 0; }
+    if (!H || !seen) { free(H); free(seen); return NULL; }
     for (int i = 0; i < w * h; i++) H[i] = -1e30f;
     int i0, j0, i1, j1;
     if (LmGridRange(g, rx, ry, rx + w * cell, ry + h * cell, &i0, &j0, &i1, &j1))
@@ -310,6 +311,17 @@ static int LmRegister(const float* tri, int nTri, const LmGrid* g, const float* 
         }
     }
     free(seen);
+    *rxOut = rx; *ryOut = ry; *wOut = w; *hOut = h;
+    return H;
+}
+
+static int LmRegister(const float* tri, int nTri, const LmGrid* g, const float* smp, int ns, float zTop,
+                      float cx, float cy, float halfW, float* ox, float* oy, float* cost, float* distinct) {
+    if (ns < 1) return 0;
+    const float cell = 0.05f;
+    float rx, ry; int w, h;
+    float* H = LmRegRaster(tri, nTri, g, smp, ns, zTop, cx, cy, halfW, cell, &rx, &ry, &w, &h);
+    if (!H) return 0;
     float best = 1e30f, bx = cx, by = cy;
     const int nc = (int)(halfW / 0.1f);
     for (int a = -nc; a <= nc; a++) for (int b = -nc; b <= nc; b++) {
@@ -329,5 +341,113 @@ static int LmRegister(const float* tri, int nTri, const LmGrid* g, const float* 
     }
     free(H);
     *ox = bx; *oy = by; *cost = best; *distinct = off - best;
+    return 1;
+}
+
+/* v86: how many samples lie on the triangles at offset (ox, oy), exactly: a ray from zTop
+ * down to 0.5 m under the sample meets its first surface within tol of the sample.
+ * *cov: how many meet any surface at all. */
+static int LmRegInliers(const float* tri, const LmGrid* g, const float* smp, int ns, float zTop,
+                        float ox, float oy, float tol, int* cov) {
+    int in = 0, c = 0;
+    for (int k = 0; k < ns; k++) {
+        const float* q = smp + k * 3;
+        const float p0[3] = { q[0] - ox, q[1] - oy, zTop }, p1[3] = { q[0] - ox, q[1] - oy, q[2] - 0.5f };
+        float t;
+        if (LmRaySeg(g, tri, p0, p1, 0.0f, &t) < 0) continue;
+        c++;
+        if (fabsf(p0[2] + (p1[2] - p0[2]) * t - q[2]) <= tol) in++;
+    }
+    if (cov) *cov = c;
+    return in;
+}
+
+typedef struct {
+    float ox, oy, cost;     /* the offset (world = local + offset) and its mean capped error */
+    int   inl, cov;         /* samples on the triangles within 1 cm (exact rays); with any surface */
+    int   inl03;            /* the most of them 0.3 m off in x or y (flat ground: about inl) */
+    int   rival;            /* the most at any other minimum at least 0.6 m away (a repeat) */
+    float rox, roy;         /* where that rival is */
+    int   nMin;             /* minima compared */
+} LmFit;
+
+/* v86: LmRegister over a wide window (the card path has only the chunk set's seed, which
+ * can be 7 m from the level triangles' offset). A 0.2 m search (on ~200 samples) over +-halfW, its best
+ * LM_WIDE_K separate minima refined to 1 cm, then judged by exact rays: the winner has the
+ * most samples on the triangles; inl03 and rival say whether that is pinned and unique. */
+#define LM_WIDE_K 6
+static int LmRegisterWide(const float* tri, int nTri, const LmGrid* g, const float* smp, int ns, float zTop,
+                          float cx, float cy, float halfW, LmFit* out) {
+    memset(out, 0, sizeof(*out));
+    if (ns < 1) return 0;
+    const float cell = 0.05f, step = 0.2f;
+    float rx, ry; int w, h;
+    float* H = LmRegRaster(tri, nTri, g, smp, ns, zTop, cx, cy, halfW, cell, &rx, &ry, &w, &h);
+    if (!H) return 0;
+    /* the coarse pass on at most ~200 of the samples (every k-th), the rest on all */
+    const int k = ns > 200 ? (ns + 199) / 200 : 1;
+    float* sub = (float*)malloc((size_t)(ns / k + 1) * 12);
+    if (!sub) { free(H); return 0; }
+    int nsub = 0;
+    for (int i = 0; i < ns; i += k) { memcpy(sub + nsub * 3, smp + i * 3, 12); nsub++; }
+    const int nc = (int)(halfW / step), side = 2 * nc + 1;
+    float* C = (float*)malloc((size_t)side * side * sizeof(float));
+    if (!C) { free(H); free(sub); return 0; }
+    for (int a = -nc; a <= nc; a++) for (int b = -nc; b <= nc; b++)
+        C[(b + nc) * side + a + nc] = LmRegCost(H, w, h, rx, ry, cell, sub, nsub, cx + a * step, cy + b * step);
+    free(sub);
+    /* the best separate minima: lowest first, none within 0.6 m of a better one */
+    float mx[LM_WIDE_K], my[LM_WIDE_K], mc[LM_WIDE_K]; int nm = 0;
+    for (int pick = 0; pick < LM_WIDE_K; pick++) {
+        int bi = -1; float bc = 1e30f;
+        for (int i = 0; i < side * side; i++) {
+            if (C[i] >= bc) continue;
+            const float x = cx + (i % side - nc) * step, y = cy + (i / side - nc) * step;
+            int close = 0;
+            for (int m = 0; m < nm && !close; m++) close = fabsf(x - mx[m]) < 0.6f && fabsf(y - my[m]) < 0.6f;
+            if (!close) { bc = C[i]; bi = i; }
+        }
+        if (bi < 0) break;
+        mx[nm] = cx + (bi % side - nc) * step; my[nm] = cy + (bi / side - nc) * step; mc[nm] = bc; nm++;
+    }
+    free(C);
+    /* refine each (0.05 m, then 0.01 m), then count exact inliers */
+    int inl[LM_WIDE_K], cov[LM_WIDE_K], best = -1;
+    for (int m = 0; m < nm; m++) {
+        static const float st[2] = { 0.05f, 0.01f };
+        static const int   rg[2] = { 4, 5 };
+        mc[m] = LmRegCost(H, w, h, rx, ry, cell, smp, ns, mx[m], my[m]);
+        for (int r = 0; r < 2; r++) {
+            const float x0 = mx[m], y0 = my[m];
+            for (int a = -rg[r]; a <= rg[r]; a++) for (int b = -rg[r]; b <= rg[r]; b++) {
+                const float c = LmRegCost(H, w, h, rx, ry, cell, smp, ns, x0 + a * st[r], y0 + b * st[r]);
+                if (c < mc[m]) { mc[m] = c; mx[m] = x0 + a * st[r]; my[m] = y0 + b * st[r]; }
+            }
+        }
+        inl[m] = LmRegInliers(tri, g, smp, ns, zTop, mx[m], my[m], 0.01f, &cov[m]);
+        if (best < 0 || inl[m] > inl[best] || (inl[m] == inl[best] && mc[m] < mc[best])) best = m;
+    }
+    free(H);
+    if (best < 0) return 0;
+    out->ox = mx[best]; out->oy = my[best]; out->cost = mc[best]; out->inl = inl[best]; out->cov = cov[best]; out->nMin = nm;
+    {   /* the raster is 5 cm: last, the exact rays 2 and 4 cm around the winner */
+        const float x0 = out->ox, y0 = out->oy;
+        for (int a = -2; a <= 2; a++) for (int b = -2; b <= 2; b++) {
+            if (!a && !b) continue;
+            int c2;
+            const int c = LmRegInliers(tri, g, smp, ns, zTop, x0 + a * 0.02f, y0 + b * 0.02f, 0.01f, &c2);
+            if (c > out->inl) { out->inl = c; out->cov = c2; out->ox = x0 + a * 0.02f; out->oy = y0 + b * 0.02f; }
+        }
+    }
+    out->rival = 0; out->rox = out->roy = 0.0f;
+    for (int m = 0; m < nm; m++) {
+        if (m == best || (fabsf(mx[m] - mx[best]) < 0.6f && fabsf(my[m] - my[best]) < 0.6f)) continue;
+        if (inl[m] > out->rival) { out->rival = inl[m]; out->rox = mx[m]; out->roy = my[m]; }
+    }
+    static const float sh[4][2] = { { 0.3f, 0 }, { -0.3f, 0 }, { 0, 0.3f }, { 0, -0.3f } };
+    for (int k = 0; k < 4; k++) {
+        const int c = LmRegInliers(tri, g, smp, ns, zTop, out->ox + sh[k][0], out->oy + sh[k][1], 0.01f, NULL);
+        if (c > out->inl03) out->inl03 = c;
+    }
     return 1;
 }

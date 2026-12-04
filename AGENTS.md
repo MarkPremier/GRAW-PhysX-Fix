@@ -16,11 +16,96 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   - Throw speed `SpeedCap` 8.64 m/s, measured from the owner's PPU video. Owner: "looks a
     lot better". 4.32 "clumped too close"; 6 was v74b.
   - The v72 settle rule.
-  - Ground: the game's PPU bake soup, then level triangles, then static shapes.
+  - Ground: the game's PPU bake soup, then level triangles, then static shapes. Card mode
+    (v82+) uses the bake + mirrored shapes; v86 fills only the bake's holes with level ground.
 - **The goal:** debris that looks like GRAW on a real AGEIA PPU (see the screenshots and
   video the owner supplied). Dense, it slides and flows out across the ground, stops only
   against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
   has no PPU card.
+
+## v86: the bake's holes filled with level ground (Claude, 2026-12-04)
+
+The owner asked: fill the holes with the level triangles, but with no seams that catch
+the particles like last time ("invisible seams").
+
+- **Installed:** v86 as `PhysXLoader.real.dll`, rollback `PhysXLoader.dll.v85`. Not yet
+  tested in game. The game folder's ini has no `CardFill` key, so it is on (default 1).
+- **Why the holes:** `PhysXBake-2/3.bin` (Guardrail 9, the 15:09 session) have almost no
+  ground: only 14 and 30 of 445 downward rays within 14 m meet the bake. Most of their
+  triangles are vertical faces (guardrail, kerb). The road the flecks land on is only in
+  the level triangles. Bake 2 also has 80 triangles of a box-like object stored as
+  `(x, z, y)`; the shim's Y-up turn only handles `(x, -z, y)`, so they are dropped. That is
+  an object about 3 m from the blast, not the road. Not handled yet.
+- **Registration (the hard part):**
+  - The old fit needs the ray map's ground rays, which card mode no longer casts.
+  - The chunk set's seed is the blast that made the set, and the level triangles' offset
+    can be up to about 7 m from it. Sets 4 and 5 were (5.0, 6.8) away, set 1 (3.2, 5.0).
+    So the old ±2.6 m search around the set estimate cannot be used here.
+  - Matching bake vertices to level vertices is exact (220 coincident vertices at
+    Guardrail 9), but it is NOT reliable. The bake's vertical faces match repeated pieces
+    at the wrong copy. In bake 1 all 104 vertical faces match at (160.45, −364.51) while
+    the ground matches at (163.04, −363.01). Fits to the bake's own ground pick wrong
+    lattice cells too.
+  - What works: `CardFillPick28` casts the game's own ground rays (`F28_GROUND_SLOT`) on
+    the 349 map cells. This happens only when at least 3 cells have no bake surface, and
+    only once per scene content (`LevelScene28.cardState`/`cardHarv`).
+    `LmRegisterWide` (LevelMesh.h) then searches ±9 m around the set's seed:
+    - a 0.2 m coarse pass on about 200 rays;
+    - the 6 best separate minima refined to 1 cm;
+    - judged by exact rays (samples on the triangles within 1 cm).
+  - It is used only if:
+    - at least 40 rays and 30% of them are on the triangles;
+    - it is **pinned**: 0.3 m off loses at least max(6, inl/25) rays;
+    - it is **unique**: no other minimum at least 0.6 m away comes that close.
+  - Flat or periodic spots are refused and keep the v85 behaviour. Offline that refused
+    bake 5 (the colonnade's 0.5 m paving), bake 6 and bake 4.
+  - Offline it found the true offset within 1–5 cm on bakes 1, 2, 3 and 7. That is 11–17 ms
+    plus the rays, once per new set of chunk scenes.
+- **What is added (`FillPrep28`, `FillTri28`):**
+  - Only level triangles facing up (normal z ≥ 0.5) within 15 m. No walls, and not the
+    level scene's cars or posts (the bake and the mirrored shapes stay the card's).
+  - Each corner within 2 cm of the bake's ground is first put exactly on it. Then corners
+    at one spot (2 mm) within 1.5 cm of each other are welded to one height. This happens
+    **before** splitting: snapping after splitting tripled the small steps (a split corner
+    on a neighbour's unsplit edge opens a crack).
+  - Each triangle is tested at 7 points (centre, corners and edge middles, 10% in) along
+    a vertical ±0.5 m through the bake:
+    - no bake surface = hole;
+    - bake within 2 cm = the same ground, so the bake is kept;
+    - bake at another height = dropped.
+  - Mixed triangles are split, down to 0.75 m edges and 5 levels. Big ones are always
+    looked at in 16 parts, so a thin bake strip between the 7 points is not missed. An
+    area with no bake triangle in its buckets is added whole, without rays.
+  - The v81 colonnade trim still runs over the added part.
+- **Draw (v83–v85):** with a fill, `NeedsGroundDrawCheck28` lifts only flecks within 3 cm
+  of the safety plane (`F28_FILL_DRAW`), the ones that fell through a hole the fill did
+  not cover. A fleck on filled ground is drawn where it is.
+- **Offline check** (`tools/levelmesh-test`: `fill_export.py`, `fill_build.bat`,
+  `fillharness.exe`; usage in their headers). The game's rays are simulated as the higher
+  of level and bake. The step count is the 3–50 mm steps between two different flat
+  triangles 2 cm apart.
+
+  | Bake | Ground rays covered within 2 cm (bake → bake + fill) | Fill/fill steps | Fill/bake border steps | Bake/bake steps (the bake's own) |
+  |---|---|---|---|---|
+  | 2 (Guardrail 9) | 14 → 436 of 436 | 15 of 3,901 (≤ 5.4 mm) | 0 of 2 | 0 |
+  | 3 (Guardrail 9) | 30 → 440 of 440 | 1 of 3,754 (3.3 mm) | 0 of 2 | 0 |
+  | 1 | 251 → 416 of 432 | 103 of 4,035 (≤ 3.3 mm) | 22 of 281 | 16 of 1,498 |
+  | 7 | 298 → 405 of 438 | 0 of 2,907 | 25 of 231 | 17 of 2,132 |
+
+  - The border steps (4–40 mm) have the same sizes as the bake's own lips and gutters
+    (6–33 mm). They look like real geometry, where the bake ends at a lip.
+  - Not yet checked: real game rays (only simulated here), and fleck physics across the
+    border in PhysX itself.
+- **Log lines:**
+  - `bake holes (N of 349 cells): scene[..] fitted to N game ground rays ... -- USED / not used (...)`;
+  - `bake holes filled: ... added, ... left to the bake, ... dropped; ... corners put onto the bake, ... welded`;
+  - `ground = ... + level triangles of scene[..] ... (fitted to the game's ground rays for the card's holes)`.
+- `CardFill=0` in the ini gives v85's bake-only collision.
+- **Ask the owner to check:**
+  - Guardrail 9: flecks stay visible on the road and slide.
+  - No lines of stopped flecks where the bake ends.
+  - The colonnade: probably refused there, so v85 behaviour.
+  - Any blast's first frame for a hitch.
 
 ## Handover to Claude (v85, 2026-12-04)
 
