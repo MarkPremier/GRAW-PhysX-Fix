@@ -152,6 +152,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89b: the last level ground that lined up is kept (Claude, 2026-12-04)
+
+- **Installed:** v89b, rollback `PhysXLoader.real.dll.v89`. Not yet tested in game.
+- **Owner's report on v89:** the steps look good, but a launcher round on a higher wall
+  left flecks "hovering in the air instead of going down the stairs".
+- **Why (v89 log 19:32:17, blast (-21.4, 10.3, 4.9)):** the game still held the chunk
+  scenes made for the embassy dust fall at (-48, 71) 10 s earlier, and read this blast's
+  own set 1.0 s later (19:32:18.86), after the stream was done. All four fits failed (0
+  inliers, 48 ms), so the burst had only the 12-triangle bake and the safety plane at
+  2.47 m, which hangs above the lower 2.5 -> 0.1 m flights. The grenades just before and
+  after lined up at (-22.669, 5.958).
+- **What v89b does (`CardFillPick28`, `CardKeep28`, `g_lvl[LVL_KEEP]` = slot 32):**
+  - Each scene that lines up is deep-copied (triangles, grid, shapes) with its offset.
+  - The picker runs three rounds, cheapest first: each candidate's known offset, then the
+    kept copy (if the blast is inside its bounds), checked with `CardFillCheck28` (the
+    v88c test: >= 40 and >= 30% of the rays within 1 cm, the 0.3 m shifts lose by the
+    margin), then the wide fits. The kept copy is used as `how` 5.
+  - With no candidate scene at all and the copy refused, the burst still waits for its
+    own scenes (`mFillFinal28` cleared again).
+  - Ray casting and the offset check are now `CardFillRays28` and `CardFillCheck28`.
+- **Log line:** `the level ground kept from an earlier blast at (x, y): N of M game
+  ground rays ... -- USED`.
+
 ## v89: steps cut from GRAW's stair ramps (Claude, 2026-12-04)
 
 - **Installed:** v89 as `PhysXLoader.real.dll`, rollback `PhysXLoader.real.dll.v88d`. Not
