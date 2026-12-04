@@ -35,9 +35,10 @@ class BoxDesc { public:
         userData = NULL; name = NULL; memset(groupsMask, 0, sizeof groupsMask); ncct = 0; memcpy(dims, h, 12); } };
 #pragma pack(pop)
 static void* sdk;
+static int HZ = 60;   // v76: steps per second (env PROBE_HZ=120)
 static void* MakeScene() {
     static uint8_t sd[0xA4]; memset(sd, 0, sizeof sd);
-    F(sd, 4) = -9.8f; F(sd, 0x2C) = 1.f / 60; U(sd, 0x30) = 8; U(sd, 0x44) = 0;     // no ground plane: boxes only
+    F(sd, 4) = -9.8f; F(sd, 0x2C) = 1.f / HZ; U(sd, 0x30) = 16; U(sd, 0x44) = 0;     // no ground plane: boxes only
     U(sd, 0x58) = 2; U(sd, 0x68) = 2; U(sd, 0x74) = 2; U(sd, 0x80) = 5; U(sd, 0x84) = 4; U(sd, 0x8C) = 100; U(sd, 0xA0) = 32;
     return ((Create_t)VT(sdk, 4))(sdk, 0, sd);
 }
@@ -50,6 +51,8 @@ static void AddBox(void* scene, const float c[3], const float h[3], float ang) {
 const int N = 600; static float ip[N*3], iv[N*3], op[N*3], ov[N*3]; static uint32_t nIn, nOut, oid[N];
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (getenv("PROBE_HZ")) HZ = atoi(getenv("PROBE_HZ")); if (HZ < 30) HZ = 60;
+    printf("%d steps/s\n", HZ);
     float fric = argc > 1 ? (float)atof(argv[1]) : 0.008f, sfric = argc > 2 ? (float)atof(argv[2]) : 0.f;
     float damp = argc > 3 ? (float)atof(argv[3]) : 0.3f, slope = argc > 4 ? (float)atof(argv[4]) : 0.055f;
     float bx = argc > 5 ? (float)atof(argv[5]) : 0.f;
@@ -81,7 +84,7 @@ int main(int argc, char** argv) {
         float c = mode == 2 ? cosf(R() * 1.5708f) : R(), sn = sqrtf(1 - c * c), ph = 6.2831853f * R();
         iv[i*3] = cap * sn * cosf(ph); iv[i*3+1] = cap * c; iv[i*3+2] = cap * sn * sinf(ph);
     }
-    int emitted = mode >= 1 ? (int)(rate / 60) + 1 : N;
+    int emitted = mode >= 1 ? (int)(rate / HZ) + 1 : N;
     nIn = emitted;
     static uint8_t fd[0x160]; memset(fd, 0, sizeof fd);
     U(fd, 0) = (uint32_t)&nIn; U(fd, 4) = (uint32_t)ip; U(fd, 8) = (uint32_t)iv; U(fd, 0x20) = 12; U(fd, 0x24) = 12;
@@ -99,35 +102,35 @@ int main(int argc, char** argv) {
     static int frz[N]; static float fp[N*3], slowT[N], vRef[N];
     printf("friction %.3f static %.3f damping %.2f slope %.3f blast x %.1f; settle below %.2f m/s, or creeping below %.2f m/s\n", fric, sfric, damp, slope, bx, vslow, vdrift);
     printf("   t   r50   r90 |  v50 | in valley (|x|<0.15)  y-slope*|x| median\n");
-    for (int f = 1; f <= 300; f++) {
+    for (int f = 1; f <= 5 * HZ; f++) {
         if (emitted < N) {                                            // this step's share of the stream
-            static float acc = 0; acc += rate / 60; uint32_t k = (uint32_t)acc; if (k > (uint32_t)(N - emitted)) k = N - emitted; acc -= k;
+            static float acc = 0; acc += rate / HZ; uint32_t k = (uint32_t)acc; if (k > (uint32_t)(N - emitted)) k = N - emitted; acc -= k;
             if (k) { uint8_t pd[0x40]; memset(pd, 0, sizeof pd); uint32_t nk = k;
                 U(pd, 0) = (uint32_t)&nk; U(pd, 4) = (uint32_t)&ip[emitted*3]; U(pd, 8) = (uint32_t)&iv[emitted*3]; U(pd, 0x20) = 12; U(pd, 0x24) = 12;
                 typedef uint32_t (__fastcall *Add_t)(void*, void*, const void*, uint32_t);
                 ((Add_t)VT(fluid, 5))(fluid, 0, pd, 0); emitted += k; }
         }
-        ((Sim_t)VT(sc, 140))(sc, 0, 1.f / 60); uint32_t es = 0; ((Fetch_t)VT(sc, 142))(sc, 0, 1, 1, &es);
+        ((Sim_t)VT(sc, 140))(sc, 0, 1.f / HZ); uint32_t es = 0; ((Fetch_t)VT(sc, 142))(sc, 0, 1, 1, &es);
         for (uint32_t i = 0; i < nOut && vslow > 0; i++) {           // the shim's settle rule; frozen ones drawn where they stopped
             uint32_t id = oid[i] % N; float* p = &op[i*3]; float* v = &ov[i*3];
             float sp = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
             if (frz[id]) { p[0] = fp[id*3]; p[1] = fp[id*3+1]; p[2] = fp[id*3+2]; v[0] = v[1] = v[2] = 0; continue; }
-            if (f > 18 && fabsf(v[1]) < 0.15f && sp < vdrift) {
+            if (f > HZ * 3 / 10 && fabsf(v[1]) < 0.15f && sp < vdrift) {
                 if (slowT[id] == 0) vRef[id] = sp;
-                slowT[id] += 1.f / 60;
+                slowT[id] += 1.f / HZ;
                 if ((slowT[id] >= 0.1f && sp < vslow) || (slowT[id] >= 0.25f && sp >= 0.9f * vRef[id])) {
                     frz[id] = 1; memcpy(&fp[id*3], p, 12); }
                 else if (slowT[id] >= 0.25f) { slowT[id] = 1e-6f; vRef[id] = sp; }
             } else slowT[id] = 0;
         }
-        if (f % 30 == 0 || f == 270) {
+        if (f % (HZ / 2) == 0) {
             static float r[N], v[N], dy[N]; int n = nOut, nv = 0, nmov = 0;
             for (int i = 0; i < n; i++) { float x = op[i*3] - bx, z = op[i*3+2]; r[i] = sqrtf(x*x + z*z);
                 v[i] = sqrtf(ov[i*3]*ov[i*3] + ov[i*3+1]*ov[i*3+1] + ov[i*3+2]*ov[i*3+2]);
                 dy[i] = op[i*3+1] - slope * fabsf(op[i*3]); if (fabsf(op[i*3]) < 0.15f) nv++; if (v[i] > 0.1f) nmov++; }
             auto cmp = [](const void* a, const void* b) { float d = *(float*)a - *(float*)b; return d < 0 ? -1 : d > 0; };
             qsort(r, n, 4, cmp); qsort(v, n, 4, cmp); qsort(dy, n, 4, cmp);
-            printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f | moving >0.1 m/s %3.0f%%\n", f / 60.0f, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2], 100.f * nmov / n);
+            printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f | moving >0.1 m/s %3.0f%%\n", f / (float)HZ, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2], 100.f * nmov / n);
         }
     }
     return 0;
