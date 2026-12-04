@@ -152,6 +152,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89d: wait for the blast's own chunk scenes instead of fitting stale ones (Claude, 2026-12-04)
+
+- **Installed:** v89d, rollback `PhysXLoader.real.dll.v89c`. Not yet tested in game.
+- **Owner's report on v89c:** dust good, "the particles still float".
+- **Why (v89c log, 19:41:40 / :51 / :58, grenades and launcher on the monument):** each
+  blast made the game build a new set of chunk scenes (`the game built set #N`) in the
+  same frame. The fit ran on the slots' old contents (the previous set, or the dust
+  fall's), failed, and the new set was read 25-45 ms later, but nothing retried because
+  some candidate had existed (v88b only waited when there was none). The burst kept the
+  safety plane at the terrace's 4.00 m, which reaches out over the stairs: flecks
+  floated there.
+- **What v89d does:**
+  - `LevelScene28.harvN` (a global harvest count, `g_lvlHarvN`) and `harvSeq` (its set's
+    `seq` when read). `CardFillCands28` skips a slot whose set has been rebuilt since it
+    was read (stale), and takes `newer` to accept only scenes read after a harvest number.
+  - When every candidate is refused, `CardFillPick28` sets `mFillWait28` and
+    `mFillNewer28 = g_lvlHarvN`; the burst arms the 40-tick retry, which rebuilds the
+    ground once a newer scene can reach it (`MeshFree28` + `MeshBegin28(f, 1)`).
+- **Still open:** fluid[2] at 19:41:45 hit a wall 9.8 m up over the flat 4.0 m terrace.
+  Every fit there is "flat: 0.3 m off fits as well" (nothing but level ground within the
+  ray cells), so it stays on the 4.0 m plane. Flecks that reach the stairs from there
+  would float.
+
 ## v89c: the embassy dust fall lands on the street (Claude, 2026-12-04)
 
 - **Installed:** v89c, rollback `PhysXLoader.real.dll.v89b`. Not yet tested in game.
