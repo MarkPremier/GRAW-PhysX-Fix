@@ -152,6 +152,14 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89j: the dust fall at the card's speed again (Claude, 2026-12-04)
+
+After comparing with `DustFall=0`, the owner asked for the PhysX dust back "with their
+original PPU settings". v89h's exception is gone: every authored emitter launches at the speed
+the game gives, capped by `SpeedCap` (the dust fall's 600 -> 8.64 m/s, the sandbag's 4 m/s), as
+in v89g. The 8.64 m/s cap is the estimate from the owner's PPU grenade video; the card's real
+motion limit for this effect is unverified. Game ini back to `DustFall=1`.
+
 ## v89i: [Effects] DustFall switch (Claude, 2026-12-04)
 
 The owner wanted to see the embassy explosion without the PhysX dust. The `embassy_dustfall`
