@@ -152,6 +152,24 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89m: debris diagnostics every 2 s (Claude, 2026-12-04)
+
+v89l did not stop the pop-in (owner's test; the session ended 9 s after the blast, before
+v89l's 10 s summary, so the log said nothing). Further static reading:
+
+- `dsl::Model` render (Renderable slot 3, VA 0x73EE90) checks visibility in 0x73EDB0: the same
+  camera planes (camera+0x190) against the model's sphere (+0xB0, radius +0x1A0), then
+  0x73EA50 on `[[0xB70098]+0xC]`: a list of 16-byte spheres (+0x3C..+0x40), hidden if it
+  meets one (0x4C07D0). No distance or LOD test there.
+- `far_distance_clip` / `near_distance_clip` / `disable_culling` belong to
+  `EffectSurfaceParameters` (effect_surface, e.g. the chunks' smoke trails), not the chunks.
+- No settings file has a draw distance (`renderer_settings.xml`, `Settings/defaults.xml`).
+
+v89m: the 0x56BB10 hook logs its first 40 checks one by one, and a thread logs every 2 s
+the chunk-check counts plus the ModelGroups (vtable slot VA 0x9CA864 -> 0x61C710 hooked)
+that were drawn before but not in the last 2 s, i.e. culled before the chunk checks, with
+their chunks' distance when last drawn. Next: read the owner's log to see which it is.
+
 ## v89l: debris chunks' draw distance; [Effects] DebrisRange (Claude, 2026-12-04)
 
 Owner saw grenade debris chunks lying on the ground pop in one by one as the player walks up

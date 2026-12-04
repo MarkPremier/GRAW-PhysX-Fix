@@ -1115,6 +1115,90 @@ static struct {
     DWORD since; LONG checks, drawn, pastFar, rescued, other;
     float nearestFar, farthestDrawn, farPlane, camFar;
 } g_dc;
+static CRITICAL_SECTION g_dcLock;
+static LONG g_dcSeen = 0;                                /* v89m: checks logged one by one */
+/* v89m: the groups (one per simple_unit visualizer in a blast) and whether the game draws them */
+#define GRAW_VA_MG_RENDER_SLOT 0x5CA864                  /* RVA of ModelGroup's Renderable vtable slot 3 (0x61C710) */
+#define GRAW_RVA_RENDERCTX     0x770098
+typedef void (__thiscall *PFN_MGRender)(void* self, void* a);
+static PFN_MGRender g_realMGRender = NULL;
+static struct DcGroup { void* self; DWORD lastDraw; float lastNear, lastFar; int chunks; LONG draws; } g_dcg[64];
+
+static int DcCamPos(float* c) {
+    __try {
+        const BYTE* ctx = *(const BYTE**)(g_grawBase + GRAW_RVA_RENDERCTX);
+        const BYTE* cam = ctx ? *(const BYTE**)ctx : NULL;
+        if (!cam) return 0;
+        memcpy(c, cam + 0xB0, 12);
+        return 1;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+static void __fastcall Hook_MGRender(void* self, void* edx, void* a) {
+    float c[3], nearD = 1e30f, farD = 0.0f; int n = 0;
+    if (DcCamPos(c)) {
+        __try {
+            const BYTE* d = *(const BYTE**)((const BYTE*)self + 0x30);
+            const float* m0 = *(const float**)(d + 0x30);
+            const float* m1 = *(const float**)(d + 0x34);
+            for (const float* m = m0; m && m < m1 && n < 256; m += 16, n++) {
+                const float dx = m[12] - c[0], dy = m[13] - c[1], dz = m[14] - c[2];
+                const float r = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (r < nearD) nearD = r; if (r > farD) farD = r;
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) { n = -1; }
+    }
+    EnterCriticalSection(&g_dcLock);
+    int slot = -1, old = 0;
+    for (int i = 0; i < 64; i++) {
+        if (g_dcg[i].self == self) { slot = i; break; }
+        if (slot < 0 && (!g_dcg[i].self || GetTickCount() - g_dcg[i].lastDraw > 120000)) slot = i;
+        if (g_dcg[i].self && g_dcg[old].self && g_dcg[i].lastDraw < g_dcg[old].lastDraw) old = i;
+    }
+    if (slot < 0) slot = old;
+    if (g_dcg[slot].self != self) {
+        memset(&g_dcg[slot], 0, sizeof(g_dcg[slot])); g_dcg[slot].self = self;
+        ShimLog("debris group %p: first drawn, %d chunks, %.1f-%.1f m from the camera", self, n, nearD / 100.0f, farD / 100.0f);
+    }
+    g_dcg[slot].lastDraw = GetTickCount(); g_dcg[slot].lastNear = nearD; g_dcg[slot].lastFar = farD;
+    g_dcg[slot].chunks = n; g_dcg[slot].draws++;
+    LeaveCriticalSection(&g_dcLock);
+    g_realMGRender(self, a);
+}
+
+/* every 2 s: chunk checks, and groups the game stopped drawing (culled before the chunk checks) */
+static DWORD WINAPI DebrisLogThread(void*) {
+    for (;;) {
+        Sleep(2000);
+        float c[3] = { 0, 0, 0 }; const int camOk = DcCamPos(c);
+        EnterCriticalSection(&g_dcLock);
+        const DWORD now = GetTickCount();
+        int live = 0, drawn = 0, skipped = 0; char sk[512]; int sl = 0; sk[0] = 0;
+        for (int i = 0; i < 64; i++) {
+            if (!g_dcg[i].self || now - g_dcg[i].lastDraw > 120000) continue;
+            live++;
+            if (now - g_dcg[i].lastDraw < 2100) drawn++;
+            else {
+                skipped++;
+                if (sl < 440) sl += _snprintf(sk + sl, sizeof(sk) - sl, " %p(%d chunks, %.0f-%.0f m when last drawn %.0f s ago)",
+                                              g_dcg[i].self, g_dcg[i].chunks, g_dcg[i].lastNear / 100.0f, g_dcg[i].lastFar / 100.0f,
+                                              (now - g_dcg[i].lastDraw) / 1000.0);
+            }
+        }
+        if (g_dc.checks || skipped) {
+            ShimLog("debris: %d groups alive, %d drawn in the last 2 s, %d NOT drawn by the game (culled before the chunk checks):%s",
+                    live, drawn, skipped, skipped ? sk : " none");
+            ShimLog("debris chunk checks in 2 s: %ld: %ld drawn (farthest %.1f m), %ld past the camera's far plane (nearest %.1f m; "
+                    "far plane %.1f m, camera far %.1f m)%s, %ld out of view or behind occluders; camera at (%.1f %.1f %.1f)%s",
+                    g_dc.checks, g_dc.drawn, g_dc.farthestDrawn / 100.0f, g_dc.pastFar, g_dc.nearestFar / 100.0f,
+                    g_dc.farPlane / 100.0f, g_dc.camFar / 100.0f,
+                    !g_dc.pastFar ? "" : g_cfgDebrisRange < 0 ? " -- hidden (DebrisRange -1)" : g_dc.rescued == g_dc.pastFar ? " -- drawn anyway (DebrisRange)"
+                    : " -- some past DebrisRange stay hidden", g_dc.other, c[0] / 100.0f, c[1] / 100.0f, c[2] / 100.0f, camOk ? "" : " (no camera)");
+        }
+        memset(&g_dc, 0, sizeof(g_dc));
+        LeaveCriticalSection(&g_dcLock);
+    }
+}
 
 static unsigned char __cdecl Hook_DebrisCull(void* bound, const float* m, const float* planes, void* occl) {
     const unsigned char r = g_realDebrisCull(bound, m, planes, occl);
@@ -1134,6 +1218,7 @@ static unsigned char __cdecl Hook_DebrisCull(void* bound, const float* m, const 
     } __except(EXCEPTION_EXECUTE_HANDLER) { fi = -1; }
 
     unsigned char out = r;
+    EnterCriticalSection(&g_dcLock);
     g_dc.checks++;
     if (r) { g_dc.drawn++; if (dist > g_dc.farthestDrawn) g_dc.farthestDrawn = dist; }
     else if (fi >= 0) {
@@ -1153,19 +1238,11 @@ static unsigned char __cdecl Hook_DebrisCull(void* bound, const float* m, const 
         } else g_dc.other++;
     } else g_dc.other++;
     g_dc.farPlane = farD; g_dc.camFar = camFar;
-
-    const DWORD now = GetTickCount();
-    if (!g_dc.since) g_dc.since = now;
-    else if (now - g_dc.since >= 10000) {
-        ShimLog("debris chunks drawn: %ld checks in %.0f s: %ld drawn (farthest %.1f m), %ld past the camera's far plane "
-                "(nearest %.1f m; far plane %.1f m from the camera, camera far %.1f m)%s, %ld out of view or behind occluders",
-                g_dc.checks, (now - g_dc.since) / 1000.0, g_dc.drawn, g_dc.farthestDrawn / 100.0f, g_dc.pastFar, g_dc.nearestFar / 100.0f,
-                g_dc.farPlane / 100.0f, g_dc.camFar / 100.0f,
-                g_cfgDebrisRange < 0 ? " -- hidden (DebrisRange -1: the game's own)" : g_dc.rescued == g_dc.pastFar ? " -- all drawn anyway (DebrisRange)"
-                : " -- some past DebrisRange stay hidden", g_dc.other);
-        memset(&g_dc, 0, sizeof(g_dc));
-        g_dc.since = now;
-    }
+    LeaveCriticalSection(&g_dcLock);
+    const LONG k = InterlockedIncrement(&g_dcSeen);
+    if (k <= 40)
+        ShimLog("debris chunk check #%ld: %.1f m from the camera, far plane %.1f m (camera far %.1f m): %s", k, dist / 100.0f,
+                farD / 100.0f, camFar / 100.0f, r ? "drawn" : out ? "hidden by the game, drawn (DebrisRange)" : "hidden");
     return out;
 }
 
@@ -1191,7 +1268,18 @@ static BOOL InstallDebrisCullHook() {
     target[5] = 0x90; target[6] = 0x90;
     VirtualProtect(target, 7, oldProtect, &oldProtect);
     FlushInstructionCache(GetCurrentProcess(), target, 7);
-    ShimLog("debris draw-check hook installed at 0x%08X (DebrisRange %d%s)", (DWORD)target, g_cfgDebrisRange,
+    InitializeCriticalSection(&g_dcLock);
+    {   /* v89m: the ModelGroup's render, through its vtable */
+        void** slot = (void**)(g_grawBase + GRAW_VA_MG_RENDER_SLOT);
+        if (*slot == (void*)(g_grawBase + 0x21C710)) {
+            DWORD op;
+            if (VirtualProtect(slot, 4, PAGE_READWRITE, &op)) {
+                g_realMGRender = (PFN_MGRender)*slot; *slot = (void*)Hook_MGRender; VirtualProtect(slot, 4, op, &op);
+            }
+        } else ShimLog("debris group hook: unexpected vtable entry %p -- skipped", *slot);
+        CloseHandle(CreateThread(NULL, 0, DebrisLogThread, NULL, 0, NULL));
+    }
+    ShimLog("debris draw-check hook installed at 0x%08X, group hook %s (DebrisRange %d%s)", (DWORD)target, g_realMGRender ? "on" : "off", g_cfgDebrisRange,
             g_cfgDebrisRange < 0 ? ": the camera's far plane, as the game" : g_cfgDebrisRange ? " m" : ": any distance");
     return TRUE;
 }
@@ -7209,7 +7297,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89l for GRAW (debris chunks' draw distance logged, [Effects] DebrisRange; authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89m for GRAW (debris groups and chunk checks logged every 2 s; debris chunks' draw distance, [Effects] DebrisRange; authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
