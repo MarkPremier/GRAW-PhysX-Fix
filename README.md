@@ -123,7 +123,7 @@ line shows the values in use.
 | `SpeedCap` | 8.64 | Debris speed limit in m/s and the default launch speed in card mode. Set to 0 to use the converted emitter speed. |
 | `Color` | game | `game` uses the effect's own colour (grey darkening to near-black); `red` is a test tint; `RRGGBB` holds a fixed colour, e.g. `201810`. |
 | `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
-| `SlideStickiness` | 0.1 | Stickiness on cars, walls and slopes (0–1). A low value lets debris slide off instead of hanging on the sides. |
+| `SlideStickiness` | 0.1 | Stickiness on moving pieces mirrored into the debris scene (0–1). |
 | `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
 | `Style` | ball | `ball`: a dense burst simulated as a ball of fluid (the v48–v57 look). `stream` (v58): debris streams out of the impact point at the effect's own rate, into the emitter's cone, and the flecks don't push each other, as the game's effect files describe. In play-testing the ball looked better, so it stays the default. |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
