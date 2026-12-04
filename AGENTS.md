@@ -152,6 +152,38 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89: steps cut from GRAW's stair ramps (Claude, 2026-12-04)
+
+- **Installed:** v89 as `PhysXLoader.real.dll`, rollback `PhysXLoader.real.dll.v88d`. Not
+  yet tested in game.
+- **Owner's choice:** after the v88c probe showed the monument stairs are a ramp to every
+  game ray, the owner chose "fake the steps" over the authentic ramp. ini `Stairs=1`
+  (default on), `StairRise=0.25`; `Stairs=0` gives the ramp back.
+- **What it does (`StairSteps28`, called in `MeshBegin28` just before `LmMerge`):**
+  - Candidates: triangles with normal z 0.78-0.94 (20-38 degrees), area > 0.01 m2,
+    grouped into coplanar patches that share a corner (within 2 cm).
+  - A patch is a stair ramp if it is 0.3-4 m high and `StairGround28` finds, 0.3 m past
+    its foot and its top: level ground at that height, or nothing that says no (no
+    triangle there, which happens past the burst's 15 m of triangles, or a slope that
+    doesn't face back, like the next flight round a corner). At least one end must be level
+    ground. Walls (normal z < 0.3) are ignored there. A roof fails: its ridge meets a slope
+    facing the other way.
+  - Cut: N = round(height / StairRise) even steps. Each triangle is sliced by the ramp's
+    height lines; a slice becomes a level tread at its **upper** height (the ramp runs
+    through the inner corners, so the steps sit on it, matching the owner's report that
+    the flecks slid "just under the stairs"). Each height line gets a vertical riser
+    quad facing downhill, from that height up one step. Prisms do the rest (treads pushed
+    down, risers pushed back into the stair).
+  - Replaced triangles are dropped (soup ones too: `mSoup28` and `nSoup` are lowered);
+    new ones go after the rest.
+- **Offline check** (scratchpad `stairtest.py`, a Python port, run on
+  `PhysXRecord-20261204-191843.bin` emitter 0 at offset (-22.610, 5.631)): the monument's
+  4.0 -> 2.5 m flights get 6 steps of 0.25 m, the 2.5 -> 0.1 m flights 10 of 0.24 m; one
+  corner flight 13 m from the blast stays a ramp (the slope at its top faces back).
+  Sculpture slopes at 7-10 m stay as they are.
+- **Log lines:** `stairs: ramp (normal z ..) at (x, y) cut into N steps of r m`, the
+  total with ms, and up to 4 `left as it is: <why>` lines per burst.
+
 ## v88d: stair probe result, and fits that also search around the blast (Claude, 2026-12-04)
 
 - **Installed:** v88d as `PhysXLoader.real.dll`, rollback `PhysXLoader.real.dll.v88c`.

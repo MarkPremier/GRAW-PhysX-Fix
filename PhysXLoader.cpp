@@ -191,6 +191,8 @@ static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXT
 static int      g_cfgStyle       = 2;                /* Style: 0 ball (v48-v73), 1 stream (v58), 2 card (v74 default: GRAW's emitter as the card ran it) */
 static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the ground is the game's own level triangles (0 = v68 ray map) */
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
+static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
+static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -4142,6 +4144,192 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
     return -1;
 }
 
+/* v89: GRAW's physics triangles have smooth ramps where stairs are drawn (the embassy
+ * monument: 28 degrees, 4.0 -> 2.5 m; every game ray mask sees the same ramp, see AGENTS.md
+ * v88c). On the owner's request card mode cuts such ramps into steps: a flat plane at 20-38
+ * degrees with level ground at its top and its foot. Each ramp triangle is sliced along the
+ * ramp's height lines; a slice becomes a level tread at its upper height (the ramp runs
+ * through the steps' inner corners, under the drawn steps), and each height line gets a
+ * riser facing downhill. Prisms then push treads down and risers back into the stair. */
+/* 1 = level ground at height z under (x, y); 2 = nothing that says no: no ground there at all
+ * (beyond the burst's 15 m of triangles), or another slope at that height that doesn't face
+ * back (the next flight, round a corner); 0 = ground at another height, or a slope facing the
+ * other way (a roof's ridge). Walls (normal z < 0.3) are ignored. (dx, dy): downhill. */
+static int StairGround28(const float* tri, const float* nrm, int n, float x, float y, float z, float dx, float dy) {
+    int bad = 0;
+    for (int t = 0; t < n; t++) {
+        const float* a = tri + t * 9, *nn = nrm + t * 3;
+        if (nn[2] < 0.3f) continue;
+        if ((x < a[0] && x < a[3] && x < a[6]) || (x > a[0] && x > a[3] && x > a[6])
+            || (y < a[1] && y < a[4] && y < a[7]) || (y > a[1] && y > a[4] && y > a[7])) continue;
+        const float d = (a[4] - a[7]) * (a[0] - a[6]) + (a[6] - a[3]) * (a[1] - a[7]);
+        if (fabsf(d) < 1e-9f) continue;
+        const float l1 = ((a[4] - a[7]) * (x - a[6]) + (a[6] - a[3]) * (y - a[7])) / d;
+        const float l2 = ((a[7] - a[1]) * (x - a[6]) + (a[0] - a[6]) * (y - a[7])) / d;
+        const float l3 = 1.0f - l1 - l2;
+        if (l1 < -1e-4f || l2 < -1e-4f || l3 < -1e-4f) continue;
+        const float hz = l1 * a[2] + l2 * a[5] + l3 * a[8];
+        if (nn[2] >= 0.95f && fabsf(hz - z) < 0.15f) return 1;
+        const float hh = sqrtf(nn[0] * nn[0] + nn[1] * nn[1]);
+        if (nn[2] < 0.95f && fabsf(hz - z) < 0.3f && (nn[0] * dx + nn[1] * dy) / hh > -0.5f) continue;
+        bad = 1;
+    }
+    return bad ? 0 : 2;
+}
+/* Keep the part of a convex polygon above (or below) height z. */
+static int StairClip28(const float* in, int nin, float* out, float z, int above) {
+    int no = 0;
+    for (int i = 0; i < nin; i++) {
+        const float* p = in + i * 3, *q = in + ((i + 1) % nin) * 3;
+        const float sp = above ? p[2] - z : z - p[2], sq = above ? q[2] - z : z - q[2];
+        if (sp >= 0.0f) { memcpy(out + no * 3, p, 12); no++; }
+        if ((sp >= 0.0f) != (sq >= 0.0f)) {
+            const float t = sp / (sp - sq);
+            out[no * 3] = p[0] + (q[0] - p[0]) * t; out[no * 3 + 1] = p[1] + (q[1] - p[1]) * t; out[no * 3 + 2] = z;
+            no++;
+        }
+    }
+    return no;
+}
+static void StairPut28(float* tri, int* out, const float* a, const float* b, const float* c, const float want[3]) {
+    float* o = tri + *out * 9;
+    const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+    const float cn[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+    const float l2 = cn[0] * cn[0] + cn[1] * cn[1] + cn[2] * cn[2];
+    if (l2 < 1e-10f) return;                                   /* sliver */
+    const int flip = cn[0] * want[0] + cn[1] * want[1] + cn[2] * want[2] < 0.0f;
+    memcpy(o, a, 12); memcpy(o + 3, flip ? c : b, 12); memcpy(o + 6, flip ? b : c, 12);
+    (*out)++;
+}
+static int StairSteps28(Burst28* f, float* tri, int* pn, int cap, int* pnSoup) {
+    if (!g_cfgStairs || g_cfgStyle != 2) return 0;
+    LARGE_INTEGER q0, q1, qf; QueryPerformanceCounter(&q0); QueryPerformanceFrequency(&qf);
+    const int n = *pn;
+    unsigned char* st = (unsigned char*)calloc(n + 1, 1);       /* 1 ramp-steep, 2 in this group, 3 replaced, 4 seen */
+    int* grp = (int*)malloc((n + 1) * sizeof(int));
+    float* nrm = (float*)malloc((n + 1) * 12);
+    if (!st || !grp || !nrm) { free(st); free(grp); free(nrm); return 0; }
+    for (int t = 0; t < n; t++) {
+        const float* a = tri + t * 9;
+        LmNormal(a, nrm + t * 3);
+        const float e1[3] = { a[3] - a[0], a[4] - a[1], a[5] - a[2] }, e2[3] = { a[6] - a[0], a[7] - a[1], a[8] - a[2] };
+        const float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+        const float area = 0.5f * sqrtf(cx * cx + cy * cy + cz * cz);
+        if (nrm[t * 3 + 2] >= 0.78f && nrm[t * 3 + 2] <= 0.94f && area > 0.01f) st[t] = 1;
+    }
+    int out = n, ramps = 0, treads = 0, risers = 0, refused = 0;
+    for (int t0 = 0; t0 < n; t0++) {
+        if (st[t0] != 1) continue;
+        const float* n0 = nrm + t0 * 3;
+        int ng = 0; grp[ng++] = t0; st[t0] = 2;
+        for (int qi = 0; qi < ng; qi++) {                       /* coplanar triangles sharing a corner */
+            const float* a = tri + grp[qi] * 9;
+            for (int u = 0; u < n; u++) {
+                if (st[u] != 1) continue;
+                const float* b = tri + u * 9, *nu = nrm + u * 3;
+                if (n0[0] * nu[0] + n0[1] * nu[1] + n0[2] * nu[2] < 0.999f) continue;
+                if (fabsf(n0[0] * (b[0] - tri[t0 * 9]) + n0[1] * (b[1] - tri[t0 * 9 + 1]) + n0[2] * (b[2] - tri[t0 * 9 + 2])) > 0.03f) continue;
+                int touch = 0;
+                for (int i = 0; i < 3 && !touch; i++)
+                    for (int j = 0; j < 3 && !touch; j++) {
+                        const float dx = a[i * 3] - b[j * 3], dy = a[i * 3 + 1] - b[j * 3 + 1], dz = a[i * 3 + 2] - b[j * 3 + 2];
+                        touch = dx * dx + dy * dy + dz * dz < 0.0004f;
+                    }
+                if (touch) { st[u] = 2; grp[ng++] = u; }
+            }
+        }
+        float zt = -1e30f, zb = 1e30f, c[3] = { 0, 0, 0 };
+        for (int g = 0; g < ng; g++)
+            for (int i = 0; i < 3; i++) {
+                const float* p = tri + grp[g] * 9 + i * 3;
+                if (p[2] > zt) zt = p[2]; if (p[2] < zb) zb = p[2];
+                c[0] += p[0]; c[1] += p[1]; c[2] += p[2];
+            }
+        c[0] /= ng * 3; c[1] /= ng * 3; c[2] /= ng * 3;
+        const float h = sqrtf(n0[0] * n0[0] + n0[1] * n0[1]), dx = n0[0] / h, dy = n0[1] / h;   /* downhill */
+        const float run = n0[2] / h, span = zt - zb;            /* horizontal metres per metre of height */
+        const float sb = (c[2] - zb) * run + 0.3f, stp = (zt - c[2]) * run + 0.3f;
+        const int okSpan = span >= 0.3f && span <= 4.0f;
+        /* each end level ground or beyond the triangles we have, at least one level (a roof's
+         * ridge meets another slope, its eave nothing) */
+        const int gFoot = okSpan ? StairGround28(tri, nrm, n, c[0] + dx * sb, c[1] + dy * sb, zb, dx, dy) : 0;
+        const int gTop = gFoot ? StairGround28(tri, nrm, n, c[0] - dx * stp, c[1] - dy * stp, zt, dx, dy) : 0;
+        const int okFoot = gFoot != 0, okTop = gTop != 0 && (gFoot == 1 || gTop == 1);
+        int N = (int)floorf(span / g_cfgStairRise + 0.5f); if (N < 1) N = 1;
+        const float r = span / N;
+        const int need = ng * N * 5 + ng * N * 2 + 8;
+        if (!okSpan || !okFoot || !okTop || out + need > cap) {
+            if (ng >= 2 && refused++ < 4)
+                ShimLog("  fluid[%d] burst %d: stairs: slope (normal z %.2f, %d triangles, %.2f -> %.2f m) at (%.1f, %.1f) left as it is: %s",
+                        f->fidx, f->bidx, n0[2], ng, zt, zb, c[0], c[1],
+                        !okSpan ? "too low or too high for stairs" : !okFoot ? "no level ground at its foot"
+                        : !okTop ? (gTop ? "no level ground at either end" : "no level ground at its top") : "no room for more triangles");
+            for (int g = 0; g < ng; g++) st[grp[g]] = 4;
+            continue;
+        }
+        const float up[3] = { 0, 0, 1 }, down[3] = { dx, dy, 0 };
+        for (int g = 0; g < ng; g++) {
+            const float* a = tri + grp[g] * 9;
+            for (int k = 0; k < N; k++) {                      /* treads */
+                const float hi = k ? zt - k * r : zt + 1.0f, lo = k < N - 1 ? zt - (k + 1) * r : zb - 1.0f;
+                float A[8 * 3], B[8 * 3];
+                const int na = StairClip28(a, 3, A, hi, 0);
+                const int nb = na >= 3 ? StairClip28(A, na, B, lo, 1) : 0;
+                if (nb < 3) continue;
+                const float zk = zt - k * r;
+                for (int i = 0; i < nb; i++) B[i * 3 + 2] = zk;
+                const int before = out;
+                for (int i = 1; i + 1 < nb; i++) StairPut28(tri, &out, B, B + i * 3, B + (i + 1) * 3, up);
+                treads += out - before;
+            }
+            for (int k = 1; k <= N; k++) {                     /* risers: height line zc, up to the tread above */
+                const float zc = k < N ? zt - k * r : zb;
+                float P[6 * 3]; int np = 0;
+                for (int i = 0; i < 3; i++) {
+                    const float* p = a + i * 3, *q = a + ((i + 1) % 3) * 3;
+                    if (fabsf(p[2] - zc) < 1e-4f) { memcpy(P + np * 3, p, 12); np++; }
+                    else if ((p[2] - zc) * (q[2] - zc) < 0.0f && fabsf(q[2] - zc) >= 1e-4f) {
+                        const float t = (zc - p[2]) / (q[2] - p[2]);
+                        P[np * 3] = p[0] + (q[0] - p[0]) * t; P[np * 3 + 1] = p[1] + (q[1] - p[1]) * t; P[np * 3 + 2] = zc; np++;
+                    }
+                }
+                int i0 = -1, i1 = -1; float best = 0.0001f;
+                for (int i = 0; i < np; i++)
+                    for (int j = i + 1; j < np; j++) {
+                        const float ex = P[j * 3] - P[i * 3], ey = P[j * 3 + 1] - P[i * 3 + 1];
+                        if (ex * ex + ey * ey > best) { best = ex * ex + ey * ey; i0 = i; i1 = j; }
+                    }
+                if (i0 < 0) continue;
+                const float zu = zc + r;
+                const float q0[3] = { P[i0 * 3], P[i0 * 3 + 1], zc }, q1[3] = { P[i1 * 3], P[i1 * 3 + 1], zc };
+                const float q2[3] = { q1[0], q1[1], zu }, q3[3] = { q0[0], q0[1], zu };
+                const int before = out;
+                StairPut28(tri, &out, q0, q1, q2, down);
+                StairPut28(tri, &out, q0, q2, q3, down);
+                risers += out - before;
+            }
+            st[grp[g]] = 3;
+        }
+        ramps++;
+        ShimLog("  fluid[%d] burst %d: stairs: ramp (normal z %.2f, %d triangles, %.2f -> %.2f m) at (%.1f, %.1f) cut into %d steps of %.2f m",
+                f->fidx, f->bidx, n0[2], ng, zt, zb, c[0], c[1], N, r);
+    }
+    if (ramps) {
+        int w = 0, soupGone = 0;
+        for (int t = 0; t < out; t++) {
+            if (t < n && st[t] == 3) { if (t < *pnSoup) soupGone++; continue; }
+            if (w != t) memmove(tri + w * 9, tri + t * 9, 36);
+            w++;
+        }
+        QueryPerformanceCounter(&q1);
+        ShimLog("  fluid[%d] burst %d: stairs: %d ramp(s) stepped: %d triangles out, %d tread and %d riser triangles in (%.1f ms)",
+                f->fidx, f->bidx, ramps, out - w, treads, risers, (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
+        *pn = w; *pnSoup -= soupGone;
+    }
+    free(st); free(grp); free(nrm);
+    return ramps;
+}
+
 /* v88c diagnostic: the level triangles make the embassy monument's stairs a 28 degree
  * ramp. Cast the game's rays with several slot masks along the nearest such slope, to see
  * whether any of them meets the visible steps. First 4 bursts with a slope only. */
@@ -4249,7 +4437,7 @@ static int MeshBegin28(Burst28* f, int retry) {
     int walkwayFaces = 0;
     f->mOpenWalkway28 = HasWalkwayFaces28(sel, n);
     if (f->mOpenWalkway28) n = RemoveWalkwayCollision28(sel, n, F28_MESH_MAX_TRIS, &walkwayFaces);
-    const int nSoup = f->mSoup28 = n;
+    int nSoup = f->mSoup28 = n;                               /* v89: less if stairs replace bake triangles */
     /* the bake's own grid: for the duplicate test (v69) and the card's holes (v86) */
     LmGrid sg; memset(&sg, 0, sizeof(sg));
     const int haveSg = nSoup && LmGridBuild(&sg, sel, nSoup, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, 1.0f);
@@ -4343,6 +4531,7 @@ static int MeshBegin28(Burst28* f, int retry) {
         ShimLog("  fluid[%d] burst %d: opened the colonnade paving to debris (%d collision triangles trimmed)",
                 f->fidx, f->bidx, walkwayFaces);
     }
+    if (StairSteps28(f, sel, &n, F28_MESH_MAX_TRIS, &nSoup)) f->mSoup28 = nSoup;   /* v89 */
     MeshKey28* ks = NULL;
     if (!n || !LmMerge(sel, n, &f->mMerged28)
         || !LmGridBuild(&f->mGrid28, sel, n, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, F28_MB_CELL)
@@ -6520,6 +6709,12 @@ static const char* k_iniTemplate =
     "; kerb), the level's own ground triangles fill the hole, fitted to the game's ground\n"
     "; rays and snapped onto the bake at the edges (v86); 0 = bake only, as v85\n"
     "CardFill=1\n"
+    "; card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy\n"
+    "; monument). 1 = debris collides with steps cut from those ramps instead (not how the\n"
+    "; AGEIA card did it, which had the ramp too; v89); 0 = the ramp, as the game has it\n"
+    "Stairs=1\n"
+    "; height of one step in metres (0.10-0.50); each ramp's height is split evenly\n"
+    "StairRise=0.25\n"
     "\n"
     "[Diagnostics]\n"
     "; 1 = every 10 s, log where the game thread's time goes (module shares, physics hot spots)\n"
@@ -6569,10 +6764,13 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; else if (!_stricmp(v, "card")) g_cfgStyle = 2; }
     g_cfgMesh    = GetPrivateProfileIntA("Debris", "LevelMesh", 1, ini) != 0;   /* v69 */
     g_cfgCardFill = GetPrivateProfileIntA("Debris", "CardFill", 1, ini) != 0;   /* v86 */
+    g_cfgStairs = GetPrivateProfileIntA("Debris", "Stairs", 1, ini) != 0;       /* v89 */
+    GetPrivateProfileStringA("Debris", "StairRise", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.10f && x <= 0.50f) g_cfgStairRise = x; }
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
@@ -6580,7 +6778,7 @@ static void LoadConfig(const char* exeDir) {
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_DYN_FRICTION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
             g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
-            g_cfgChunkBounce, g_cfgStepRate, g_cfgStyle == 2 ? "card" : g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgCardFill, g_cfgProfile, g_cfgTrace);
+            g_cfgChunkBounce, g_cfgStepRate, g_cfgStyle == 2 ? "card" : g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgCardFill, g_cfgStairs, g_cfgStairRise, g_cfgProfile, g_cfgTrace);
 }
 
 /* ── DLL entry point ─────────────────────────────────────────────── */
@@ -6599,7 +6797,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v88d for GRAW (where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89 for GRAW (stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
