@@ -147,6 +147,13 @@ static float    g_cfgGroundStick = -1.0f;            /* GroundStickiness (-1 = c
 static float    g_cfgSlideStick  = -1.0f;            /* SlideStickiness  (-1 = compiled F28_SLOPE_ADHESION) */
 static float    g_cfgBounce      = -1.0f;            /* v64 Bounce  (-1 = compiled F28_RESTITUTION) */
 static float    g_cfgDamping     = -1.0f;            /* v64 Damping (-1 = compiled F28_DAMPING) */
+/* v72 settle: PhysX 2.8's fluid has no static friction (probe19: no fd field holds a slow
+ * fleck on a slope), so on GRAW's 5-8 cm road drainage dips the debris kept creeping
+ * downhill at ~0.5 m/s and lay in lines along their bottoms. A fleck on the ground that
+ * is slower than SettleSpeed, or slower than CreepSpeed and not slowing down (a slope is
+ * driving it), stops and is drawn where it stopped. */
+static float    g_cfgSettle      = 0.3f;             /* SettleSpeed, m/s (0 = off) */
+static float    g_cfgCreep       = 1.0f;             /* CreepSpeed, m/s (0 = off) */
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
@@ -197,6 +204,8 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 #define F28_LIFE_MIN         0.95f   /* each particle lives 0.95..1.0 x that (v65: 0.6..1.4)  */
 #define F28_SPEED_JITTER     0.2f    /* launch speed 0.9..1.1 x (v65: 0.5..1.5)               */
 #define F28_SIM_METHOD       2       /* 1 = SPH, 2 = no interaction (the game asks for 2; v67) */
+#define F28_SETTLE_KICK      2.0f    /* v72: a stopped fleck whose sim twin is this fast and still
+                                      * within 30 cm (a chunk hit it) moves again               */
 /* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
  * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
  * drawn at the REAL ground under them, found by an engine raycast (cached
@@ -346,6 +355,11 @@ typedef struct Burst28 {
     float*      gz28;            /* ground-snap cache per ID: real ground Z     */
     float*      gq28;            /* ... and the X,Y where it was queried (2/ID) */
     BYTE*       gok28;           /* 0 = not queried, 1 = use gz28, 2 = keep plane */
+    BYTE*       frz28;           /* v72 settle, per ID: 1 = stopped, drawn at fp28 */
+    float*      fp28;            /* ... where it stopped (world, 3/ID)           */
+    float*      slowT28;         /* ... how long it has been slow on the ground  */
+    float*      vRef28;          /* ... its speed when that window began         */
+    int         settleSlow28, settleCreep28, settleKick28;
     unsigned    snapN28;         /* stats over the first 120 frames             */
     double      snapSum28;
     float       snapMax28;
@@ -1204,10 +1218,12 @@ static void Free28(Burst28* f) {
     f->fluid28 = NULL; f->scene28 = NULL;
     f->nChunk28 = 0;                                   /* v51: twins went with the scene */
     for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
-    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28 };
-    for (int i = 0; i < 8; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
+    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28,
+                     f->frz28, f->fp28, f->slowT28, f->vRef28 };
+    for (int i = 0; i < 12; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
     f->pos28 = f->vel28 = f->age28 = f->maxLife28 = f->gz28 = f->gq28 = NULL;
     f->id28 = NULL; f->gok28 = NULL;
+    f->frz28 = NULL; f->fp28 = f->slowT28 = f->vRef28 = NULL;          /* v72 */
     if (f->rec28) HeapFree(GetProcessHeap(), 0, f->rec28);
     f->rec28 = NULL; f->nRec28 = f->capRec28 = 0;
     free(f->mTri28); f->mTri28 = NULL; f->mNTri28 = 0;               /* v69 */
@@ -2398,8 +2414,10 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     f->id28 = (unsigned*)Alloc28(N * 4); f->age28 = (float*)Alloc28(N * 4);
     f->maxLife28 = (float*)Alloc28(N * 4);
     f->gz28 = (float*)Alloc28(N * 4); f->gq28 = (float*)Alloc28(N * 8); f->gok28 = (BYTE*)Alloc28(N);
+    f->frz28 = (BYTE*)Alloc28(N); f->fp28 = (float*)Alloc28(N * 12);                     /* v72 settle */
+    f->slowT28 = (float*)Alloc28(N * 4); f->vRef28 = (float*)Alloc28(N * 4);
     if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 ||
-        !f->gz28 || !f->gq28 || !f->gok28) {
+        !f->gz28 || !f->gq28 || !f->gok28 || !f->frz28 || !f->fp28 || !f->slowT28 || !f->vRef28) {
         Free28(f); HeapFree(GetProcessHeap(), 0, f); ZeroMemory(&g_pc28, sizeof(g_pc28)); return 0;
     }
 
@@ -4293,6 +4311,9 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 f->fidx, f->bidx, f->waitMs28 / 120.0, f->waitMax28, f->n28, f->late28, f->forced28, f->snapN28,
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
+    if (f->frames28 == 300 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
+        ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped by 5 s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
+                f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
     int snapBudget = F28_SNAP_BUDGET;
     unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     f->t28 += dt;
@@ -4330,12 +4351,34 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 wy = f->srcY28 + (wy - f->srcY28) * ramp;
                 wz = f->srcZ28 + (wz - f->srcZ28) * ramp;
             }
+            int still = 0;                              /* v72: settled -> drawn where it stopped */
+            if (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f) {
+                const float sp = sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
+                float* fp = &f->fp28[id * 3];
+                if (f->frz28[id]) {
+                    const float dx = wx - fp[0], dy = wy - fp[1], dz = wz - fp[2];
+                    if (sp > F28_SETTLE_KICK && dx * dx + dy * dy + dz * dz < 0.09f) {   /* knocked loose (a chunk) */
+                        f->frz28[id] = 0; f->slowT28[id] = 0.0f; f->settleKick28++;
+                    } else { wx = fp[0]; wy = fp[1]; wz = fp[2]; still = 1; }
+                } else if (f->age28[id] > 0.3f && fabsf(lv[1]) < 0.15f
+                           && sp < (g_cfgCreep > g_cfgSettle ? g_cfgCreep : g_cfgSettle)) {   /* slow, on the ground */
+                    if (f->slowT28[id] == 0.0f) f->vRef28[id] = sp;
+                    f->slowT28[id] += dt;
+                    const int slow  = f->slowT28[id] >= 0.1f && sp < g_cfgSettle;
+                    const int creep = g_cfgCreep > 0.0f && f->slowT28[id] >= 0.25f && sp < g_cfgCreep && sp >= 0.9f * f->vRef28[id];
+                    if (slow || creep) {
+                        f->frz28[id] = 1; fp[0] = wx; fp[1] = wy; fp[2] = wz; still = 1;
+                        if (slow) f->settleSlow28++; else f->settleCreep28++;
+                    } else if (f->slowT28[id] >= 0.25f) { f->slowT28[id] = 1e-6f; f->vRef28[id] = sp; }   /* next window */
+                } else f->slowT28[id] = 0.0f;
+            }
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
             ((float*)dst)[2] = wz;
             if (fl->bufVel && fl->velStride >= 12) {
                 BYTE* v = fl->bufVel + (size_t)live * fl->velStride;
-                ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1];
+                if (still) { ((float*)v)[0] = ((float*)v)[1] = ((float*)v)[2] = 0.0f; }
+                else { ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1]; }
             }
             if (fl->bufLife && fl->lifeStride >= 4) {
                 float frac = ml > 0.0f ? f->age28[id] / ml : 1.0f;
@@ -5484,10 +5527,17 @@ static const char* k_iniTemplate =
     "Damping=0.3\n"
     "; stickiness on raised objects, walls and slopes (0-1); low lets it slide off\n"
     "SlideStickiness=0.02\n"
+    "; a fleck on the ground slower than this (m/s) stops where it is (v72; 0 = off)\n"
+    "SettleSpeed=0.3\n"
+    "; a fleck on the ground slower than this (m/s) that isn't slowing down -- a shallow\n"
+    "; slope is pulling it -- stops too, so debris doesn't drain into the road's drainage\n"
+    "; dips and lie there in lines (v72; 0 = off, debris creeps downhill)\n"
+    "CreepSpeed=1.0\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
     "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
-    "; impact point the way the game's effect files describe it (flecks don't push each other)\n"
+    "; impact point the way the game's effect files describe it (in both, flecks don't push\n"
+    "; each other, as the game asks)\n"
     "Style=ball\n"
     "; 1 = debris collides with the triangles the game bakes for the AGEIA card (roads,\n"
     ";     kerbs, cars, posts; v71), the level triangles around them (v69) and the static\n"
@@ -5528,6 +5578,10 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 1.0f) g_cfgBounce = x; }
     GetPrivateProfileStringA("Debris", "Damping", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 5.0f) g_cfgDamping = x; }
+    GetPrivateProfileStringA("Debris", "SettleSpeed", "", v, sizeof(v), ini);           /* v72 */
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 3.0f) g_cfgSettle = x; }
+    GetPrivateProfileStringA("Debris", "CreepSpeed", "", v, sizeof(v), ini);
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 3.0f) g_cfgCreep = x; }
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
     GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
     if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
@@ -5535,14 +5589,14 @@ static void LoadConfig(const char* exeDir) {
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f ChunkCollision=%d Style=%s LevelMesh=%d Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f ChunkCollision=%d Style=%s LevelMesh=%d Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
-            g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgChunks,
+            g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgSettle, g_cfgCreep, g_cfgChunks,
             g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgProfile, g_cfgTrace);
 }
 
@@ -5562,7 +5616,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v71 for GRAW (debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v72 for GRAW (debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

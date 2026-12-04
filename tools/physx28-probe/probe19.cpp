@@ -81,10 +81,24 @@ int main(int argc, char** argv) {
     U(fd, 0xD4) = (uint32_t)&nOut; U(fd, 0xD8) = (uint32_t)op; U(fd, 0xDC) = (uint32_t)ov; U(fd, 0xE8) = (uint32_t)oid;
     U(fd, 0xF4) = 12; U(fd, 0xF8) = 12; U(fd, 0x104) = 4; U(fd, 0x13C) = 0x09;
     if (!((Create_t)VT(sc, 126))(sc, 0, fd)) { printf("fluid FAILED\n"); return 1; }
-    printf("friction %.3f static %.3f damping %.2f slope %.3f blast x %.1f\n", fric, sfric, damp, slope, bx);
+    float vslow = argc > 8 ? (float)atof(argv[8]) : 0.f, vdrift = argc > 9 ? (float)atof(argv[9]) : 0.f;   // settle rule (0 = off)
+    static int frz[N]; static float fp[N*3], slowT[N], vRef[N];
+    printf("friction %.3f static %.3f damping %.2f slope %.3f blast x %.1f; settle below %.2f m/s, or creeping below %.2f m/s\n", fric, sfric, damp, slope, bx, vslow, vdrift);
     printf("   t   r50   r90 |  v50 | in valley (|x|<0.15)  y-slope*|x| median\n");
     for (int f = 1; f <= 300; f++) {
         ((Sim_t)VT(sc, 140))(sc, 0, 1.f / 60); uint32_t es = 0; ((Fetch_t)VT(sc, 142))(sc, 0, 1, 1, &es);
+        for (uint32_t i = 0; i < nOut && vslow > 0; i++) {           // the shim's settle rule; frozen ones drawn where they stopped
+            uint32_t id = oid[i] % N; float* p = &op[i*3]; float* v = &ov[i*3];
+            float sp = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+            if (frz[id]) { p[0] = fp[id*3]; p[1] = fp[id*3+1]; p[2] = fp[id*3+2]; v[0] = v[1] = v[2] = 0; continue; }
+            if (f > 18 && fabsf(v[1]) < 0.15f && sp < vdrift) {
+                if (slowT[id] == 0) vRef[id] = sp;
+                slowT[id] += 1.f / 60;
+                if ((slowT[id] >= 0.1f && sp < vslow) || (slowT[id] >= 0.25f && sp >= 0.9f * vRef[id])) {
+                    frz[id] = 1; memcpy(&fp[id*3], p, 12); }
+                else if (slowT[id] >= 0.25f) { slowT[id] = 1e-6f; vRef[id] = sp; }
+            } else slowT[id] = 0;
+        }
         if (f % 30 == 0 || f == 270) {
             static float r[N], v[N], dy[N]; int n = nOut, nv = 0;
             for (int i = 0; i < n; i++) { float x = op[i*3] - bx, z = op[i*3+2]; r[i] = sqrtf(x*x + z*z);

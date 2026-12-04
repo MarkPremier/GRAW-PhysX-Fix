@@ -511,6 +511,24 @@ The plan approved by the owner has four steps:
     on a slope.
   - Any fix would be non-authentic: flatten shallow cross-slopes in the prisms, or
     freeze slow grounded particles from the shim.
+- **v72 (the owner chose freezing; flattening is the fallback if it looks odd):** the
+  settle rule lives in `TickBurst28`, with per-ID `frz28`, `fp28`, `slowT28`, `vRef28`.
+  - A fleck counts as "on the ground" when it is older than 0.3 s and its vertical
+    speed is under 0.15 m/s.
+  - It stops if it stays slower than `SettleSpeed` (0.3) for 0.1 s.
+  - It also stops if it is slower than `CreepSpeed` (1.0) and, over a 0.25 s window,
+    hasn't lost 10% of its speed. That means a slope is driving it; on flat ground it
+    decays ~18% per window.
+  - A stopped fleck is drawn at its stop point with zero velocity. The 2.8 particle
+    keeps simulating underneath, invisible.
+  - It moves again only if its sim twin is faster than 2 m/s while still within 30 cm
+    of the stop point (a chunk hit it).
+  - probe19 emulates the same rule (args 8–9):
+    - blast in a 5.5% valley: 19% → 9% in the bottom;
+    - 2 m off the valley: 18% → 1%;
+    - flat ground: r50 7.74 → 7.54 m.
+  - Log at 5 s: "settle: N flecks stopped by 5 s (...)". Ini keys `SettleSpeed` and
+    `CreepSpeed`; 0 turns either off.
 
 ### Next
 
