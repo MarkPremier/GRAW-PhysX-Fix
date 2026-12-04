@@ -152,6 +152,20 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89g: authored fluid effects launch at the game's own speed (Claude, 2026-12-04)
+
+v89f's log answered v89f: the point the selector measures from is the player (it follows
+them through the level), so `max_dist="3000"` is the game's own 30 m LOD and works; with the
+player inside 30 m the sandbag fluid is created (6 times in one minute of play). Leave
+`PhysXHitRange=-1`.
+
+But v87's authored-effect path multiplied the emitter speed by `SPEED_SCALE` (0.01). The game
+already hands authored emitters m/s: the sandbag's `velocity="400"` (cm/s) arrives as 4.0, so
+it sprayed at 0.04 m/s and just dropped. v89g uses the given speed capped by `SpeedCap`
+(8.64 m/s), as the card's motion limit capped it. The embassy dust fall (600 given) now
+launches at 8.64 m/s instead of 6; the owner chose to change it too (recheck it). The
+grenade path (not authored) is unchanged.
+
 ## v89f: why the sandbag fluid never appears; bullet-hit PhysX range (Claude, 2026-12-04)
 
 The user shot sandbags with the SCAR-H from under 10 m and saw only brown dust; the recorder

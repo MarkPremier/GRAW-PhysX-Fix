@@ -2543,7 +2543,10 @@ static void* MakeEffectEmitter28(Burst28* f, const DummyEmitter& em) {
     for (int i = 0; i < 2; i++) F28(ed, ED_DIMENSION + i * 4) = EffectNonnegative28(em.dimensions[i], 0.0f);
     for (int i = 0; i < 3; i++) F28(ed, ED_RANDOMPOS + i * 4) = EffectNonnegative28(em.randomPos[i], 0.0f);
     F28(ed, ED_RANDOMANGLE) = fminf(3.1415927f, EffectNonnegative28(em.randomAngle, 0.0f));
-    f->emSpeed28 = fminf(EffectSpeedLimit28(), EffectNonnegative28(em.speed, 0.0f) * SPEED_SCALE);
+    /* v89g: the game hands authored emitters their speed in m/s already (the sandbag's
+     * velocity="400" cm/s arrives as 4.0; the dust fall's arrives as 600); the card capped it
+     * by its motion limit. v87's x0.01 made the sandbag spray 0.04 m/s. */
+    f->emSpeed28 = fminf(EffectSpeedLimit28(), EffectNonnegative28(em.speed, 0.0f));
     F28(ed, ED_VELMAG) = f->emSpeed28;
     F28(ed, ED_RATE) = EffectNonnegative28(em.rate, 0.0f);
     f->lifeSeconds28 = EffectNonnegative28(em.life, PARTICLE_LIFETIME);
@@ -7070,7 +7073,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89f for GRAW (bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89g for GRAW (authored fluid effects launch at the game's own speed up to SpeedCap; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
