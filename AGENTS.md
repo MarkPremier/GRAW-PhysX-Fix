@@ -26,8 +26,12 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 
 ## v87: authored fluid effects (2026-12-04)
 
-- v87 is a local test build for item 1. The public release tag is still v86b.
-  The live gameplay comparison for `embassy_dustfall_physx` is pending.
+- v87 (`01ed906`) is installed locally as `PhysXLoader.real.dll`. The rollback
+  is `PhysXLoader.dll.v86b`. The public release tag is still v86b.
+- The v86b baseline `PhysXRecord-20261204-174028.bin` captured the embassy dust
+  emitter at 648.074 s. Its descriptor confirmed a pool of 20,000, SPH mode,
+  200 particles per second, six-second particle life and damping 1.0. The v87
+  gameplay comparison at the same trigger is pending.
 - `AcquireFluid` reads the 2.3.3 creation descriptor and `Hook_CreateEmitter`
   captures the emitter descriptor. `IsTunedDebrisEffect` recognizes the grenade
   and launcher signature found across the existing recordings. These still use
