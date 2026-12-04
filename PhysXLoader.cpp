@@ -460,6 +460,7 @@ typedef struct Burst28 {
     int         mSoup28, mSoupAll28, mSoupSwap28, mDup28, mSoupBake28;
     float       mSoupOrigin28[3];
     int         mSoupWallSkip28;
+    bool        mOpenWalkway28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -1844,6 +1845,19 @@ static bool WallFace28(float x, float y, float z, float nx, float ny) {
         && n[0] * nx + n[1] * ny > 0.85f
         && fabsf((p[0] - x) * nx + (p[1] - y) * ny) < 0.08f;
 }
+/* The colonnade bake contains a pair of vertical faces across the open paving.
+ * World bounds are from the matching captured bake. The face pair below is
+ * required before any correction applies, so other maps keep their geometry. */
+static const float kWalkwayFaceX28[] = { -105.25f, -104.75f };
+static const float kWalkwayFaceMinY28 = -260.50f;
+static const float kWalkwayOpenY28 = -259.90f;
+static const float kWalkwayFaceMaxY28 = -255.75f;
+static const float kWalkwayTolerance28 = 0.025f;
+static bool WalkwayWallRay28(const Burst28* f, float x, float y, float nx) {
+    return f->mesh28 && f->mOpenWalkway28 && fabsf(nx) > 0.95f
+        && y >= kWalkwayOpenY28 && y <= kWalkwayFaceMaxY28 + kWalkwayTolerance28
+        && (fabsf(x - kWalkwayFaceX28[0]) < 0.06f || fabsf(x - kWalkwayFaceX28[1]) < 0.06f);
+}
 static float WallHalfWidth28(float distance) {
     return fmaxf(0.2f, distance * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f);
 }
@@ -1881,7 +1895,8 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
         N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
         D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
-        if (WallOverlapsBake28(f, p[0], p[1], z, N[b][0], N[b][1], WallHalfWidth28(D[b]), 0.5f)) {
+        if (WalkwayWallRay28(f, p[0], p[1], N[b][0])
+            || WallOverlapsBake28(f, p[0], p[1], z, N[b][0], N[b][1], WallHalfWidth28(D[b]), 0.5f)) {
             f->mSoupWallSkip28++;
             continue;
         }
@@ -3483,6 +3498,72 @@ typedef struct { float d; int i; } MeshKey28;
 static int MeshKeyCmp(const void* a, const void* b) {
     const float x = ((const MeshKey28*)a)->d, y = ((const MeshKey28*)b)->d; return x < y ? -1 : x > y;
 }
+static int WalkwayFace28(const float* tri) {
+    const float ymin = fminf(tri[1], fminf(tri[4], tri[7]));
+    const float ymax = fmaxf(tri[1], fmaxf(tri[4], tri[7]));
+    if (ymin < kWalkwayFaceMinY28 - kWalkwayTolerance28
+        || ymax > kWalkwayFaceMaxY28 + kWalkwayTolerance28
+        || ymax <= kWalkwayOpenY28) return -1;
+    for (int face = 0; face < 2; face++) {
+        const float x = kWalkwayFaceX28[face];
+        if (fabsf(tri[0] - x) < kWalkwayTolerance28 && fabsf(tri[3] - x) < kWalkwayTolerance28
+            && fabsf(tri[6] - x) < kWalkwayTolerance28) return face;
+    }
+    return -1;
+}
+static bool HasWalkwayFaces28(const float* tri, int n) {
+    unsigned faces = 0;
+    for (int i = 0; i < n && faces != 3; i++) {
+        const float* v = tri + i * 9;
+        const int face = WalkwayFace28(v);
+        if (face < 0) continue;
+        const float zmin = fminf(v[2], fminf(v[5], v[8]));
+        const float zmax = fmaxf(v[2], fmaxf(v[5], v[8]));
+        const float ymin = fminf(v[1], fminf(v[4], v[7]));
+        const float ymax = fmaxf(v[1], fmaxf(v[4], v[7]));
+        if (zmin < 0.05f && zmax > 3.5f && ymax - ymin > 1.5f && ymin < -258.0f && ymax > -258.0f)
+            faces |= 1u << face;
+    }
+    return faces == 3;
+}
+
+/* Keep the portion behind the arcade frontage. Cutting along Y leaves a clear
+ * passage at every height and avoids adding a horizontal shelf above the floor. */
+static int ClipWalkwayFace28(const float* tri, float kept[4][3]) {
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        const float* a = tri + i * 3;
+        const float* b = tri + ((i + 1) % 3) * 3;
+        const bool inA = a[1] <= kWalkwayOpenY28, inB = b[1] <= kWalkwayOpenY28;
+        if (inA) memcpy(kept[n++], a, 12);
+        if (inA == inB || a[1] == kWalkwayOpenY28 || b[1] == kWalkwayOpenY28) continue;
+        const float t = (kWalkwayOpenY28 - a[1]) / (b[1] - a[1]);
+        kept[n][0] = a[0] + (b[0] - a[0]) * t;
+        kept[n][1] = kWalkwayOpenY28;
+        kept[n++][2] = a[2] + (b[2] - a[2]) * t;
+    }
+    return n >= 3 ? n - 2 : 0;
+}
+static int RemoveWalkwayCollision28(float* tri, int n, int capacity, int* changed) {
+    for (int i = 0; i < n; ) {
+        float* v = tri + i * 9;
+        if (WalkwayFace28(v) < 0) { i++; continue; }
+        float poly[4][3];
+        const int kept = ClipWalkwayFace28(v, poly);
+        if (n - 1 + kept > capacity) { i++; continue; }
+        memmove(v + kept * 9, v + 9, (size_t)(n - i - 1) * 36);
+        for (int t = 0; t < kept; t++) {
+            memcpy(v + t * 9, poly[0], 12);
+            memcpy(v + t * 9 + 3, poly[t + 1], 12);
+            memcpy(v + t * 9 + 6, poly[t + 2], 12);
+        }
+        n += kept - 1;
+        i += kept;
+        (*changed)++;
+    }
+    return n;
+}
+
 /* Burst setup: the triangles near the blast (world), bucketed and merged into convex
  * polygons, nearest first. 1 = this burst's ground is the level triangles. */
 static int MeshBegin28(Burst28* f) {
@@ -3532,6 +3613,9 @@ static int MeshBegin28(Burst28* f) {
         break;
     }
     ReleaseSRWLockExclusive(&g_bakeLock28);
+    int walkwayFaces = 0;
+    f->mOpenWalkway28 = HasWalkwayFaces28(sel, n);
+    if (f->mOpenWalkway28) n = RemoveWalkwayCollision28(sel, n, F28_MESH_MAX_TRIS, &walkwayFaces);
     const int nSoup = f->mSoup28 = n;
     if (si < 0 && !nSoup) {
         free(sel);
@@ -3588,6 +3672,11 @@ static int MeshBegin28(Burst28* f) {
     }
     free(seen);
     LmGridFree(&sg);
+    if (f->mOpenWalkway28) {
+        n = nSoup + RemoveWalkwayCollision28(sel + nSoup * 9, n - nSoup, F28_MESH_MAX_TRIS - nSoup, &walkwayFaces);
+        ShimLog("  fluid[%d] burst %d: opened the colonnade paving to debris (%d collision triangles trimmed)",
+                f->fidx, f->bidx, walkwayFaces);
+    }
     MeshKey28* ks = NULL;
     if (!n || !LmMerge(sel, n, &f->mMerged28)
         || !LmGridBuild(&f->mGrid28, sel, n, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, F28_MB_CELL)
@@ -5764,7 +5853,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v80 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, the PPU bake owns nearby walls, with sight-tested fallback walls further out and safety-plane flecks drawn above nearby ground, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v81 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, opens the invisible collision seam across the colonnade paving, with the PPU bake owning other nearby walls and safety-plane flecks drawn above nearby ground, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
