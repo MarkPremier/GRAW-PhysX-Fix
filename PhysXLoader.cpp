@@ -220,11 +220,13 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 #define F28_SIM_METHOD       2       /* 1 = SPH, 2 = no interaction (the game asks for 2; v67) */
 #define F28_SETTLE_KICK      2.0f    /* v72: a stopped fleck whose sim twin is this fast and still
                                       * within 30 cm (a chunk hit it) moves again               */
-/* v78: a fleck resting on the safety plane can be a few centimetres below the
- * street. A short upward allowance restores its visibility without picking
- * up the roofs or balconies that the old full-height snap could hit. */
-#define F28_SNAP_HEIGHT      0.015f  /* only flecks at the safety plane */
-#define F28_SNAP_MAX         0.045f  /* highest ground to accept above the plane */
+/* The card path can lose floor support where the source bake has a gap.
+ * Restore the draw height using a local ground ray under the burst's floor
+ * elevation. Legacy modes still only correct flecks on the safety plane. */
+#define F28_SNAP_HEIGHT      0.015f
+#define F28_SNAP_MAX         0.045f
+#define F28_CARD_SNAP_MAX    0.70f   /* cap above safety plane; Guardrail 9 gaps reach 0.53 m */
+#define F28_CARD_SNAP_ABOVE  0.08f   /* search at most this far above the measured blast floor */
 #define F28_SNAP_REQUERY     0.10f
 #define F28_SNAP_BUDGET      32      /* raycasts per burst per render tick */
 /* v48e: the burst is simulated as a ~0.7 m ball (SPH needs rest spacing) pushed off
@@ -373,7 +375,7 @@ typedef struct Burst28 {
     float*      slowT28;         /* ... how long it has been slow on the ground  */
     float*      vRef28;          /* ... its speed when that window began         */
     int         settleSlow28, settleCreep28, settleKick28;
-    unsigned    snapN28;         /* stats over the first 120 frames             */
+    unsigned    snapN28;         /* stats over the first 300 frames             */
     double      snapSum28;
     float       snapMax28;
     unsigned    frames28;
@@ -2857,6 +2859,18 @@ static int Create28(DummyFluid* fl, DummyEmitter* em) {
 
 /* Real ground Z under a landed particle (world X,Y), or the plane height if
  * there's no usable hit. Cached per particle ID; *budget limits raycasts. */
+static float CardSnapTop28(const Burst28* f) {
+    return fminf(f->o28z + F28_CARD_SNAP_MAX, f->mFloor28 + F28_CARD_SNAP_ABOVE);
+}
+static bool NeedsGroundDrawCheck28(const Burst28* f, float wz, float verticalSpeed, bool still) {
+    if (g_cfgStyle == 2 && f->mFloor28 - f->o28z > F28_SNAP_MAX) {
+        /* Check at the point of crossing, not just after the fleck lands.
+         * This keeps a falling fleck visible if it is headed through a gap. */
+        return wz >= f->o28z - F28_SNAP_HEIGHT && wz < CardSnapTop28(f);
+    }
+    return fabsf(wz - f->o28z) < F28_SNAP_HEIGHT && (still || fabsf(verticalSpeed) < 0.15f);
+}
+
 static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) {
     float* q = &f->gq28[id * 2];
     if (f->gok28[id]) {
@@ -2870,7 +2884,9 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
     q[0] = wx; q[1] = wy;
     const unsigned __int64 savedMask = g_slotMask;
     g_slotMask = F28_GROUND_SLOT;
-    const int hit = GrawRaySeg(wx, wy, f->o28z + F28_SNAP_MAX, wx, wy, f->o28z, p, n);
+    const bool deepCardGap = g_cfgStyle == 2 && f->mFloor28 - f->o28z > F28_SNAP_MAX;
+    const float top = deepCardGap ? CardSnapTop28(f) : f->o28z + F28_SNAP_MAX;
+    const int hit = GrawRaySeg(wx, wy, top, wx, wy, f->o28z, p, n);
     g_slotMask = savedMask;
     if (hit && n[2] > 0.5f) {
         f->gz28[id] = p[2]; f->gok28[id] = 1;
@@ -4606,6 +4622,9 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 f->fidx, f->bidx, f->waitMs28 / 120.0, f->waitMax28, f->n28, f->late28, f->forced28, f->snapN28,
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
+    if (f->frames28 == 300 && g_cfgStyle == 2 && f->snapN28)
+        ShimLog("  fluid[%d] burst %d: visible ground recovery: %u draws, peak lift %.3f m",
+                f->fidx, f->bidx, f->snapN28, f->snapMax28);
     if (f->frames28 == 300 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
         ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped in its first %.1f s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
                 f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->t28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
@@ -4656,12 +4675,12 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                     } else if (f->slowT28[id] >= 0.25f) { f->slowT28[id] = 1e-6f; f->vRef28[id] = sp; }   /* next window */
                 } else f->slowT28[id] = 0.0f;
             }
-            if (fabsf(wz - f->o28z) < F28_SNAP_HEIGHT && (still || fabsf(lv[1]) < 0.15f)) {
+            if (NeedsGroundDrawCheck28(f, wz, lv[1], still != 0)) {
                 const float ground = Ground28(f, id, wx, wy, &snapBudget);
                 if (ground > wz && ground > f->o28z) {
                     const float lift = ground + F28_SNAP_LIFT - wz;
                     wz += lift;
-                    if (f->frames28 <= 120) {
+                    if (f->frames28 <= 300) {
                         f->snapN28++; f->snapSum28 += lift;
                         if (lift > f->snapMax28) f->snapMax28 = lift;
                     }
@@ -5937,7 +5956,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v82 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, preserving the confirmed colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v83 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, restores draw height over gaps confirmed by ground rays, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
