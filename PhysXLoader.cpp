@@ -4312,8 +4312,8 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
     if (f->frames28 == 300 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
-        ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped by 5 s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
-                f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
+        ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped in its first %.1f s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
+                f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->t28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
     int snapBudget = F28_SNAP_BUDGET;
     unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     f->t28 += dt;

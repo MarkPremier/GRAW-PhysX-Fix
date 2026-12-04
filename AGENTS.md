@@ -527,8 +527,16 @@ The plan approved by the owner has four steps:
     - blast in a 5.5% valley: 19% → 9% in the bottom;
     - 2 m off the valley: 18% → 1%;
     - flat ground: r50 7.74 → 7.54 m.
-  - Log at 5 s: "settle: N flecks stopped by 5 s (...)". Ini keys `SettleSpeed` and
+  - Log after 300 frames: "settle: N flecks stopped in its first T s (...)". Ini keys `SettleSpeed` and
     `CreepSpeed`; 0 turns either off.
+
+### v72 test (2026-12-04, recording `PhysXRecord-20261204-112847`)
+
+- Owner: "looks better".
+- Per blast, 440–990 flecks were stopped within the first 2–3 s: both rules fired,
+  the creep rule from 60 up to 640 per blast.
+- 0–16 flecks per blast were knocked loose again by chunks.
+- No ray-map fallbacks.
 
 ### Next
 
