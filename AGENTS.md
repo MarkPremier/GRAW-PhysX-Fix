@@ -101,6 +101,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the 17:48 log show "setup 33.8 / 54.4 / 40.0 ms" in one frame. Spreading the rays over
   frames is the obvious next fix if the owner notices.
 
+## v88c: the monument stairs are a ramp in the physics data (Claude, 2026-12-04)
+
+- **Installed**, rollback `PhysXLoader.dll.v88b`. Not yet tested.
+- **Owner on v88b:** "no change, they're travelling down the slope just under the stairs".
+- **Found (recording `PhysXRecord-20261204-191300.bin`, emitter 0, scene offset
+  (-22.988, 2.344), `stairprof.py` in Claude's scratchpad):** around the blast at
+  (-23.0, 2.4, 4.0) the chunk scenes' level triangles drop in straight lines from 4.0 m
+  to 2.5 m (normal z about 0.88, about 28 degrees) with no treads: the monument's stairs
+  are a **ramp** in GRAW's physics data. The game's ground rays (`F28_GROUND_SLOT`) fit
+  those triangles within 1 cm (334 of 346), so they see the ramp too. The card's bake
+  would have been built from the same geometry. The debris slides down the ramp, which
+  runs under the visible step edges.
+- **v88c:**
+  - `StairProbe28` (diagnostic, first 4 card bursts with a slope): on the nearest slope
+    triangle within 8 m, casts 41 rays 5 cm apart along the downhill line with the
+    ground, default, sight and every-slot masks, and logs the hit heights (cm). If any
+    mask shows treads and risers, that mask can give the steps.
+  - Registration: up to 4 candidate scenes (was 2); each scene slot's last good offset
+    (`g_cardLast28`, survives `LvlFree`) is tried first against the new rays (inliers
+    >= 40 and 30%, 0.3 m shifts lose the margin). In the v88b log two of four stair
+    blasts failed: one candidate set had no triangles here, and one wide fit picked
+    (-23.31, 1.55) with the true (-22.98, 2.36) as its rival.
+
 ## v88b: the fill waits for this blast's level triangles (Claude, 2026-12-04)
 
 - **Installed** for the next game start (the game was running: v88 renamed to
