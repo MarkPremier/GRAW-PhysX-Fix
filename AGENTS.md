@@ -101,6 +101,34 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the 17:48 log show "setup 33.8 / 54.4 / 40.0 ms" in one frame. Spreading the rays over
   frames is the obvious next fix if the owner notices.
 
+## v88b: the fill waits for this blast's level triangles (Claude, 2026-12-04)
+
+- **Installed** for the next game start (the game was running: v88 renamed to
+  `PhysXLoader.dll.v88`, the rollback). Not yet tested.
+- **Owner on v88:** better, but on the embassy monument's round stairs the flecks
+  "don't travel down this stair area, they just teleport down".
+- **v88 log (18:58-18:59):** this time the game *did* bake (60 triangles, 8-10 near each
+  blast), so v88's no-bake path never ran and v86's hole fill applied. It worked for one
+  of four blasts. In the others, flecks fell through the unbaked steps to the safety
+  plane 1.5 m down, and the v83-v85 draw fix lifted their drawn height to the steps,
+  so they looked like they jumped down.
+  - Two blasts: "no scene's level triangles reach here". The game builds a new set of
+    chunk scenes for each blast and the shim reads them about 1 ms after the burst
+    starts. v88 only retried when there was no bake at all.
+  - One blast: no fill line at all. Both scenes had been refused (`cardState 2`) 7 s
+    earlier for the embassy dust, 75 m away, and the refusal was cached for every blast.
+- **Fixes:**
+  - `CardFillCands28` (split out of `CardFillPick28`) finds the scenes that can reach a
+    burst. With none yet (`mFillWait28`), any card burst waits up to 40 ticks; once one
+    reaches it, `MeshFree28` drops the bake-only ground and `MeshBegin28(f, 1)` builds it
+    again with the fill (bake from `mOwner28`). Prisms already cooked stay; the bake's
+    few are cooked twice, which is harmless.
+  - A refusal now holds only within 4 m of where it was decided (`cardRef`).
+- **Log:** `... reach here yet -- waiting a few ticks`, then `level triangles reach here
+  N tick(s) after the start -- ground rebuilt with them`.
+- **Also reported, not investigated yet:** looking down, the screen is mostly black
+  (HUD and a grass tuft drawn, no world).
+
 ## Every PhysX fluid effect in GRAW 1 (Claude, 2026-12-04, static reading of the bundles)
 
 `Bundles/quick.bundle` and `patch.bundle` define 12 `<fluid>` effects. Each was traced to
