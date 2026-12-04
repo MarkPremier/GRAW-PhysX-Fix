@@ -159,8 +159,9 @@ static float    g_cfgCreep       = 1.0f;             /* CreepSpeed, m/s (0 = off
  * restParticlesPerMeter 50 in scenes stepped at a fixed 1/60 s, so no fleck moved more
  * than 3.6 x 2 cm = 7.2 cm a step: 4.32 m/s -- the emitter's 6 m/s throw was cut to that
  * on the first step, and falls too. probe19 (flat): r50 7.5 -> 4.7 m, r90 8.9 -> 5.5 m. */
-static float    g_cfgSpeedCap    = 6.0f;             /* SpeedCap, m/s (0 = v72's ~21 m/s; 4.32 = the card; v74b: 6 =
-                                                      * the owner's 6 m/s throw -- 4.32 clumped too close) */
+static float    g_cfgSpeedCap    = 8.64f;            /* SpeedCap, m/s (0 = v72's ~21 m/s). v75: 8.64 -- the owner's PPU
+                                                      * video measures the card's flecks at ~8.6 m/s (7.2 cm a step at
+                                                      * 120 steps/s); 4.32 clumped too close, 6 = v74b */
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
@@ -5569,10 +5570,10 @@ static const char* k_iniTemplate =
     "; slope is pulling it -- stops too, so debris doesn't drain into the road's drainage\n"
     "; dips and lie there in lines (v72; 0 = off, debris creeps downhill)\n"
     "CreepSpeed=1.0\n"
-    "; fastest a fleck may move, and with Style=card its launch speed (m/s); 6 = the 6 m/s\n"
-    "; throw (default); 4.32 = the AGEIA card's exact limit (a tighter, denser patch);\n"
+    "; fastest a fleck may move, and with Style=card its launch speed (m/s); 8.64 = the\n"
+    "; speed measured in a PPU video (default); 6 = v74b; 4.32 = a tight, dense patch;\n"
     "; 0 = no real limit (v72)\n"
-    "SpeedCap=6\n"
+    "SpeedCap=8.64\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
     "; card = GRAW's own emitter as the AGEIA card ran it (default, v74): 4000 flecks a second\n"
@@ -5661,7 +5662,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v74b for GRAW (debris sprayed by GRAW's own emitter as the card ran it, thrown at 6 m/s; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v75 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, thrown at the 8.6 m/s measured on the card; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

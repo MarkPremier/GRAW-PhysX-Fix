@@ -662,8 +662,10 @@ The owner asked why the card spread so far with a 4.32 m/s cap.
 
   - This matches the video's medians.
   - r90 is 10.2 m at 2 s and 13.2 m at the end.
-- The owner's ini now has `SpeedCap=8.64` to test; the build default is still 6.
-- The ini backup is `PhysXShim.ini.v74b`.
+- The owner tested `SpeedCap=8.64` in the ini: "looks a lot better".
+- **v75** makes 8.64 the default; that is the only change.
+  - The ini test line was removed.
+  - Backups: `PhysXLoader.dll.v74b` and `PhysXShim.ini.v74b`.
 
 ### Next
 
