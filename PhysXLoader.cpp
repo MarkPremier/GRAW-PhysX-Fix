@@ -71,6 +71,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define ED_ROT           0x00
 #define ED_POS           0x24
 #define ED_MAXPARTICLES  0x38
+#define ED_RANDOMPOS     0x48
 #define ED_RANDOMANGLE   0x54
 #define ED_VELMAG        0x58
 #define ED_RATE          0x5C
@@ -162,7 +163,7 @@ static float    g_cfgSpeedCap    = 4.32f;            /* SpeedCap, m/s (0 = v72's
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
-static int      g_cfgStyle       = 0;                /* v58 Style: 0 ball (default, v48-v57 look), 1 stream (the effect's own emitter) */
+static int      g_cfgStyle       = 2;                /* Style: 0 ball (v48-v73), 1 stream (v58), 2 card (v74 default: GRAW's emitter as the card ran it) */
 static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the ground is the game's own level triangles (0 = v68 ray map) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
@@ -309,6 +310,7 @@ typedef struct {
     float       floorZ;       /* real ground below blast (engine raycast) */
     float       ax, ay, az;   /* v58: emission axis (the emitter's local Z, world Z-up) */
     float       randAngle;    /* v58: cone half-angle (radians) around it */
+    float       rpos[3];      /* v74: randomPos (emitter frame: x, y across, z along the axis), m */
 } DummyEmitter;
 
 struct DummyFluid {
@@ -432,6 +434,8 @@ typedef struct Burst28 {
     float       emRate28, emAcc28, emSpeed28, emCos28, emT28;
     float       emPos28[3];             /* local Y-up */
     float       emAx28[3];              /* world Z-up, unit */
+    int         card28;                 /* v74 Style=card: GRAW's emitter as the card ran it */
+    float       emAngle28, emRP28[3];   /* ... its randomAngle and randomPos              */
     float       aim28[WHIT28_MAX][2]; int nAim28;   /* walls to spray away from */
     /* v69: the game's own level triangles as the ground (see "v69" below) */
     int         mesh28, meshScene28, meshHow28;     /* 1 = on; the game scene they came from; how its offset is known */
@@ -2255,10 +2259,16 @@ static void StreamOne28(const Burst28* f, float* pos, float* vel) {
     if (fabsf(az) < 0.9f) { ux = ay; uy = -ax; uz = 0.0f; } else { ux = 0.0f; uy = az; uz = -ay; }
     float ul = sqrtf(ux * ux + uy * uy + uz * uz); ux /= ul; uy /= ul; uz /= ul;
     const float wx = ay * uz - az * uy, wy = az * ux - ax * uz, wz = ax * uy - ay * ux;
-    const float c = 1.0f - FastRand() * (1.0f - f->emCos28), sn = sqrtf(c < 1.0f ? 1.0f - c * c : 0.0f);
+    /* v58 stream: uniform over the cone's solid angle. v74 card: the angle from the axis
+     * uniform (probe19: a third leave within 30 deg of the axis, land near the blast and stop
+     * early, flat ones slide far -- the card's debris stopped gradually, 1.5-4 s) */
+    const float c = f->card28 ? cosf(FastRand() * f->emAngle28) : 1.0f - FastRand() * (1.0f - f->emCos28);
+    const float sn = sqrtf(c < 1.0f ? 1.0f - c * c : 0.0f);
     const float ph = 6.2831853f * FastRand(), cp = cosf(ph), sp = sinf(ph);
     float dx = ax * c + (ux * cp + wx * sp) * sn, dy = ay * c + (uy * cp + wy * sp) * sn, dz = az * c + (uz * cp + wz * sp) * sn;
-    const float s = f->emSpeed28 * (0.75f + 0.5f * FastRand());
+    const float s = !f->card28 ? f->emSpeed28 * (0.75f + 0.5f * FastRand())
+                  : g_cfgSpeedCap > 0.0f && f->emSpeed28 > g_cfgSpeedCap ? g_cfgSpeedCap : f->emSpeed28;   /* v74: the card's
+                     motion limit cut the emitter's 600 to the cap for every particle */
     float vx = dx * s, vy = dy * s, vz = dz * s;            /* world Z-up */
     for (int w = 0; w < f->nAim28; w++) {
         float vn = vx * f->aim28[w][0] + vy * f->aim28[w][1];
@@ -2267,6 +2277,18 @@ static void StreamOne28(const Burst28* f, float* pos, float* vel) {
     pos[0] = f->emPos28[0] + 0.01f * (FastRand() * 2.0f - 1.0f);
     pos[1] = f->emPos28[1] + 0.01f * FastRand();
     pos[2] = f->emPos28[2] + 0.01f * (FastRand() * 2.0f - 1.0f);
+    if (f->card28) {   /* v74: randomPos -- across the axis +-rp, along it only forward (0..rp: never into the ground or wall) */
+        const float a = (FastRand() * 2.0f - 1.0f) * f->emRP28[0], b = (FastRand() * 2.0f - 1.0f) * f->emRP28[1], z = FastRand() * f->emRP28[2];
+        const float ox = ux * a + wx * b + ax * z, oy = uy * a + wy * b + ay * z, oz = uz * a + wz * b + az * z;   /* world Z-up */
+        float q[3] = { f->emPos28[0] + ox, f->emPos28[1] + oz, f->emPos28[2] + oy };                              /* local Y-up */
+        int ok = !InSBox28(q, 0.02f);
+        if (ok && f->mesh28 && f->mTri28) {     /* nothing of the level between the impact point and there */
+            const float p0[3] = { f->emPos28[0] + f->o28x, f->emPos28[2] + f->o28y, f->emPos28[1] + f->o28z };
+            const float p1[3] = { q[0] + f->o28x, q[2] + f->o28y, q[1] + f->o28z };
+            float t; ok = LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) < 0;
+        }
+        if (ok) { pos[0] = q[0]; pos[1] = q[1]; pos[2] = q[2]; }
+    }
     vel[0] = vx; vel[1] = vz; vel[2] = vy;                  /* Z-up -> local Y-up */
 }
 /* Each tick (scene collected, before the next step starts): add this tick's share. */
@@ -2367,7 +2389,7 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
 
     ChunkBlast(em->ox, em->oy, em->oz);                      /* v54: for the offset calibration */
     if (g_cfgTrace) ChunkDiagBlast(em->ox, em->oy, em->oz, fl->ownerScene);   /* v53b diagnostic (PhysXTrace=1) */
-    const int stream = g_cfgStyle == 1;                      /* v58 */
+    const int stream = g_cfgStyle >= 1;                      /* v58; v74: card streams too */
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
     g_pc28.stream = stream; g_pc28.ballR = ballR;
     g_pc28.spawnR = stream ? 0.3f : ballR;                   /* v58: the emit point needs room, not a ball */
@@ -2569,6 +2591,8 @@ static int Start28Spawn() {
         f->emAx28[0] = em->ax; f->emAx28[1] = em->ay; f->emAx28[2] = em->az;
         f->emCos28 = cosf(em->randAngle);
         f->emSpeed28 = speed;
+        f->card28 = g_cfgStyle == 2; f->emAngle28 = em->randAngle;               /* v74 */
+        memcpy(f->emRP28, em->rpos, 12);
         f->emRate28 = em->rate >= 100.0f && em->rate <= 100000.0f ? em->rate : 4000.0f;
         f->nAim28 = nAim; memcpy(f->aim28, aimN, nAim * sizeof(aimN[0]));
         unsigned k0 = (unsigned)(f->emRate28 / 60.0f) + 1; if (k0 > N) k0 = N;
@@ -4851,7 +4875,7 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
     if (!f || !IsOurFluid(f)) return NULL;
 
     float ox = 0, oy = 0, oz = 0, speed = 0, life = 0, rate = 0;
-    float ax = 0.0f, ay = 0.0f, az = 1.0f, ra = 1.5707963f;
+    float ax = 0.0f, ay = 0.0f, az = 1.0f, ra = 1.5707963f, rp[3] = { 0.0f, 0.0f, 0.0f };
     if (desc) {
         const BYTE* d = (const BYTE*)desc;
         {   /* v58: a PhysX emitter shoots along its local Z = rotation column 2 (row-major) */
@@ -4860,6 +4884,10 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
             if (l > 0.9f && l < 1.1f) { ax = x / l; ay = y / l; az = z / l; }
             float r = SafeReadF(d + ED_RANDOMANGLE);
             if (r > 0.05f && r <= 3.1415927f) ra = r;
+            for (int q = 0; q < 3; q++) {                         /* v74 */
+                const float v = SafeReadF(d + ED_RANDOMPOS + q * 4);
+                rp[q] = v >= 0.0f && v <= 5.0f ? v : 0.0f;
+            }
         }
         ox    = SafeReadF(d + ED_POS + 0);
         oy    = SafeReadF(d + ED_POS + 4);
@@ -4881,6 +4909,7 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         e->ox = ox; e->oy = oy; e->oz = oz;
         e->speed = speed; e->life = life; e->rate = rate;
         e->ax = ax; e->ay = ay; e->az = az; e->randAngle = ra;
+        e->rpos[0] = rp[0]; e->rpos[1] = rp[1]; e->rpos[2] = rp[2];      /* v74 */
         e->accum   = 0.0f;
         e->emitted = 0;
         /* Find the real floor under the blast so debris falls to the ground
@@ -5544,10 +5573,13 @@ static const char* k_iniTemplate =
     "SpeedCap=4.32\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
-    "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
+    "; card = GRAW's own emitter as the AGEIA card ran it (default, v74): 4000 flecks a second\n"
+    ";        for 0.45 s, sprayed over a half sphere at the speed limit from up to 0.9 m around\n"
+    ";        the impact, so they stop one by one; ball = a dense burst (v48-v73);\n"
+    "; stream = debris streams out of the\n"
     "; impact point the way the game's effect files describe it (in both, flecks don't push\n"
     "; each other, as the game asks)\n"
-    "Style=ball\n"
+    "Style=card\n"
     "; 1 = debris collides with the triangles the game bakes for the AGEIA card (roads,\n"
     ";     kerbs, cars, posts; v71), the level triangles around them (v69) and the static\n"
     ";     boxes and capsules (v70), like the card; 0 = the v68 ground built from engine rays\n"
@@ -5595,7 +5627,7 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x == 0.0f || (x >= 1.0f && x <= 21.0f)) g_cfgSpeedCap = x; }
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
     GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
-    if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
+    if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; else if (!_stricmp(v, "card")) g_cfgStyle = 2; }
     g_cfgMesh    = GetPrivateProfileIntA("Debris", "LevelMesh", 1, ini) != 0;   /* v69 */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
@@ -5608,7 +5640,7 @@ static void LoadConfig(const char* exeDir) {
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
             g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
-            g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgProfile, g_cfgTrace);
+            g_cfgStyle == 2 ? "card" : g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgProfile, g_cfgTrace);
 }
 
 /* ── DLL entry point ─────────────────────────────────────────────── */
@@ -5627,7 +5659,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v73 for GRAW (the card's 4.3 m/s speed limit; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v74 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, at the card's 4.3 m/s speed limit; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

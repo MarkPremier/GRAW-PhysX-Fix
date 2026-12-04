@@ -578,6 +578,36 @@ The plan approved by the owner has four steps:
     horizontal speed varies with angle) and the uneven ground. That would be the
     next thing to match.
 
+### v74: Style=card, GRAW's emitter as the card ran it (owner: "I think the original had an emitter that released them over time")
+
+- **The recorded 2.3.3 NxFluidEmitterDesc:**
+  - +0x34 type 2 (constant flow rate); +0x38 maxParticles 1800; +0x3C shape 2 (ellipse);
+    +0x40/+0x44 size 0 × 0 (a point);
+  - +0x48 randomPos (0.9, 0.9, 0.9) m; +0x54 randomAngle 1.569 (90°); +0x58 velocity
+    600; +0x5C rate 4000; +0x60 lifetime 5; +0x64 flags 0x19.
+  - Released ~6 s after creation.
+  - So the card emitted 4000/s for 0.45 s, over a half sphere, from up to 0.9 m around
+    the point. The motion limit cut the 600 to 4.32 m/s for every particle.
+- **`Style=card`** (new default; `StreamOne28` with `card28`):
+  - the stream path (v58) at the emitter's rate;
+  - the angle from the axis uniform in [0, randomAngle], not uniform in solid angle;
+  - every fleck at `SpeedCap`;
+  - start offsets ±randomPos across the axis and 0..+randomPos along it (never into the
+    ground or a wall). An offset is rejected if the point is inside a scan box or the
+    segment from the impact crosses a level triangle.
+- **probe19 mode 2** (flat ground, current friction and damping) — share still moving:
+
+  | | 1.5 s | 2.5 s | 3.5 s | 4 s |
+  |---|---|---|---|---|
+  | card | 92% | 81% | 46% | 0% |
+  | ball | 99% | 92% | 18% | 0% |
+
+  - Stopping is more gradual; r50 4.3 m, r90 5.6 m.
+  - The video strip (68/47/27/16% at 1.1/1.6/2.6/3.6 s) is at the edge of the spread,
+    where flecks arrive already slow, so friction was not fitted to it.
+- The game ini was set to `Style=card`. Backups: `PhysXLoader.dll.v73`,
+  `PhysXShim.ini.v73`.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:

@@ -70,7 +70,19 @@ int main(int argc, char** argv) {
         float s = 6.f * (0.9f + 0.2f * rand() / (float)RAND_MAX);
         iv[i*3] = dx / l * s; iv[i*3+1] = dy / l * s; iv[i*3+2] = dz / l * s;
     }
-    nIn = N;
+    // mode 1 (arg 10): GRAW's own emitter as the card ran it -- constant flow (4000/s for 1800,
+    // scaled to N), hemisphere around up, every particle at the cap speed (arg 11), start
+    // within +-0.9 m sideways and 0..0.9 m up of a point 0.15 m above the ground
+    const int mode = argc > 10 ? atoi(argv[10]) : 0; const float cap = argc > 11 ? (float)atof(argv[11]) : 4.32f;
+    const float rate = 4000.f * N / 1800.f;
+    if (mode >= 1) for (int i = 0; i < N; i++) {       // mode 2: the angle from the axis uniform (not the solid angle)
+        auto R = []() { return rand() / (float)RAND_MAX; };
+        ip[i*3] = bx + (R() * 2 - 1) * 0.9f; ip[i*3+1] = 0.15f + slope * fabsf(bx) + R() * 0.9f; ip[i*3+2] = (R() * 2 - 1) * 0.9f;
+        float c = mode == 2 ? cosf(R() * 1.5708f) : R(), sn = sqrtf(1 - c * c), ph = 6.2831853f * R();
+        iv[i*3] = cap * sn * cosf(ph); iv[i*3+1] = cap * c; iv[i*3+2] = cap * sn * sinf(ph);
+    }
+    int emitted = mode >= 1 ? (int)(rate / 60) + 1 : N;
+    nIn = emitted;
     static uint8_t fd[0x160]; memset(fd, 0, sizeof fd);
     U(fd, 0) = (uint32_t)&nIn; U(fd, 4) = (uint32_t)ip; U(fd, 8) = (uint32_t)iv; U(fd, 0x20) = 12; U(fd, 0x24) = 12;
     U(fd, 0x40) = N; F(fd, 0x48) = 20; F(fd, 0x4C) = 1000; F(fd, 0x50) = 1.2f; F(fd, 0x54) = 7; F(fd, 0x58) = 0.12f; U(fd, 0x5C) = 16;
@@ -80,12 +92,21 @@ int main(int argc, char** argv) {
     if (xo) F(fd, xo) = xv;
     U(fd, 0xD4) = (uint32_t)&nOut; U(fd, 0xD8) = (uint32_t)op; U(fd, 0xDC) = (uint32_t)ov; U(fd, 0xE8) = (uint32_t)oid;
     U(fd, 0xF4) = 12; U(fd, 0xF8) = 12; U(fd, 0x104) = 4; U(fd, 0x13C) = 0x09;
-    if (!((Create_t)VT(sc, 126))(sc, 0, fd)) { printf("fluid FAILED\n"); return 1; }
+    void* fluid = ((Create_t)VT(sc, 126))(sc, 0, fd);
+    if (!fluid) { printf("fluid FAILED\n"); return 1; }
+    if (mode >= 1) printf("card emitter (%s)", mode == 2 ? "angle uniform" : "solid angle uniform"), printf(" : %.0f/s, hemisphere, all at %.2f m/s, start +-0.9 m\n", rate, cap);
     float vslow = argc > 8 ? (float)atof(argv[8]) : 0.f, vdrift = argc > 9 ? (float)atof(argv[9]) : 0.f;   // settle rule (0 = off)
     static int frz[N]; static float fp[N*3], slowT[N], vRef[N];
     printf("friction %.3f static %.3f damping %.2f slope %.3f blast x %.1f; settle below %.2f m/s, or creeping below %.2f m/s\n", fric, sfric, damp, slope, bx, vslow, vdrift);
     printf("   t   r50   r90 |  v50 | in valley (|x|<0.15)  y-slope*|x| median\n");
     for (int f = 1; f <= 300; f++) {
+        if (emitted < N) {                                            // this step's share of the stream
+            static float acc = 0; acc += rate / 60; uint32_t k = (uint32_t)acc; if (k > (uint32_t)(N - emitted)) k = N - emitted; acc -= k;
+            if (k) { uint8_t pd[0x40]; memset(pd, 0, sizeof pd); uint32_t nk = k;
+                U(pd, 0) = (uint32_t)&nk; U(pd, 4) = (uint32_t)&ip[emitted*3]; U(pd, 8) = (uint32_t)&iv[emitted*3]; U(pd, 0x20) = 12; U(pd, 0x24) = 12;
+                typedef uint32_t (__fastcall *Add_t)(void*, void*, const void*, uint32_t);
+                ((Add_t)VT(fluid, 5))(fluid, 0, pd, 0); emitted += k; }
+        }
         ((Sim_t)VT(sc, 140))(sc, 0, 1.f / 60); uint32_t es = 0; ((Fetch_t)VT(sc, 142))(sc, 0, 1, 1, &es);
         for (uint32_t i = 0; i < nOut && vslow > 0; i++) {           // the shim's settle rule; frozen ones drawn where they stopped
             uint32_t id = oid[i] % N; float* p = &op[i*3]; float* v = &ov[i*3];
