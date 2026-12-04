@@ -152,6 +152,23 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## Rubble pop-in: a data edit, not the shim (Claude, 2026-12-04)
+
+The v89m log answered it: the camera's far plane is 6000 m (never hides anything), and the
+three SimpleUnit ModelGroups (78/54/70 chunks, reused by every blast) are the flying chunks,
+drawn for ~7 s after a blast and then not at all. The static rubble the owner saw popping in
+is level-placed mass units: `physx_$name` (bricks, half_brick, pipe, stone, stone2,
+concrete_tiny_01, concrete_small_02; type brush) and `b_debris_$name` in data/units. They
+`xi:include` `/data/units/mass.xml#xpointer(/mass/mass_object_brush_small/*)` = `<spawn
+in="1700" out="1800" method="pool"/>` (17 m). The grenade's own debris units
+(`\props\debris\$name_debris.xml`) use `mass_object_small` (80 m).
+
+`tools/rubble_range.py large|small|status` rewrites those six include sites (patch.bundle and
+quick.bundle, plain and compiled XML) in place to `mass_object_brush_large` (49/50 m, pool)
+or back. Grass, flyers and litter keep brush_small. Applied to the owner's install on
+2026-12-04 (game closed); untested in game yet. The DebrisRange hook (v89l/m) does nothing
+useful for this and can be dropped.
+
 ## v89m: debris diagnostics every 2 s (Claude, 2026-12-04)
 
 v89l did not stop the pop-in (owner's test; the session ended 9 s after the blast, before
