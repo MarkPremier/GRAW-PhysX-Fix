@@ -458,6 +458,8 @@ typedef struct Burst28 {
     int         mShpAdded28, mShpFail28, mShpCells28, mShpWalls28, mShpCount28[6];
     /* v71: the triangles the game baked for the AGEIA card (world, no offset) */
     int         mSoup28, mSoupAll28, mSoupSwap28, mDup28, mSoupBake28;
+    float       mSoupOrigin28[3];
+    int         mSoupWallSkip28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -1842,6 +1844,23 @@ static bool WallFace28(float x, float y, float z, float nx, float ny) {
         && n[0] * nx + n[1] * ny > 0.85f
         && fabsf((p[0] - x) * nx + (p[1] - y) * ny) < 0.08f;
 }
+static float WallHalfWidth28(float distance) {
+    return fmaxf(0.2f, distance * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f);
+}
+
+/* The game's debris effect bakes its own collision within its 6 m mirror radius.
+ * The shim supplements the floor there, but a ray-only wall could seal an opening
+ * the bake leaves clear. Check the full proposed proxy, including its thickness. */
+static bool WallOverlapsBake28(const Burst28* f, float x, float y, float z, float nx, float ny,
+                               float halfWidth, float halfHeight) {
+    if (!f->mesh28 || !f->mSoup28) return false;
+    const float dx = x - f->mSoupOrigin28[0], dy = y - f->mSoupOrigin28[1];
+    const float along = fmaxf(0.0f, fabsf(-dx * ny + dy * nx) - halfWidth);
+    const float normal = fmaxf(0.0f, fabsf(dx * nx + dy * ny) - 0.30f);
+    const float vertical = fmaxf(0.0f, fabsf(z - f->mSoupOrigin28[2]) - halfHeight);
+    const float mirrorRadius = 6.0f;
+    return along * along + normal * normal + vertical * vertical <= mirrorRadius * mirrorRadius;
+}
 static int MapWallDir28(Burst28* f, int k, unsigned mask) {
     g_cell28 = -(100 + k);
     float a = k * (6.2831853f / F28_WALL_DIRS);
@@ -1859,10 +1878,14 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
         if (!WallRay28(ox, oy, ox + ux * F28_WALL_RANGE, oy + uy * F28_WALL_RANGE, z, p, n)) continue;
         float nl = sqrtf(n[0] * n[0] + n[1] * n[1]);
         if (nl < 0.5f) continue;                              /* floor/ceiling, not a wall */
-        hit[b] = 1;
         P[b][0] = p[0]; P[b][1] = p[1]; P[b][2] = z;
         N[b][0] = n[0] / nl; N[b][1] = n[1] / nl;
         D[b] = sqrtf((p[0] - ox) * (p[0] - ox) + (p[1] - oy) * (p[1] - oy));
+        if (WallOverlapsBake28(f, p[0], p[1], z, N[b][0], N[b][1], WallHalfWidth28(D[b]), 0.5f)) {
+            f->mSoupWallSkip28++;
+            continue;
+        }
+        hit[b] = 1;
         if (k < 48 && b < 8 && f->wallD28[k][b] <= 0.0f) f->wallD28[k][b] = D[b] > 0.01f ? D[b] : 0.01f;
         if (nearM & (1u << b)) {                               /* a wall at the blast height */
             if (D[b] < f->mNearest28) { f->mNearest28 = D[b]; f->mWallNX28 = N[b][0]; f->mWallNY28 = N[b][1]; }
@@ -1889,7 +1912,12 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
             f->mMeshWallMiss28++;
         }
         float zlo = P[b0][2] - 0.5f, zhi = P[b1][2] + 0.5f;
-        const float wd = fmaxf(0.2f, d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f);
+        const float wd = WallHalfWidth28(d);
+        if (WallOverlapsBake28(f, px, py, (zlo + zhi) * 0.5f, nx, ny, wd, (zhi - zlo) * 0.5f)) {
+            f->mSoupWallSkip28 += b1 - b0 + 1;
+            b0 = b1 + 1;
+            continue;
+        }
         const float bandZ = P[b0][2], nearFloor = f->mFloor28 + 0.07f;
         /* A confirmed band can hang over an opening. Give the ground-level
          * box only the width that can be verified at the height it would block. */
@@ -2082,8 +2110,9 @@ static void MapStep28(Burst28* f, int budget) {
         if (f->mesh28)
             ShimLog("  fluid[%d] burst %d: level triangles: %d cells had their first ray hit on them (no box; %d of them on "
                     "a copied car/post/box shape), %d didn't (something not in the game's PhysX, a chunk or a gap: v68 boxes); "
-                    "walls: %d on them (%d bands on copied shapes), %d boxed",
-                    f->fidx, f->bidx, f->mMeshCells28, f->mShpCells28, f->mMeshMiss28, f->mMeshWalls28, f->mShpWalls28, f->mMeshWallMiss28);
+                    "walls: %d on them (%d bands on copied shapes), %d candidates outside meshes, %d ray bands ignored in PPU bake area",
+                    f->fidx, f->bidx, f->mMeshCells28, f->mShpCells28, f->mMeshMiss28, f->mMeshWalls28, f->mShpWalls28,
+                    f->mMeshWallMiss28, f->mSoupWallSkip28);
         MeshAfterMap28(f);                                                    /* v69: fit a scene's offset to these rays */
         if (f->rcPass28 >= F28_RECHECK_PASSES && f->rcPass28 != 99) CacheStore28(f);
     }
@@ -3413,7 +3442,15 @@ static int LvlPick(float wx, float wy, float off[2], int* how) {
  * it under that scene; a burst of a fluid in that scene uses it (MeshBegin28). A few
  * pieces come in a Y-up frame ((x, -z, y): an awning at 3.8 m came as z = 369): those
  * are turned back when that puts them near the blast. */
-typedef struct { void* scene; float* tri; int n; DWORD at; int id; } Bake28;
+struct Bake28 {
+    void* scene;
+    float* tri;
+    int n;
+    DWORD at;
+    int id;
+    bool hasOrigin;
+    float origin[3];
+};
 #define BAKE28_MAX 16
 static Bake28   g_bake28[BAKE28_MAX];
 static float*   g_bakePend28 = NULL; static int g_bakePendN28 = 0, g_bakePendId28 = 0;
@@ -3436,6 +3473,7 @@ static void BakeFile28(void* scene) {                            /* from the slo
         free(g_bake28[k].tri);
         g_bake28[k].scene = scene; g_bake28[k].tri = g_bakePend28; g_bake28[k].n = g_bakePendN28;
         g_bake28[k].at = GetTickCount(); g_bake28[k].id = g_bakePendId28;
+        g_bake28[k].hasOrigin = false;
         g_bakePend28 = NULL; g_bakePendN28 = 0;
     }
     ReleaseSRWLockExclusive(&g_bakeLock28);
@@ -3458,10 +3496,16 @@ static int MeshBegin28(Burst28* f) {
     int n = 0, cut = 0, i0, j0, i1, j1;
     /* v71: first the triangles the game baked for the card (this fluid's scene) */
     void* owner = g_pc28.fl ? g_pc28.fl->ownerScene : NULL;
-    AcquireSRWLockShared(&g_bakeLock28);
+    AcquireSRWLockExclusive(&g_bakeLock28);
     for (int k = 0; k < BAKE28_MAX && sel && owner; k++) {
-        const Bake28* B = &g_bake28[k];
+        Bake28* B = &g_bake28[k];
         if (B->scene != owner || !B->tri) continue;
+        /* A later emitter can reuse the fluid scene without baking again. */
+        if (!B->hasOrigin) {
+            B->origin[0] = f->o28x; B->origin[1] = f->o28y; B->origin[2] = f->mBlastZ28;
+            B->hasOrigin = true;
+        }
+        memcpy(f->mSoupOrigin28, B->origin, sizeof(B->origin));
         f->mSoupBake28 = B->id; f->mSoupAll28 = B->n;
         for (int t = 0; t < B->n; t++) {
             float a[9]; memcpy(a, B->tri + t * 9, 36);
@@ -3487,7 +3531,7 @@ static int MeshBegin28(Burst28* f) {
         }
         break;
     }
-    ReleaseSRWLockShared(&g_bakeLock28);
+    ReleaseSRWLockExclusive(&g_bakeLock28);
     const int nSoup = f->mSoup28 = n;
     if (si < 0 && !nSoup) {
         free(sel);
@@ -5720,7 +5764,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v79 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, static fallback collision with sight-tested walls and safety-plane flecks drawn above nearby ground, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v80 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, the PPU bake owns nearby walls, with sight-tested fallback walls further out and safety-plane flecks drawn above nearby ground, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
