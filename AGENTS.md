@@ -11,13 +11,46 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
   every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
   The latest release is v63; everything since is local commits.
-- **Settings to keep:**
-  - The 6 m/s debris throw (`ThrowScale 1`).
-  - The owner plays with `Style=ball`.
+- **Settings to keep (v75, owner-approved):**
+  - `Style=card`: GRAW's own emitter, run as the card ran it.
+  - Throw speed `SpeedCap` 8.64 m/s, measured from the owner's PPU video. Owner: "looks a
+    lot better". 4.32 "clumped too close"; 6 was v74b.
+  - The v72 settle rule.
+  - Ground: the game's PPU bake soup, then level triangles, then static shapes.
 - **The goal:** debris that looks like GRAW on a real AGEIA PPU (see the screenshots and
   video the owner supplied). Dense, it slides and flows out across the ground, stops only
   against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
   has no PPU card.
+
+## Current state (v75, 2026-12-04)
+
+- **Installed:**
+  - `PhysXLoader.real.dll` = v75, behind the recorder.
+  - Backups `PhysXLoader.dll.v70b` ... `.v74b`.
+  - The game folder's `PhysXShim.ini` has `Style=card` and no `SpeedCap` / `SettleSpeed` /
+    `CreepSpeed` keys, so the code defaults apply.
+- **Debris path:**
+  - Each blast becomes a 2.8.3 CPU fluid with no particle interaction (`simulationMethod 2`).
+  - It is fed by `StreamOne28` in card mode:
+    - 4000 flecks a second for 0.45 s, as the game's emitter asks;
+    - launch angle uniform in [0, randomAngle 90°];
+    - every fleck at `SpeedCap`;
+    - start offsets up to randomPos 0.9 m around the impact.
+  - Ground friction 0.008 per step (`GroundStickiness`), damping 0.3/s, restitution 0.
+  - Settle rule (v72): flecks slower than 0.3 m/s, or creeping under 1 m/s without slowing,
+    are frozen in place.
+  - Ground = the PPU bake soup + level triangles + static shapes as cooked prisms; the ray
+    map is the fallback.
+- **Measured against the PPU video** (section "PPU video" below; scripts in
+  `tools/video-measure`):
+  - speed over time and reach match the probe at 8.64 m/s;
+  - share still moving on the road at 4 s: video ~80%, probe 82%;
+  - on the raised pavement past a kerb, the card's flecks stop almost at once.
+- **Not yet compared:** the owner's own play of v75 at the video's spot (the truck by the
+  palm-tree roundabout). A recording from the same view would allow a like-for-like run of
+  the video scripts.
+- **Unexplained:** the 8.6 m/s is 7.2 cm a step at 120 steps/s, but the game asks for
+  fixed 1/60 s steps. GRAW 2 (also 1/60 s, up to 3 substeps) doesn't explain it.
 
 ## What the fix is
 
@@ -91,6 +124,8 @@ built against AGEIA PhysX 2.3.3 and passes SDK version 0x02030300.
 | `tools/levelmesh-test` | `export.py` (one scene's triangles + test ray hits from a recording) and `lmtest.exe` (runs `LevelMesh.h` — the shim's merge / ray / offset-fit code — on them). `build.bat` |
 | `tools/physx28-probe` | Stand-alone 2.8.3 experiments (`probeNN.cpp`, header comment = question + usage). `probe17` = slide/bounce tuning on boxes; `probe18` = triangle mesh vs convex prisms vs box ground (see below) |
 | `tools/physx233-re` | Disassembly scripts that mapped the 2.3.3 vtables (no headers/RTTI). See its README |
+| `tools/physx28-probe/probe19.cpp` | Flat or V-valley ground with the shim's settle rule. Modes: 0 = ball, 1 / 2 = card emitter. Prints r50, r90, v50 and the moving share every 0.5 s. Usage is in its header; see "v74" below |
+| `tools/video-measure` | Fleck speeds from a gameplay video (OpenCV): `track.py` (grey frames), `blobs.py` (dark specks), `link3.py` (tracks with duplicate frames dropped, ground speed via the calibration in "PPU video"), `stop3.py` (share still moving). `pip install opencv-python` |
 
 **Building a probe:**
 
@@ -239,7 +274,7 @@ The game's emitters: 600 cm/s, 4000/s, max 1800, life 5 s.
 
   The particle write data follows.
 
-## Where the tuning stands (v68 constants; v69 keeps them and changes only the ground)
+## Where the tuning stands (v68 constants, still current in v75; later versions changed the ground, settling, emitter and speed, see below)
 
 The owner's feedback drove each version:
 
@@ -271,8 +306,17 @@ The owner's feedback drove each version:
 
 The ini can override `Bounce`, `Damping`, `GroundStickiness` and `SlideStickiness`.
 
-**Why the strips, steps and kerb pile-ups remain:** the card collided with the game's
-real triangles; the fix collides with ray-built boxes. That is the next step.
+v72 to v75 added ini keys:
+
+| Key | Default | Added in |
+|---|---|---|
+| `SettleSpeed` | 0.3 | v72 |
+| `CreepSpeed` | 1.0 | v72 |
+| `SpeedCap` | 8.64 | v73; 6 in v74b, 8.64 in v75 |
+| `Style` | card | v74: `ball`, `stream`, `card` |
+
+(Historical, solved by v69 to v72: the strips, steps and kerb pile-ups came from colliding
+with ray-built boxes instead of the game's triangles.)
 
 ## Current work: use the game's own level triangles as the debris ground (v69)
 
@@ -698,7 +742,32 @@ Its numbers don't map onto GRAW 1's fluid.
 bodies step at 60 Hz, as in GRAW 1. The ~120 steps/s implied by the video is still not
 explained by the game's timing.
 
+### v75 slide ending checked (owner asked to tune the tail; no change needed)
+
+- **Method:** a fleck counts as still if, after the view settles (0.65 s), the spot where it
+  was keeps 60% of its dark contrast 0.5 s later.
+  - Check: specks from earlier blasts read as 70–100% still.
+  - Script: `tools/video-measure/stop3.py [lag s]`, run on `blobs.py` output.
+- **Road** in front of the camera (x 355–622, y 545–715 px), share still moving:
+
+  | Time after blast | 1 s | 2 s | 3 s | 3.5–4 s |
+  |---|---|---|---|---|
+  | Video | 78% | 86% | 85% | 77–79% |
+
+  - probe19 at 8.64 m/s says 82% at 4 s.
+- **Raised pavement and kerb top** past the left kerb: only 7–35% moving at any time; they
+  stop almost as soon as they land there.
+- The older figure ("half stopped by 1.6 s") came from that pavement strip, so it was not
+  a road tail to cut. The stop timing was left as it is.
+
 ### Next
+
+- Ask the owner for a short recording of v75 at the PPU video's spot. Run `tools/video-measure`
+  on it for a like-for-like comparison of reach, speeds and the moving share (road vs pavement).
+- Check that flecks hopping onto pavement stop as fast as on the card (the probe has no
+  kerb). If not, a lower SettleSpeed threshold right after a step-up could match it.
+
+**Older notes (v71 era):**
 
 - The owner tests v71 near cars and posts and on road. In the log, check:
   - each burst has a non-zero soup count, including the session's first blast;
@@ -707,8 +776,7 @@ explained by the game's timing.
   - whether anything still passes through.
 - Anything the debris still passes through is either not in the game's PhysX at all
   (check with `census.py` and the triangles) or a convex judged by its bounds.
-- Not applied: the card's speed cap. It was motionLimit 3.6 × (1/50 m) × 60 steps/s
-  ≈ 4.3 m/s; the owner keeps the 6 m/s throw (ThrowScale 1).
+- (Superseded: the speed cap is applied since v73; v75 uses the measured 8.64 m/s.)
 - Possible follow-ups:
   - cache cooked prisms across bursts (they are SDK-level);
   - cook on a worker thread (cooking isn't SDK-level; lock it against the game
@@ -716,7 +784,7 @@ explained by the game's timing.
   - if the fit never pins (flat areas), cast extra rays across the kerb edges the
     triangles predict near the blast.
 
-## Code map (`PhysXLoader.cpp`, ~4.5k lines)
+## Code map (`PhysXLoader.cpp`, ~5.7k lines)
 
 | Area | Functions |
 |---|---|
@@ -725,7 +793,8 @@ explained by the game's timing.
 | Ground map | `MapCellOne28` (columns, split cells), `ConvexSlope28`, `SlopeCorner28`, `SnapLevel28`, `AddBox28`, `AddConvex28`, `MapWallDir28`, `MapStep28` (per frame), `RecheckStep28`, `CacheStore28` / `CacheFind28` / `CacheReplay*` |
 | Level triangles (v69), static shapes (v70), the game's PPU bake (v71) | `Hook_CookFluidHw` / `Hook_Scene77` → `BakeKeep28` / `BakeFile28` (`g_bake28`), `LvlHarvest`, `LvlOffset`, `LvlNear`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshOnShape28` / `LvlShapeHas`, `MeshShapes28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
 | Chunks | `ChunkCapture233` (per game scene after its fetch), `ChunkSnapshot28`, `ChunkSync28`, `ChunkTwin28`, `ChunkConvex28`, offset sets (`OffSet28`, `SceneOffset`, `ChunkSeed`, `ChunkCalibrate`) |
-| Per frame | `TickBurst28`, `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
+| Per frame | `TickBurst28` (draw loop includes the v72 settle rule: `frz28`, `fp28`, `slowT28`, `vRef28`), `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
+| Emission (v58 stream, v74 card) | `StreamOne28` (`card28`, `emAngle28`, `emRP28`), the stream spawn block in `Start28Spawn`; `g_cfgStyle`, `g_cfgSpeedCap` (fd 0x54 motion limit = SpeedCap / 60 × restPPM) |
 | Hooks | `Hook_CreateFluid`, `Hook_CreateEmitter`, `Hook_SetParticlesWriteData`, `Hook_ReleaseEmitter`, `Hook_ReleaseFluid`; the version banner is near `ShimLog("=== PhysX Shim v..` |
 
 Edits are usually small scripted replacements (assert the old text occurs exactly once,
