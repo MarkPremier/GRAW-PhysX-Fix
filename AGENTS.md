@@ -61,6 +61,46 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   settings when the game triggers an effect. The emitter translation follows the
   [original SDK descriptor](https://raw.githubusercontent.com/FWGS/XashXT/master/phys_shared/fluids/NxFluidEmitterDesc.h).
 
+## v88: where the game bakes nothing (Claude, 2026-12-04)
+
+- **Installed:** v88 as `PhysXLoader.real.dll`, rollback `PhysXLoader.dll.v87`. Not yet
+  tested in game. Built on Codex's v87.
+- **Owner's report:** on the embassy level (Mission 3) "there's a raised area with stairs,
+  the grenade debris falls through it and disappears".
+- **Why (v87 log, 17:59, four grenades at z 4.0 / 8.5):**
+  - The game called `NxCookFluidHardwareTriangles` for none of them, and its mirror copied
+    no shapes. Elsewhere on the same level every grenade bakes (the 17:48 street blasts).
+    So the card's own collision was empty here.
+  - Card mode then had only its safety plane. For two blasts the ring rays found the
+    ground beside the terrace, so the plane was at 2.47 m under the 4.0 m terrace, and
+    the flecks fell 1.5 m through it out of sight.
+  - The level triangles were there (the chunk scenes), but this blast's set of chunk
+    scenes is read about 1 ms after the burst starts, and the old fallback (`LvlPick`)
+    needs the ray-map offset fit, which card mode never runs.
+  - Whether the card's debris also fell through here can't be known without footage.
+    With nothing baked and nothing mirrored, it had nothing to land on either.
+- **What v88 does (`MeshBegin28`, `CardFillPick28`, `TickBurst28`):**
+  - Card mode with no bake (`mNoBake28`): `CardFillPick28(f, NULL, NULL, ...)` treats
+    every cell as a hole and lines a scene up with the game's ground rays (the v86 fit:
+    `LmRegisterWide`, pinned and unique, cached per scene content).
+  - If it is used, **all** of the scene's triangles within 15 m (walls, stair risers,
+    treads) and its static shapes go in, like the v69 level path. v86's hole fill only
+    adds ground because the bake is there too; here there is nothing else.
+  - If no scene has been read yet, the burst tries again on each of the next 40 ticks
+    (`F28_NOBAKE_RETRY`, `mMeshRetry28`) until the rays have been cast once
+    (`mFillFinal28`). On success it cooks the nearest 4 m at once (`MeshStep28`, start
+    budget). Retries are quiet; only the last failure logs.
+  - `mFill28 = n`, so the draw check only lifts flecks near the safety plane, as on
+    filled ground.
+- **Log lines:** `... using mirrored shapes and safety floor: no PPU bake ... -- trying
+  again for a few ticks`, then `level triangles found N tick(s) after the start` and the
+  `ground = ...` line ending `all of them: the game baked nothing here (v88)`. A refusal
+  logs `bake holes (349 of 349 cells): scene[..] fitted ... -- not used (...)`.
+- **Ask the owner to check:** grenades on the embassy terrace and its stairs stay on
+  them; whether those blasts hitch. The fit casts 349 game rays in one tick: v86 bursts in
+  the 17:48 log show "setup 33.8 / 54.4 / 40.0 ms" in one frame. Spreading the rays over
+  frames is the obvious next fix if the owner notices.
+
 ## Every PhysX fluid effect in GRAW 1 (Claude, 2026-12-04, static reading of the bundles)
 
 `Bundles/quick.bundle` and `patch.bundle` define 12 `<fluid>` effects. Each was traced to
