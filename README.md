@@ -125,7 +125,7 @@ line shows the values in use.
 | `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
 | `SlideStickiness` | 0.1 | Stickiness on moving pieces mirrored into the debris scene (0–1). |
 | `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
-| `Style` | ball | `ball`: a dense burst simulated as a ball of fluid (the v48–v57 look). `stream` (v58): debris streams out of the impact point at the effect's own rate, into the emitter's cone, and the flecks don't push each other, as the game's effect files describe. In play-testing the ball looked better, so it stays the default. |
+| `Style` | card | `card` uses the game's baked debris collision and the shapes mirrored into the debris scene. `ball` and `stream` retain the older ray-mapped collision. |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 
