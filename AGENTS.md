@@ -152,6 +152,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89f: why the sandbag fluid never appears; bullet-hit PhysX range (Claude, 2026-12-04)
+
+The user shot sandbags with the SCAR-H from under 10 m and saw only brown dust; the recorder
+saw no createFluid for it (only grenades and the embassy dust fall). Static read of graw.exe:
+
+- `<effect_selector>` (vtable 0x9C5474, parser 0x588BD0, create vfunc 0x57EDD0, `__thiscall`,
+  5 args, `ret 0x14`). Each choice is 0x1C bytes: effect id, `physx` byte at +4, `max_dist`
+  float at +8 (cm, -1 when absent), statsblock rules at +0x10. The first choice that passes wins.
+- A physx choice fails when 0x570D40 (PhysX present: [0xB71FF8]+0x89, mode [0xB700A0]+0x314
+  not 0/3) is false, or when arg 5 is non-null and |pos(+0xB0 of arg5->vfunc6()) - arg1+8| >
+  max_dist. With arg 5 null the distance is 0.
+- In the bundles every bullet `*_physx` choice has `max_dist="3000"` (30 m); `GrenadeExplo_physx`
+  has none. `heavy_bullet_hit_physx` and `bullet_hit_physx` are only a sound; the only bullet
+  effect with a fluid is `heavy_bullet_sandbag_physx` (one emitter, 20 particles, 400 cm/s,
+  `max_particles=2000`). `bullet_sandbag_physx` (5.56) has particle effects only.
+- Since grenades pass the same PhysX check, the 30 m test is what fails. What arg 5 is (the
+  camera?) was not settled statically.
+
+v89f hooks 0x57EDD0 (7-byte prologue `83 EC 10 53 8B 59 44` checked) and logs, for selectors
+with a physx+max_dist choice, the distance the game measures, both points, the PhysX check and
+whether the physx choice passes ("effect selector #N"). `[Effects] PhysXHitRange` (-1 default =
+the game's 30 m, 0 = any distance, N m) rewrites the choice's max_dist for the call only.
+
 ## v89e: flat ground near a wall hit; ground from the game's rays as the last resort (Claude, 2026-12-04)
 
 - **Installed:** v89e, rollback `PhysXLoader.real.dll.v89d`. Not yet tested in game.

@@ -150,6 +150,7 @@ line shows the values in use.
 | `CardFill` | 1 | Card mode: 1 = fill holes in the game's bake with the level's own ground (v86). 0 = bake only, as v85. |
 | `Stairs` | 1 | Card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy monument). 1 = debris tumbles down steps cut from those ramps (v89; the AGEIA card had the ramp). 0 = the ramp, as the game has it. |
 | `StairRise` | 0.25 | Height of one cut step in metres (0.10-0.50); each ramp's height is split evenly. |
+| `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 

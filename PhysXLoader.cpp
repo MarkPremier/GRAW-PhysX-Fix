@@ -193,6 +193,7 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
 static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
+static int      g_cfgHitRange    = -1;               /* v89f [Effects] PhysXHitRange: bullet hits' PhysX effects up to N m (-1 game's 30 m, 0 any distance) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -986,6 +987,93 @@ static BOOL InstallRenderHook() {
     VirtualProtect(target, 6, oldProtect, &oldProtect);
     FlushInstructionCache(GetCurrentProcess(), target, 6);
     ShimLog("render hook installed at 0x%08X (trampoline 0x%08X)", (DWORD)target, (DWORD)tramp);
+    return TRUE;
+}
+
+/* ── v89f: GRAW's effect_selector (bullet-hit PhysX effects) ─────────
+ * An <effect_selector> (vtable 0x9C5474; create = VA 0x57EDD0, __thiscall, 5 args, ret 0x14)
+ * holds 0x1C-byte choices {effect id, physx (byte at +4), max_dist (float at +8, cm, -1 =
+ * none), rules}. The first choice that passes is spawned. A physx choice fails when the
+ * PhysX check (VA 0x570D40) fails, or when arg 5 is set and the hit (arg 1 +8) is more than
+ * max_dist from the point at +0xB0 of what arg 5's vfunc 6 returns. The grenade's physx
+ * choice has no max_dist; every bullet hit's has 3000 (30 m), and the sandbag fluid
+ * (heavy_bullet_sandbag_physx) never reached PhysX. This logs what the check sees and,
+ * with [Effects] PhysXHitRange, widens it. */
+#define GRAW_RVA_EFFSEL   0x17EDD0
+#define GRAW_RVA_PHYSXON  0x170D40
+typedef void* (__fastcall *PFN_EffSel)(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5);
+typedef unsigned char (__cdecl *PFN_PhysXOn)(void);
+typedef void* (__fastcall *PFN_Get6)(void* self, void* edx);
+static PFN_EffSel g_realEffSel = NULL;
+static volatile LONG g_effSelN = 0;
+
+static void* __fastcall Hook_EffSel(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5) {
+    float maxd = -1.0f, used = -1.0f, dist = 0.0f, hit[3] = { 0, 0, 0 }, from[3] = { 0, 0, 0 };
+    float* slot = NULL;
+    int has = 0, on = -1, fromOk = 0;
+    __try {
+        BYTE* b = *(BYTE**)((BYTE*)self + 0x40);
+        BYTE* e = *(BYTE**)((BYTE*)self + 0x44);
+        for (; b && b < e; b += 0x1C)
+            if (b[4] && *(float*)(b + 8) >= 0.0f) { has = 1; slot = (float*)(b + 8); maxd = *slot; break; }
+        if (has) {
+            on = ((PFN_PhysXOn)(g_grawBase + GRAW_RVA_PHYSXON))();
+            const float* h = (const float*)((BYTE*)a1 + 8);
+            hit[0] = h[0]; hit[1] = h[1]; hit[2] = h[2];
+            if (a5) {
+                void* o = ((PFN_Get6)(*(void***)a5)[6])(a5, NULL);
+                if (o) {
+                    const float* f = (const float*)((BYTE*)o + 0xB0);
+                    from[0] = f[0]; from[1] = f[1]; from[2] = f[2]; fromOk = 1;
+                    const float dx = from[0] - hit[0], dy = from[1] - hit[1], dz = from[2] - hit[2];
+                    dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                }
+            }
+            used = maxd;
+            if (g_cfgHitRange >= 0) { used = g_cfgHitRange ? g_cfgHitRange * 100.0f : -1.0f; *slot = used; }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { has = 0; slot = NULL; }
+
+    void* r = g_realEffSel(self, edx, a1, a2, a3, a4, a5);
+
+    if (slot && g_cfgHitRange >= 0) { __try { *slot = maxd; } __except(EXCEPTION_EXECUTE_HANDLER) {} }
+    if (has) {
+        const LONG n = InterlockedIncrement(&g_effSelN);
+        const int pass = on > 0 && (used < 0.0f || dist <= used);
+        if (n <= 40 || n % 25 == 0)
+            ShimLog("effect selector #%ld (%p): physx choice max_dist %.0f cm%s, PhysX on %d, measured from %s(%.0f %.0f %.0f) "
+                    "to the hit (%.0f %.0f %.0f) = %.0f cm -> %s", n, self, maxd,
+                    g_cfgHitRange >= 0 ? (g_cfgHitRange ? " (PhysXHitRange: as set)" : " (PhysXHitRange 0: any distance)") : "",
+                    on, a5 ? (fromOk ? "" : "nothing ") : "no point given ", from[0], from[1], from[2],
+                    hit[0], hit[1], hit[2], dist, pass ? "PHYSX EFFECT" : "the plain effect");
+    }
+    return r;
+}
+
+static BOOL InstallEffSelHook() {
+    if (!g_grawBase) return FALSE;
+    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_EFFSEL);
+    static const BYTE expect[7] = { 0x83, 0xEC, 0x10, 0x53, 0x8B, 0x59, 0x44 };   /* sub esp,10 / push ebx / mov ebx,[ecx+44] */
+    for (int i = 0; i < 7; i++)
+        if (target[i] != expect[i]) {
+            ShimLog("effect selector hook: unexpected code at 0x%08X -- skipped", (DWORD)target);
+            return FALSE;
+        }
+    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return FALSE;
+    memcpy(tramp, target, 7);
+    tramp[7] = 0xE9;
+    *(DWORD*)(tramp + 8) = (DWORD)(target + 7) - (DWORD)(tramp + 12);
+    g_realEffSel = (PFN_EffSel)tramp;
+    DWORD oldProtect;
+    if (!VirtualProtect(target, 7, PAGE_EXECUTE_READWRITE, &oldProtect)) { g_realEffSel = NULL; return FALSE; }
+    target[0] = 0xE9;
+    *(DWORD*)(target + 1) = (DWORD)Hook_EffSel - (DWORD)(target + 5);
+    target[5] = 0x90; target[6] = 0x90;
+    VirtualProtect(target, 7, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 7);
+    ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s)", (DWORD)target, g_cfgHitRange,
+            g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance");
     return TRUE;
 }
 
@@ -6951,6 +7039,7 @@ static void LoadConfig(const char* exeDir) {
     g_cfgStairs = GetPrivateProfileIntA("Debris", "Stairs", 1, ini) != 0;       /* v89 */
     GetPrivateProfileStringA("Debris", "StairRise", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.10f && x <= 0.50f) g_cfgStairRise = x; }
+    { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
@@ -6981,7 +7070,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89e for GRAW (stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89f for GRAW (bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -6997,6 +7086,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
          * end-of-life lightening) while keeping the opacity fade. Safe at
          * attach: the render loop hasn't started yet. */
         InstallRenderHook();
+        InstallEffSelHook();     /* v89f: bullet hits' PhysX effects: log the range check, PhysXHitRange */
 #if RAYLEARN_ENABLE
         InstallRayLearnHook();   /* diagnostic: log the game's own raycast setups */
 #endif
