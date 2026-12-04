@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v63**, also the latest release.
+Current version: **v86b**, also the latest release.
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -34,9 +34,23 @@ small debris flecks thrown out by every grenade and rocket.
    own thread: a step starts at the end of the game's physics tick and is
    collected at the start of the next one, so it runs during the rest of the
    game's frame instead of holding it up.
-5. **Rebuilds the surroundings for the debris to collide with.** GRAW's level
-   geometry isn't in any PhysX scene, so the shim scans the area around each
-   blast with the game's own ray tests, out to 10 m:
+5. **Gives the debris the surroundings the AGEIA card gave it.** By default
+   (`Style=card`, v74-v86b) the debris is thrown the way GRAW's own emitter
+   asks (4000 flecks a second for 0.45 s over a half sphere, at the speed
+   measured in PPU footage), and it collides with what the game prepared for
+   the card:
+   - the triangles GRAW bakes for the card's fluid around each blast (roads,
+     kerbs, cars, posts), turned into the debris scene's frame;
+   - copies of the game's static boxes and capsules, and of its flying chunks;
+   - where the bake has no ground (the road beside some kerbs), the level's own
+     ground triangles, lined up with the game's ground rays and joined to the
+     bake with no step at the seam (v86);
+   - it slides out and settles the way the card's debris did: almost no
+     friction, no bounce, and air drag (v64-v72), stepped 120 times a second.
+
+   The older `ball` and `stream` styles instead rebuild the surroundings from
+   ray tests. GRAW's level geometry isn't in any PhysX scene, so they scan the
+   area around each blast with the game's own ray tests, out to 10 m:
    - ground, steps and kerbs become boxes;
    - slopes and sloped roofs become tilted slabs;
    - balconies and overhangs become floating slabs, with open space kept underneath;
@@ -117,15 +131,23 @@ line shows the values in use.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `DebrisCount` | 1500 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
+| `DebrisCount` | 1800 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
 | `SizeScale` | 1.0 | Fleck size. 1.0 is the game's own 9 cm flecks. |
 | `ThrowScale` | 1.0 | Launch speed multiplier. In card mode it scales `SpeedCap` up to the cap. |
 | `SpeedCap` | 8.64 | Debris speed limit in m/s and the default launch speed in card mode. Set to 0 to use the converted emitter speed. |
 | `Color` | game | `game` uses the effect's own colour (grey darkening to near-black); `red` is a test tint; `RRGGBB` holds a fixed colour, e.g. `201810`. |
-| `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
+| `GroundStickiness` | 0.008 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. 0.008 flows out like on the AGEIA card; 0.9 was v63. |
+| `Bounce` | 0 | How much debris bounces off the ground (0–1). 0 is like the card. |
+| `Damping` | 0.3 | How quickly debris slows down in the air and while sliding (0–5, per second). |
+| `SettleSpeed` | 0.3 | A fleck on the ground slower than this (m/s) stops where it is. 0 = off. |
+| `CreepSpeed` | 1.0 | A slow fleck that a shallow slope keeps moving stops too, so debris doesn't drain into the road's dips. 0 = off. |
 | `SlideStickiness` | 0.1 | Stickiness on moving pieces mirrored into the debris scene (0–1). |
 | `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
+| `ChunkBounce` | 0.1 | How much debris bounces off flying chunks (0–1). |
+| `StepRate` | 120 | Debris physics steps per second (60–240). Higher gives finer kerb and car collisions and costs more CPU. |
 | `Style` | card | `card` uses the game's baked debris collision and the shapes mirrored into the debris scene. `ball` and `stream` retain the older ray-mapped collision. |
+| `LevelMesh` | 1 | 1 = debris collides with the game's baked triangles, the level triangles and the static shapes. 0 = the v68 ground built from ray tests. |
+| `CardFill` | 1 | Card mode: 1 = fill holes in the game's bake with the level's own ground (v86). 0 = bake only, as v85. |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 
