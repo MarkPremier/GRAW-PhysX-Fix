@@ -667,6 +667,37 @@ The owner asked why the card spread so far with a 4.32 m/s cap.
   - The ini test line was removed.
   - Backups: `PhysXLoader.dll.v74b` and `PhysXShim.ini.v74b`.
 
+### GRAW 2 compared (2026-12-04, static reading only, nothing run)
+
+The install is a third-party repack.
+
+**GRAW 1's own debris effect** (quick.bundle, plain XML), e.g. `GrenadeExplo_physx`:
+- `<fluid time="3">`;
+- `fluid_properties`:
+  - max_particles 2000; external_force 0 0 6800;
+  - stiffness 0.1, viscosity 30, damping 0.6;
+  - static restitution / adhesion 0.3 / 0.02; dynamic 0.1 / 0.1;
+- `<emitter type="constant_flow_rate" max_particles="1800" random_position="89.87 cm" random_angle="89.88" velocity="54000" rate="4000">`.
+- The emitter speed is 540 m/s in the effect's cm units, so the designers relied on the
+  card's speed limit to set the throw.
+
+**GRAW 2 has no `<fluid>` effects.** It uses a new FluidDebris system:
+- per-effect `<fluid_debris shape="flat|long" restitution="0.16" friction="0.75" lift wind_coefficient anti_gravity ...>`
+  for casings, paper, leaves and chunks;
+- ground by raycasts (`fluid_raycasts_per_second` 300, low 200, high 600);
+- `fluid_max_packets` 200;
+- maxParticles 5000;
+- `<fluid_debris><scene packet_size="300|200" activation_bubble_radius ...>` in
+  physics_settings;
+- restPPM = 16 / packet size.
+
+Its numbers don't map onto GRAW 1's fluid.
+
+**GRAW 2's scene timing** (graw2.exe 0x5e6b44): `timestep` tweak default 1/60 and
+`max_substeps` default 3 (2 on `ageia_bonus_mission`) feed NxScene::setTiming. So rigid
+bodies step at 60 Hz, as in GRAW 1. The ~120 steps/s implied by the video is still not
+explained by the game's timing.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:
