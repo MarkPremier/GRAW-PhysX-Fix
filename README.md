@@ -153,6 +153,7 @@ line shows the values in use.
 | `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |
 | `[Effects] DustFall` | 1 | The embassy's PhysX dust fall (Mission 3). 1 = shown, as on the AGEIA card; 0 = not shown, as without a PhysX card (the game has no plain version of it) (v89i). |
 | `[Effects] DustFallSize` | 1 | Multiplies the embassy dust fall's sprite size, to get a good look at it (0.1–50; 1 = as authored) (v89k). |
+| `[Effects] ClutterRange` | 0 | Level clutter (grass, litter, rubble: the game's "mass units") spawns only near the player, grass and small rubble at 17 m. N = every type that would come in closer than N m comes in at N m (0 = the game's own) (v89n). Log: `mass unit type ...`. |
 | `[Effects] DebrisRange` | -1 | How far the grenade's debris chunks are drawn. The game hides every chunk past the camera's far plane; -1 keeps that, 0 draws them at any distance, N draws them out to N metres (v89l). The log line `debris chunks drawn` counts what was hidden. |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |

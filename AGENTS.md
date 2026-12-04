@@ -152,6 +152,23 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89n: mass units' spawn distances; [Effects] ClutterRange (Claude, 2026-12-05)
+
+Owner: the popping rubble is ordinary level rubble, there before any blast, not PhysX; grass
+did not change with any bundle edit (all three `rubble_range.py` edits were reverted, the
+bundles are stock again). Engine (debug type info in quick.bundle names it): MassUnitManager /
+SimplePooledUnitTypes spawn mass units near the viewer; Drawers (MassUnit_ModelDrawer:
+start_draw, full_draw, max_distance, fade_in_at) could draw them farther, but no data file
+configures one.
+
+- VA 0x547340 (`__thiscall`, args type key (idstring), xml node; `ret 8`; prologue
+  `83 EC 18 53 55`; called from 0x5509BE) reads `<spawn in out>` into the {in, out} float
+  record (cm) that VA 0x544590 (`__thiscall`, arg `&key`, std::map find-or-insert) returns.
+  0x54EE00 gives each unit in^2 / out^2 (0x4E3F00 slots 8, 9).
+- v89n hooks 0x547340: logs every type's in/out (first 400) and with `[Effects] ClutterRange=N`
+  raises any in below N m to N m (out to at least N+1 m). Installed ini: 50. Untested; the log
+  will also say whether these values are what the rubble uses at all.
+
 ## Rubble pop-in: a data edit, not the shim (Claude, 2026-12-04)
 
 The v89m log answered it: the camera's far plane is 6000 m (never hides anything), and the

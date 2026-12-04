@@ -195,6 +195,7 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
 static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
+static int      g_cfgClutterRange = 0;               /* v89n [Effects] ClutterRange: mass units (grass, litter, rubble) spawn out to at least N m (0 = game) */
 static int      g_cfgDebrisRange = -1;               /* v89l [Effects] DebrisRange: draw debris chunks out to N m (-1 the camera's far plane, 0 any distance) */
 static float    g_cfgDustFallSize = 1.0f;            /* v89k [Effects] DustFallSize: x the dust fall's sprite size (a look at it) */
 static int      g_cfgDustFall    = 1;                /* v89i [Effects] DustFall: 0 = no embassy dust fall (as without a PhysX card) */
@@ -1281,6 +1282,60 @@ static BOOL InstallDebrisCullHook() {
     }
     ShimLog("debris draw-check hook installed at 0x%08X, group hook %s (DebrisRange %d%s)", (DWORD)target, g_realMGRender ? "on" : "off", g_cfgDebrisRange,
             g_cfgDebrisRange < 0 ? ": the camera's far plane, as the game" : g_cfgDebrisRange ? " m" : ": any distance");
+    return TRUE;
+}
+
+/* ── v89n: mass units' spawn distances ────────────────────────────────
+ * Level clutter (grass, litter, rubble brushes, ...) is spawned by the MassUnitManager only
+ * near the player. VA 0x547340 (__thiscall, args: unit type key (idstring), xml node; ret 8)
+ * reads a type's <mass><spawn in= out=> into the {in, out} record (cm) that VA 0x544590
+ * (__thiscall, arg: &key) finds; 0x54EE00 then gives each unit in^2/out^2. This logs every
+ * type's values and, with [Effects] ClutterRange, raises the near ones. */
+#define GRAW_RVA_MASSSPAWN 0x147340
+#define GRAW_RVA_MASSFIND  0x144590
+typedef void   (__thiscall *PFN_MassSpawn)(void* self, int key, void* node);
+typedef float* (__thiscall *PFN_MassFind)(void* self, const int* key);
+static PFN_MassSpawn g_realMassSpawn = NULL;
+static volatile LONG g_massN = 0;
+
+static void __fastcall Hook_MassSpawn(void* self, void* edx, int key, void* node) {
+    g_realMassSpawn(self, key, node);
+    __try {
+        float* r = ((PFN_MassFind)(g_grawBase + GRAW_RVA_MASSFIND))(self, &key);
+        if (!r) return;
+        const float in0 = r[0], out0 = r[1];
+        if (g_cfgClutterRange > 0 && in0 > 0.0f && in0 < g_cfgClutterRange * 100.0f) {
+            r[0] = g_cfgClutterRange * 100.0f;
+            if (r[1] < r[0] + 100.0f) r[1] = r[0] + 100.0f;
+        }
+        const LONG n = InterlockedIncrement(&g_massN);
+        if (n <= 400)
+            ShimLog("mass unit type %08X: spawn in %.0f m, out %.0f m%s", key, in0 / 100.0f, out0 / 100.0f,
+                    r[0] != in0 ? " -> raised (ClutterRange)" : "");
+        if (r[0] != in0 && n > 400 && n % 50 == 0) ShimLog("mass unit types: %ld read", n);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static BOOL InstallMassSpawnHook() {
+    if (!g_grawBase) return FALSE;
+    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_MASSSPAWN);
+    static const BYTE expect[5] = { 0x83, 0xEC, 0x18, 0x53, 0x55 };   /* sub esp,18 / push ebx / push ebp */
+    for (int i = 0; i < 5; i++)
+        if (target[i] != expect[i]) { ShimLog("mass spawn hook: unexpected code at 0x%08X -- skipped", (DWORD)target); return FALSE; }
+    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return FALSE;
+    memcpy(tramp, target, 5);
+    tramp[5] = 0xE9;
+    *(DWORD*)(tramp + 6) = (DWORD)(target + 5) - (DWORD)(tramp + 10);
+    g_realMassSpawn = (PFN_MassSpawn)tramp;
+    DWORD op;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &op)) { g_realMassSpawn = NULL; return FALSE; }
+    target[0] = 0xE9;
+    *(DWORD*)(target + 1) = (DWORD)Hook_MassSpawn - (DWORD)(target + 5);
+    VirtualProtect(target, 5, op, &op);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    ShimLog("mass spawn hook installed at 0x%08X (ClutterRange %d%s)", (DWORD)target, g_cfgClutterRange,
+            g_cfgClutterRange ? " m" : ": the game's own");
     return TRUE;
 }
 
@@ -7267,6 +7322,7 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 50.0f) g_cfgDustFallSize = x; }
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
     { int r = GetPrivateProfileIntA("Effects", "DebrisRange", -1, ini); if (r >= -1 && r <= 5000) g_cfgDebrisRange = r; }   /* v89l */
+    { int r = GetPrivateProfileIntA("Effects", "ClutterRange", 0, ini); if (r >= 0 && r <= 500) g_cfgClutterRange = r; }   /* v89n */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
@@ -7297,7 +7353,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89m for GRAW (debris groups and chunk checks logged every 2 s; debris chunks' draw distance, [Effects] DebrisRange; authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89n for GRAW (mass units' spawn distances logged, [Effects] ClutterRange; debris groups and chunk checks logged every 2 s; debris chunks' draw distance, [Effects] DebrisRange; authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -7315,6 +7371,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         InstallRenderHook();
         InstallEffSelHook();     /* v89f: bullet hits' PhysX effects: log the range check, PhysXHitRange */
         InstallDebrisCullHook(); /* v89l: debris chunks' draw distance: logged, [Effects] DebrisRange */
+        InstallMassSpawnHook();  /* v89n: mass units' spawn distances: logged, [Effects] ClutterRange */
 #if RAYLEARN_ENABLE
         InstallRayLearnHook();   /* diagnostic: log the game's own raycast setups */
 #endif
