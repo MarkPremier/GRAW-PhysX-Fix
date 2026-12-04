@@ -152,6 +152,35 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89l: debris chunks' draw distance; [Effects] DebrisRange (Claude, 2026-12-04)
+
+Owner saw grenade debris chunks lying on the ground pop in one by one as the player walks up
+(nearest first). Static trace of `graw.exe`:
+
+- The chunks (`<visualizer type="simple_unit">` in the effect's "Novodex Debris"
+  particle_effect: `terre1_sphere`, `pierre2_box`, ...) are drawn by
+  `EffectClasses::SimpleUnitVisualizer::Instance::ModelGroup` (RTTI; a
+  `dsl::RenderableObject3D`). Its `Renderable` render vfunc is VA 0x61C710: per chunk
+  (0x40-byte world matrices at group+0x30) it calls VA 0x56BB10 and draws only if that returns
+  true. 0x56BB10 has no other caller.
+- 0x56BB10 (`__cdecl`, args bound, world matrix, planes, occluders; returns al; prologue
+  `6A FF 68 CD 28 8D 00`): bounding sphere (center = matrix translation, radius = bound+0x18)
+  against six {point, normal} planes (0x18 bytes each, normals inward), then a box-corner test,
+  then the level occluders (`[[0xB70098]+0xC]`, 0x486E90 / 0x488BE0).
+- The planes are the current camera's frustum: camera = `[[0xB70098]]`, planes at +0x190,
+  world matrix at +0x80 (position +0xB0), FOV +0xF0, near +0xF8, far +0xFC (built by
+  0x6F46F0 -> 0x6F3E10(near, far), 0x6F3D20). The debris XML (`debris.diesel`
+  dynamic_objects) has no distance setting; object `max_distance` is unset (-1).
+- v89l hooks 0x56BB10 (`Hook_DebrisCull`). When the game hides a chunk it calls the original
+  again with the far plane (the plane the camera is deepest inside) pushed out to
+  `DebrisRange` (or without end, to classify), and every 10 s logs `debris chunks drawn: ...`
+  (checks, drawn, past the far plane with the nearest such distance, the far plane's distance,
+  hidden for other reasons). `[Effects] DebrisRange`: -1 = game (default in the repo ini),
+  0 = any distance, N = metres. Installed ini set to 0 for the owner's test.
+- Not yet confirmed in game which check causes the pop-in: if the log shows few "past the far
+  plane" and many "out of view or behind occluders", the cause is the occluders (or the whole
+  ModelGroup being culled before 0x61C710 runs), and this hook does not fix it.
+
 ## v89k: authored effects bounce as authored; DustFallSize (Claude, 2026-12-04)
 
 Authenticity audit (owner asked what else might be missing or not authentic):
