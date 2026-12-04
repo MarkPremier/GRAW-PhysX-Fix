@@ -119,7 +119,8 @@ line shows the values in use.
 |---|---|---|
 | `DebrisCount` | 1500 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
 | `SizeScale` | 1.0 | Fleck size. 1.0 is the game's own 9 cm flecks. |
-| `ThrowScale` | 1.0 | Launch speed. 1.0 is the game's own speed, about 6 m/s. |
+| `ThrowScale` | 1.0 | Launch speed multiplier. In card mode it scales `SpeedCap` up to the cap. |
+| `SpeedCap` | 8.64 | Debris speed limit in m/s and the default launch speed in card mode. Set to 0 to use the converted emitter speed. |
 | `Color` | game | `game` uses the effect's own colour (grey darkening to near-black); `red` is a test tint; `RRGGBB` holds a fixed colour, e.g. `201810`. |
 | `GroundStickiness` | 0.9 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. |
 | `SlideStickiness` | 0.1 | Stickiness on cars, walls and slopes (0–1). A low value lets debris slide off instead of hanging on the sides. |

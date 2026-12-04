@@ -2277,9 +2277,7 @@ static void StreamOne28(const Burst28* f, float* pos, float* vel) {
     const float sn = sqrtf(c < 1.0f ? 1.0f - c * c : 0.0f);
     const float ph = 6.2831853f * FastRand(), cp = cosf(ph), sp = sinf(ph);
     float dx = ax * c + (ux * cp + wx * sp) * sn, dy = ay * c + (uy * cp + wy * sp) * sn, dz = az * c + (uz * cp + wz * sp) * sn;
-    const float s = !f->card28 ? f->emSpeed28 * (0.75f + 0.5f * FastRand())
-                  : g_cfgSpeedCap > 0.0f && f->emSpeed28 > g_cfgSpeedCap ? g_cfgSpeedCap : f->emSpeed28;   /* v74: the card's
-                     motion limit cut the emitter's 600 to the cap for every particle */
+    const float s = f->card28 ? f->emSpeed28 : f->emSpeed28 * (0.75f + 0.5f * FastRand());
     float vx = dx * s, vy = dy * s, vz = dz * s;            /* world Z-up */
     for (int w = 0; w < f->nAim28; w++) {
         float vn = vx * f->aim28[w][0] + vy * f->aim28[w][1];
@@ -2601,8 +2599,13 @@ static int Start28Spawn() {
         f->stream28 = 1;
         f->emAx28[0] = em->ax; f->emAx28[1] = em->ay; f->emAx28[2] = em->az;
         f->emCos28 = cosf(em->randAngle);
+        f->card28 = g_cfgStyle == 2; f->emAngle28 = em->randAngle;
         f->emSpeed28 = speed;
-        f->card28 = g_cfgStyle == 2; f->emAngle28 = em->randAngle;               /* v74 */
+        if (f->card28 && g_cfgSpeedCap > 0.0f) {
+            /* The legacy CPU-side scaling gives 5.4–6 m/s for these emitters.
+             * Card mode uses the PPU-derived launch speed, limited by the same cap. */
+            f->emSpeed28 = g_cfgSpeedCap * (g_cfgThrow < 1.0f ? g_cfgThrow : 1.0f);
+        }
         memcpy(f->emRP28, em->rpos, 12);
         f->emRate28 = em->rate >= 100.0f && em->rate <= 100000.0f ? em->rate : 4000.0f;
         f->nAim28 = nAim; memcpy(f->aim28, aimN, nAim * sizeof(aimN[0]));
@@ -2704,9 +2707,9 @@ static int Start28Spawn() {
     }
     if (stream)
         ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, STREAM of %u particles at %.0f/s from the impact point "
-                "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
+                "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) %s launch speed=%.2f m/s",
                 f->fidx, f->bidx, fl->nB28, N, f->emRate28, f->emPos28[1] - cy, em->ax, em->ay, em->az, em->randAngle * 57.29578f,
-                em->ox, em->oy, em->oz, floorZ, nHits, floorMaskUsed ? "ground-mask" : "all-slot", g_pc28fr, speed);
+                em->ox, em->oy, em->oz, floorZ, nHits, floorMaskUsed ? "ground-mask" : "all-slot", g_pc28fr, f->card28 ? "card" : "base", f->emSpeed28);
     else
     ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, %u particles (%u spawn spots inside boxes skipped), "
             "blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) speed=%.1f m/s",
@@ -5559,7 +5562,7 @@ static const char* k_iniTemplate =
     "DebrisCount=1800\n"
     "; sprite size, 1.0 = the game's own 9 cm flecks\n"
     "SizeScale=1.0\n"
-    "; launch speed multiplier, 1.0 = the game's own speed (~6 m/s)\n"
+    "; launch speed multiplier (card mode scales SpeedCap, up to the cap)\n"
     "ThrowScale=1.0\n"
     "; game = the effect's own colour (grey darkening to near-black), red = test tint,\n"
     "; or a fixed colour as RRGGBB hex, e.g. 201810 for blackish brown\n"
@@ -5582,7 +5585,7 @@ static const char* k_iniTemplate =
     "CreepSpeed=1.0\n"
     "; fastest a fleck may move, and with Style=card its launch speed (m/s); 8.64 = the\n"
     "; speed measured in a PPU video (default); 6 = v74b; 4.32 = a tight, dense patch;\n"
-    "; 0 = no real limit (v72)\n"
+    "; 0 = use the converted emitter speed, with the legacy motion limit\n"
     "SpeedCap=8.64\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
@@ -5681,7 +5684,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v76 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, thrown at the 8.6 m/s measured on the card, 120 Hz debris by default, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v77 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

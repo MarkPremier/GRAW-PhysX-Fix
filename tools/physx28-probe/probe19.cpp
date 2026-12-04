@@ -2,7 +2,10 @@
 // (each side rising `slope` per metre, like GRAW's road at 126,-381); 600 particles are
 // thrown out from a blast at x = bx. Prints spread, speed and how many sit in the
 // valley bottom, for sliding friction (fd 0x94), static friction (fd 0x98) and damping.
-// Usage: probe19 friction staticFriction damping slope bx [fdOffsetHex value]
+// Usage: probe19 friction staticFriction damping slope bx
+//                [fdOffsetHex value [settleSpeed creepSpeed [mode launchSpeed [kerbHeight [kerbDistance]]]]]
+// PROBE_HZ controls steps/s. Providing kerbHeight puts a step to the right of the blast (default distance 2 m).
+// Use height 0 for a coplanar control with the same seam, or 0.10 for a 10 cm kerb.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -42,11 +45,11 @@ static void* MakeScene() {
     U(sd, 0x58) = 2; U(sd, 0x68) = 2; U(sd, 0x74) = 2; U(sd, 0x80) = 5; U(sd, 0x84) = 4; U(sd, 0x8C) = 100; U(sd, 0xA0) = 32;
     return ((Create_t)VT(sdk, 4))(sdk, 0, sd);
 }
-static void AddBox(void* scene, const float c[3], const float h[3], float ang) {      // static, turned about z
+static bool AddBox(void* scene, const float c[3], const float h[3], float ang) {      // static, turned about z
     BoxDesc box(c, h, ang); void* shapes[1] = { &box }; static uint8_t ad[0x70]; memset(ad, 0, sizeof ad);
     F(ad, 0x00) = 1; F(ad, 0x10) = 1; F(ad, 0x20) = 1; U(ad, 0x54) = 1;
     U(ad, 0x58) = (uint32_t)&shapes[0]; U(ad, 0x5C) = (uint32_t)&shapes[1]; U(ad, 0x60) = (uint32_t)&shapes[1];
-    if (!((Create_t)VT(scene, 7))(scene, 0, ad)) printf("  [createActor FAILED]");
+    return ((Create_t)VT(scene, 7))(scene, 0, ad) != NULL;
 }
 const int N = 600; static float ip[N*3], iv[N*3], op[N*3], ov[N*3]; static uint32_t nIn, nOut, oid[N];
 int main(int argc, char** argv) {
@@ -62,9 +65,29 @@ int main(int argc, char** argv) {
     Stream st; uint32_t sdkd[16] = { 0x10000, 256, 2048, 0, 1 }, err = 0;
     sdk = ((NpCreate_t)GetProcAddress(h, "NpCreatePhysicsSDK"))(0x02080300, NULL, &st, sdkd, &err);
     void* sc = MakeScene();
-    const float a = atanf(slope), ca = cosf(a), sa = sinf(a), hh[3] = { 10.f, 0.5f, 20.f };
-    { float c[3] = {  10 * ca + 0.5f * sa, 10 * sa - 0.5f * ca, 0 }; AddBox(sc, c, hh,  a); }   // x > 0 rises with x
-    { float c[3] = { -10 * ca - 0.5f * sa, 10 * sa - 0.5f * ca, 0 }; AddBox(sc, c, hh, -a); }   // x < 0 rises with -x
+    if (!sc) return 1;
+    const bool kerbTest = argc > 12;
+    const float kerbHeight = kerbTest ? (float)atof(argv[12]) : 0.f;
+    const float kerbDistance = argc > 13 ? (float)atof(argv[13]) : 2.f;
+    const float kerbX = bx + kerbDistance;
+    bool groundCreated;
+    if (kerbTest) {
+        slope = 0.f;
+        const float halfSize[] = {20.f + 0.5f * fabsf(kerbDistance), 0.5f, 20.f};
+        const float road[] = {kerbX - halfSize[0], -halfSize[1], 0.f};
+        const float pavement[] = {kerbX + halfSize[0], kerbHeight - halfSize[1], 0.f};
+        groundCreated = AddBox(sc, road, halfSize, 0.f) && AddBox(sc, pavement, halfSize, 0.f);
+        printf("Kerb %.2f m at x=%.2f m\n", kerbHeight, kerbX);
+    } else {
+        const float a = atanf(slope), ca = cosf(a), sa = sinf(a), halfSize[] = {10.f, 0.5f, 20.f};
+        const float left[] = {-10 * ca - 0.5f * sa, 10 * sa - 0.5f * ca, 0};
+        const float right[] = {10 * ca + 0.5f * sa, 10 * sa - 0.5f * ca, 0};
+        groundCreated = AddBox(sc, left, halfSize, -a) && AddBox(sc, right, halfSize, a);
+    }
+    if (!groundCreated) {
+        fprintf(stderr, "Could not create the ground boxes\n");
+        return 1;
+    }
     srand(1);
     for (int i = 0; i < N; i++) {
         float x, y, z; do { x = rand() / (float)RAND_MAX * 2 - 1; y = rand() / (float)RAND_MAX * 2 - 1; z = rand() / (float)RAND_MAX * 2 - 1; } while (x*x+y*y+z*z > 1);
@@ -125,12 +148,33 @@ int main(int argc, char** argv) {
         }
         if (f % (HZ / 2) == 0) {
             static float r[N], v[N], dy[N]; int n = nOut, nv = 0, nmov = 0;
+            int road = 0, roadMoving = 0, footStopped = 0, pavement = 0, pavementMoving = 0;
             for (int i = 0; i < n; i++) { float x = op[i*3] - bx, z = op[i*3+2]; r[i] = sqrtf(x*x + z*z);
                 v[i] = sqrtf(ov[i*3]*ov[i*3] + ov[i*3+1]*ov[i*3+1] + ov[i*3+2]*ov[i*3+2]);
-                dy[i] = op[i*3+1] - slope * fabsf(op[i*3]); if (fabsf(op[i*3]) < 0.15f) nv++; if (v[i] > 0.1f) nmov++; }
+                const bool moving = v[i] > 0.1f;
+                const bool onPavement = kerbTest && op[i*3] >= kerbX;
+                const float ground = onPavement ? kerbHeight : slope * fabsf(op[i*3]);
+                dy[i] = op[i*3+1] - ground;
+                if (fabsf(op[i*3]) < 0.15f) nv++;
+                if (moving) nmov++;
+                if (kerbTest && fabsf(dy[i]) < 0.025f && fabsf(ov[i*3+1]) < 0.15f) {
+                    if (onPavement) {
+                        pavement++;
+                        pavementMoving += moving;
+                    } else {
+                        road++;
+                        roadMoving += moving;
+                        footStopped += !moving && op[i*3] >= kerbX - 0.25f;
+                    }
+                }
+            }
             auto cmp = [](const void* a, const void* b) { float d = *(float*)a - *(float*)b; return d < 0 ? -1 : d > 0; };
             qsort(r, n, 4, cmp); qsort(v, n, 4, cmp); qsort(dy, n, 4, cmp);
             printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f | moving >0.1 m/s %3.0f%%\n", f / (float)HZ, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2], 100.f * nmov / n);
+            if (kerbTest) {
+                printf("      ground: road %d/%d moving, foot %d stopped, pavement %d/%d moving\n",
+                       roadMoving, road, footStopped, pavementMoving, pavement);
+            }
         }
     }
     return 0;
