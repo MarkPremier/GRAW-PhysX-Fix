@@ -427,6 +427,8 @@ typedef struct Burst28 {
     /* v70: the scene's static boxes, spheres, capsules and convexes (cars, posts, kerb stones) */
     struct LvlShape28* mShp28; int mNShp28; float* mShpV28;   /* world, Z-up; convex points pooled */
     int         mShpAdded28, mShpFail28, mShpCells28, mShpWalls28, mShpCount28[6];
+    /* v71: the triangles the game baked for the AGEIA card (world, no offset) */
+    int         mSoup28, mSoupAll28, mSoupSwap28, mDup28, mSoupBake28;
 } Burst28;
 
 static DummyFluid g_fluids[MAX_FLUIDS];
@@ -3273,8 +3275,26 @@ static const char* LvlHow(int how) {
          : how == 3 ? "fitted to rays" : "?";
 }
 /* The scene whose triangles cover (wx, wy), preferring a fitted offset, then the newest. */
+/* v71: triangles of a scene within r (horizontally, by their bounds) of local (lx, ly). */
+static int LvlNear(const LevelScene28* L, float lx, float ly, float r) {
+    int i0, j0, i1, j1, n = 0;
+    if (!LmGridRange(&L->grid, lx - r, ly - r, lx + r, ly + r, &i0, &j0, &i1, &j1)) return 0;
+    for (int bj = j0; bj <= j1; bj++) for (int bi = i0; bi <= i1; bi++) {
+        const int b = bj * L->grid.w + bi;
+        for (int q = L->grid.start[b]; q < L->grid.start[b + 1]; q++) {
+            const float* a = L->tri + L->grid.idx[q] * 9;
+            const float cx = (a[0] + a[3] + a[6]) / 3.0f - lx, cy = (a[1] + a[4] + a[7]) / 3.0f - ly;
+            if (cx * cx + cy * cy <= r * r) n++;                   /* (a triangle in two buckets counts twice: fine) */
+        }
+    }
+    return n;
+}
+/* The scene to take level triangles from: v71 -- the one with the most triangles within
+ * 8 m of the blast (v69/v70 took the best-fitted / newest scene whose bounds contain the
+ * spot; on 2026-12-04 that picked a scene with 41 triangles there, and the burst fell
+ * back to the coarse ray map); a fitted offset wins only between near-equal counts. */
 static int LvlPick(float wx, float wy, float off[2], int* how) {
-    int best = -1, bestRank = 0;
+    int best = -1, bestRank = 0, bestN = 0;
     for (int si = 0; si < g_sceneCount && si < 32; si++) {
         float o[2]; int h;
         if (!LvlOffset(si, o, &h)) continue;
@@ -3282,11 +3302,49 @@ static int LvlPick(float wx, float wy, float off[2], int* how) {
         const float lx = wx - o[0], ly = wy - o[1];
         if (lx < L->lo[0] + 3.0f || lx > L->hi[0] - 3.0f || ly < L->lo[1] + 3.0f || ly > L->hi[1] - 3.0f) continue;
         const int rank = h == 2 ? 3 : h == 3 ? 2 : 1;
-        if (best < 0 || rank > bestRank || (rank == bestRank && L->harvestAt > g_lvl[best].harvestAt)) {
-            best = si; bestRank = rank; off[0] = o[0]; off[1] = o[1]; *how = h;
-        }
+        const int nn = LvlNear(L, lx, ly, 8.0f);
+        if (nn < 8) continue;                                       /* nothing of this spot in it */
+        const int better = best < 0 || nn > bestN * 1.15f
+            || (nn * 1.15f >= bestN && (rank > bestRank || (rank == bestRank && L->harvestAt > g_lvl[best].harvestAt)));
+        if (better) { best = si; bestRank = rank; bestN = nn; off[0] = o[0]; off[1] = o[1]; *how = h; }
     }
     return best;
+}
+
+/* v71: the game's own PPU bake. graw.exe gives NxCookFluidHardwareTriangles a triangle
+ * soup in WORLD metres, Z-up (2026-12-04 v70b dumps: ~300 triangles a blast -- the road
+ * and kerbs as big strips, cars as their boxes / plates / fins, posts), right before
+ * handing the cooked result to the fluid's scene via its vtable slot 77; that is exactly
+ * what the card's fluid collided with. Hook_CookFluidHw keeps a copy; Hook_Scene77 files
+ * it under that scene; a burst of a fluid in that scene uses it (MeshBegin28). A few
+ * pieces come in a Y-up frame ((x, -z, y): an awning at 3.8 m came as z = 369): those
+ * are turned back when that puts them near the blast. */
+typedef struct { void* scene; float* tri; int n; DWORD at; int id; } Bake28;
+#define BAKE28_MAX 16
+static Bake28   g_bake28[BAKE28_MAX];
+static float*   g_bakePend28 = NULL; static int g_bakePendN28 = 0, g_bakePendId28 = 0;
+static SRWLOCK  g_bakeLock28 = SRWLOCK_INIT;
+static void BakeKeep28(const float* v, int n, int id) {         /* from the cooking hook */
+    float* c = (float*)malloc((size_t)n * 36);
+    if (!c) return;
+    __try { memcpy(c, v, (size_t)n * 36); } __except(EXCEPTION_EXECUTE_HANDLER) { free(c); return; }
+    AcquireSRWLockExclusive(&g_bakeLock28);
+    free(g_bakePend28); g_bakePend28 = c; g_bakePendN28 = n; g_bakePendId28 = id;
+    ReleaseSRWLockExclusive(&g_bakeLock28);
+}
+static void BakeFile28(void* scene) {                            /* from the slot-77 hook */
+    AcquireSRWLockExclusive(&g_bakeLock28);
+    if (g_bakePend28) {
+        int k = -1;
+        for (int i = 0; i < BAKE28_MAX && k < 0; i++) if (g_bake28[i].scene == scene) k = i;
+        for (int i = 0; i < BAKE28_MAX && k < 0; i++) if (!g_bake28[i].tri) k = i;
+        if (k < 0) { k = 0; for (int i = 1; i < BAKE28_MAX; i++) if (g_bake28[i].at < g_bake28[k].at) k = i; }
+        free(g_bake28[k].tri);
+        g_bake28[k].scene = scene; g_bake28[k].tri = g_bakePend28; g_bake28[k].n = g_bakePendN28;
+        g_bake28[k].at = GetTickCount(); g_bake28[k].id = g_bakePendId28;
+        g_bakePend28 = NULL; g_bakePendN28 = 0;
+    }
+    ReleaseSRWLockExclusive(&g_bakeLock28);
 }
 
 typedef struct { float d; int i; } MeshKey28;
@@ -3298,24 +3356,62 @@ static int MeshKeyCmp(const void* a, const void* b) {
 static int MeshBegin28(Burst28* f) {
     if (!g_cfgMesh || !g28Cook) return 0;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
-    float off[2]; int how = 0;
+    float off[2] = { 0.0f, 0.0f }; int how = 0;
     const int si = LvlPick(f->o28x, f->o28y, off, &how);
-    if (si < 0) {
+    const float R = F28_MESH_R;
+    const float zlo = f->rayBot28, zhi = f->mTop28 + 1.0f;
+    float* sel = (float*)malloc(F28_MESH_MAX_TRIS * 36);
+    int n = 0, cut = 0, i0, j0, i1, j1;
+    /* v71: first the triangles the game baked for the card (this fluid's scene) */
+    void* owner = g_pc28.fl ? g_pc28.fl->ownerScene : NULL;
+    AcquireSRWLockShared(&g_bakeLock28);
+    for (int k = 0; k < BAKE28_MAX && sel && owner; k++) {
+        const Bake28* B = &g_bake28[k];
+        if (B->scene != owner || !B->tri) continue;
+        f->mSoupBake28 = B->id; f->mSoupAll28 = B->n;
+        for (int t = 0; t < B->n; t++) {
+            float a[9]; memcpy(a, B->tri + t * 9, 36);
+            float cz = (a[2] + a[5] + a[8]) / 3.0f;
+            if (cz > f->o28z + 100.0f) {                   /* a Y-up piece: (x, -z, y) if that is near the blast */
+                const float sx = (a[0] + a[3] + a[6]) / 3.0f - f->o28x, sy = -(a[2] + a[5] + a[8]) / 3.0f - f->o28y;
+                if (sx * sx + sy * sy > 60.0f * 60.0f) continue;
+                for (int q = 0; q < 3; q++) { const float y = a[q * 3 + 1]; a[q * 3 + 1] = -a[q * 3 + 2]; a[q * 3 + 2] = y; }
+                f->mSoupSwap28++;
+            }
+            float x0 = a[0], x1 = a[0], y0 = a[1], y1 = a[1], z0 = a[2], z1 = a[2];
+            for (int q = 1; q < 3; q++) {
+                if (a[q * 3] < x0) x0 = a[q * 3]; if (a[q * 3] > x1) x1 = a[q * 3];
+                if (a[q * 3 + 1] < y0) y0 = a[q * 3 + 1]; if (a[q * 3 + 1] > y1) y1 = a[q * 3 + 1];
+                if (a[q * 3 + 2] < z0) z0 = a[q * 3 + 2]; if (a[q * 3 + 2] > z1) z1 = a[q * 3 + 2];
+            }
+            if (z1 < zlo || z0 > zhi) continue;
+            const float ddx = f->o28x < x0 ? x0 - f->o28x : f->o28x > x1 ? f->o28x - x1 : 0.0f;
+            const float ddy = f->o28y < y0 ? y0 - f->o28y : f->o28y > y1 ? f->o28y - y1 : 0.0f;
+            if (ddx * ddx + ddy * ddy > R * R) continue;
+            if (n >= F28_MESH_MAX_TRIS) { cut++; continue; }
+            memcpy(sel + n * 9, a, 36); n++;
+        }
+        break;
+    }
+    ReleaseSRWLockShared(&g_bakeLock28);
+    const int nSoup = f->mSoup28 = n;
+    if (si < 0 && !nSoup) {
+        free(sel);
         int any = 0;
         for (int s = 0; s < 32; s++) if (g_lvl[s].tri) any++;
-        ShimLog("  fluid[%d] burst %d: ground = ray map (v68): %s", f->fidx, f->bidx,
+        ShimLog("  fluid[%d] burst %d: ground = ray map (v68): no PPU bake for this fluid's scene, and %s", f->fidx, f->bidx,
                 !any ? "no level triangles read yet (the game builds its chunk scenes at the first blast)"
                 : !g_lvlPn ? "the level triangles' offset isn't pinned yet (fitted to a burst's ground rays once its map is done)"
                 : "no scene with level triangles covers this spot");
         return 0;
     }
-    const LevelScene28* L = &g_lvl[si];
-    const float bx = f->o28x - off[0], by = f->o28y - off[1], R = F28_MESH_R;
-    const float zlo = f->rayBot28, zhi = f->mTop28 + 1.0f;
-    unsigned char* seen = (unsigned char*)calloc(L->nTri, 1);
-    float* sel = (float*)malloc(F28_MESH_MAX_TRIS * 36);
-    int n = 0, cut = 0, i0, j0, i1, j1;
-    if (seen && sel && LmGridRange(&L->grid, bx - R, by - R, bx + R, by + R, &i0, &j0, &i1, &j1))
+    /* then the level triangles (v69) around it -- not the ones the bake already has */
+    LmGrid sg; memset(&sg, 0, sizeof(sg));
+    const int haveSg = nSoup && LmGridBuild(&sg, sel, nSoup, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, 1.0f);
+    const LevelScene28* L = si >= 0 ? &g_lvl[si] : NULL;
+    const float bx = f->o28x - off[0], by = f->o28y - off[1];
+    unsigned char* seen = L ? (unsigned char*)calloc(L->nTri, 1) : NULL;
+    if (L && seen && sel && LmGridRange(&L->grid, bx - R, by - R, bx + R, by + R, &i0, &j0, &i1, &j1))
     for (int bj = j0; bj <= j1; bj++) for (int bi = i0; bi <= i1; bi++) {
         const int b = bj * L->grid.w + bi;
         for (int q = L->grid.start[b]; q < L->grid.start[b + 1]; q++) {
@@ -3335,10 +3431,25 @@ static int MeshBegin28(Burst28* f) {
             if (n >= F28_MESH_MAX_TRIS) { cut++; continue; }
             float* o = sel + n * 9;
             for (int k = 0; k < 3; k++) { o[k * 3] = a[k * 3] + off[0]; o[k * 3 + 1] = a[k * 3 + 1] + off[1]; o[k * 3 + 2] = a[k * 3 + 2]; }
+            if (haveSg) {                                  /* the same surface is in the bake: drop it */
+                float nn[3], c[3], tt;
+                LmNormal(o, nn);
+                for (int k = 0; k < 3; k++) c[k] = (o[k] + o[3 + k] + o[6 + k]) / 3.0f;
+                int all = 1;                               /* centre and corners (5% in) all on the bake */
+                for (int pt = 0; pt < 4 && all; pt++) {
+                    float p[3];
+                    for (int k = 0; k < 3; k++) p[k] = pt == 3 ? c[k] : o[pt * 3 + k] + (c[k] - o[pt * 3 + k]) * 0.05f;
+                    const float p0[3] = { p[0] + nn[0] * 0.05f, p[1] + nn[1] * 0.05f, p[2] + nn[2] * 0.05f };
+                    const float p1[3] = { p[0] - nn[0] * 0.05f, p[1] - nn[1] * 0.05f, p[2] - nn[2] * 0.05f };
+                    all = LmRaySeg(&sg, sel, p0, p1, 0.0f, &tt) >= 0;
+                }
+                if (all) { f->mDup28++; continue; }
+            }
             n++;
         }
     }
     free(seen);
+    LmGridFree(&sg);
     MeshKey28* ks = NULL;
     if (!n || !LmMerge(sel, n, &f->mMerged28)
         || !LmGridBuild(&f->mGrid28, sel, n, f->o28x - R - 3.0f, f->o28y - R - 3.0f, f->o28x + R + 3.0f, f->o28y + R + 3.0f, F28_MB_CELL)
@@ -3367,7 +3478,7 @@ static int MeshBegin28(Burst28* f) {
     for (int i = 0; i < np; i++) { f->mOrd28[i] = ks[i].i; f->mPolyD28[i] = ks[i].d; }
     free(ks);
     /* v70: the scene's static boxes / spheres / capsules / convexes within reach, to world */
-    if (L->nShp && (f->mShp28 = (LvlShape28*)malloc(L->nShp * sizeof(LvlShape28)))) {
+    if (L && L->nShp && (f->mShp28 = (LvlShape28*)malloc(L->nShp * sizeof(LvlShape28)))) {
         int nv = 0;
         for (int i = 0; i < L->nShp; i++) if (L->shp[i].kind == 5) nv += L->shp[i].nv;
         if (nv) f->mShpV28 = (float*)malloc((size_t)nv * 12);
@@ -3399,9 +3510,13 @@ static int MeshBegin28(Burst28* f) {
     f->meshScene28 = si; f->meshHow28 = how; f->meshOff28[0] = off[0]; f->meshOff28[1] = off[1];
     QueryPerformanceCounter(&t1);
     f->mMeshSetupMs28 = (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
-    ShimLog("  fluid[%d] burst %d: ground = the game's level triangles: scene[%d] at offset (%.3f, %.3f) (%s); "
-            "%d triangles within %.0f m%s -> %d convex prisms to cook; + %d static shapes (%d box, %d sphere, %d capsule, %d convex) (%.1f ms)",
-            f->fidx, f->bidx, si, off[0], off[1], LvlHow(how), n, R, cut ? " (more cut)" : "", np,
+    char lvl[160];
+    if (si >= 0) sprintf(lvl, "level triangles of scene[%d] at offset (%.3f, %.3f) (%s)", si, off[0], off[1], LvlHow(how));
+    else strcpy(lvl, "no level triangles (offset not pinned yet / no scene here)");
+    ShimLog("  fluid[%d] burst %d: ground = the card's own triangles: %d of the game's PPU bake %d (of %d; %d turned from Y-up) + %s, "
+            "%d more (%d already in the bake); %d triangles within %.0f m%s -> %d convex prisms to cook; + %d static shapes (%d box, %d sphere, %d capsule, %d convex) (%.1f ms)",
+            f->fidx, f->bidx, nSoup, f->mSoupBake28, f->mSoupAll28, f->mSoupSwap28, lvl, n - nSoup, f->mDup28,
+            n, R, cut ? " (more cut)" : "", np,
             f->mNShp28, f->mShpCount28[2], f->mShpCount28[1], f->mShpCount28[3], f->mShpCount28[5], f->mMeshSetupMs28);
     return 1;
 }
@@ -5041,6 +5156,7 @@ static unsigned char __cdecl Hook_CookFluidHw(float ppm, float krm, float mlm, u
     unsigned char r = 0;
     __try { r = g_origCookFluidHw ? g_origCookFluidHw(ppm, krm, mlm, psm, v, nTri, stream) : 0; }
     __except(EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+    if (ok && nTri && nTri < 200000) BakeKeep28(v, (int)nTri, (int)k);      /* v71: the debris uses it */
     ShimLog("PPU bake %ld: NxCookFluidHardwareTriangles(restPPM %.1f, kernelRadius x%.2f, motionLimit x%.2f, packets x%u, %u triangles) -> %d; "
             "bounds (%.2f, %.2f, %.2f)-(%.2f, %.2f, %.2f)%s", k, ppm, krm, mlm, psm, nTri, r,
             lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], k <= 24 ? " -- saved as PhysXBake-N.bin" : "");
@@ -5049,6 +5165,7 @@ static unsigned char __cdecl Hook_CookFluidHw(float ppm, float krm, float mlm, u
 static unsigned char __fastcall Hook_Scene77(void* scene, void* edx, void* stream) {
     unsigned char r = 0;
     __try { r = g_origScene77 ? g_origScene77(scene, edx, stream) : 0; } __except(EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+    BakeFile28(scene);                                                 /* v71 */
     static LONG n = 0;
     if (InterlockedIncrement(&n) <= 200)
         ShimLog("PPU bake: scene %p vtable slot 77 (the baked triangles for its fluid) -> %d", scene, r);
@@ -5372,8 +5489,9 @@ static const char* k_iniTemplate =
     "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
     "; impact point the way the game's effect files describe it (flecks don't push each other)\n"
     "Style=ball\n"
-    "; 1 = debris lands on the game's own level triangles (roads, kerbs, steps, walls), like\n"
-    ";     the card (v69); 0 = the v68 ground built from engine rays\n"
+    "; 1 = debris collides with the triangles the game bakes for the AGEIA card (roads,\n"
+    ";     kerbs, cars, posts; v71), the level triangles around them (v69) and the static\n"
+    ";     boxes and capsules (v70), like the card; 0 = the v68 ground built from engine rays\n"
     "LevelMesh=1\n"
     "\n"
     "[Diagnostics]\n"
@@ -5444,7 +5562,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v70b for GRAW (logs the PPU fluid bake; debris lands on the game's own level triangles, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v71 for GRAW (debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

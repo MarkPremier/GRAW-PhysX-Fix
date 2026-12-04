@@ -454,12 +454,51 @@ The plan approved by the owner has four steps:
     and the 6 m radius. If it is there, use exactly these triangles (and the fluid
     scene's mirrored convexes) as the debris collision.
 
+### v70b result and v71 (2026-12-04, recording `PhysXRecord-20261204-110422`)
+
+- **The game still bakes under the software core.** Every new debris fluid calls
+  `NxCookFluidHardwareTriangles` once, right after `createFluid` and before
+  `createEmitter`, then hands the stream to slot 77 of the same scene (which returns 0 on
+  the software core).
+  - About 300 triangles a blast, in world metres, Z-up, no offset, wound outward.
+  - The soup holds the road and kerbs as big strips (e.g. 10 × 2 m), cars (a burnt car
+    as a full box, another as plates and fins) and a lamp post.
+  - A few pieces come in a Y-up frame: world = (x, −z, y), e.g. an awning at 3.8 m
+    stored with z ≈ 369.
+- **No new bake** for a second emitter on a reused fluid, nor for a second fluid in an
+  already-baked scene (11:05:29: 30 m from that scene's bake). On the card those
+  blasts kept the first blast's mesh.
+- **The v70 pass-through** (11:05:38): `LvlPick` took the newest, best-fitted scene
+  whose bounds held the spot, but that scene had only 41 triangles there. The burst fell
+  back to the coarse ray map.
+- **v71** (`Bake28`, `BakeKeep28` from the cooking hook, `BakeFile28` from the slot-77
+  hook, used in `MeshBegin28`):
+  1. A burst first takes its fluid scene's soup: the Y-up pieces turned when that puts
+     them within 60 m of the blast, then the same z-range and `F28_MESH_R` filters as
+     level triangles.
+  2. Then the level triangles of the picked scene, dropping any whose centre and
+     corners all lie on the soup (±5 cm along its normal), counted as "already in the
+     bake".
+  3. Then the v70 static shapes.
+  - Everything goes through the same merge, prism and cell path as v69.
+  - With no soup and no scene, it falls back to the ray map as before.
+  - `LvlPick` now counts triangles within 8 m of the blast (`LvlNear`, at least 8) and
+    takes the scene with the most. A fitted offset or newer harvest wins only within
+    15%.
+  - Log line: "ground = the card's own triangles: N of the game's PPU bake K (of M;
+    S turned from Y-up) + level triangles ..., X more (D already in the bake) ...".
+
 ### Next
 
-- The owner tests v70 near cars and posts. Check in the log that the shapes are added,
-  that none fail, and how many cells and walls they cover.
+- The owner tests v71 near cars and posts and on road. In the log, check:
+  - each burst has a non-zero soup count, including the session's first blast;
+  - how many level triangles were dropped as duplicates;
+  - prism counts and setup ms;
+  - whether anything still passes through.
 - Anything the debris still passes through is either not in the game's PhysX at all
   (check with `census.py` and the triangles) or a convex judged by its bounds.
+- Not applied: the card's speed cap. It was motionLimit 3.6 × (1/50 m) × 60 steps/s
+  ≈ 4.3 m/s; the owner keeps the 6 m/s throw (ThrowScale 1).
 - Possible follow-ups:
   - cache cooked prisms across bursts (they are SDK-level);
   - cook on a worker thread (cooking isn't SDK-level; lock it against the game
@@ -474,7 +513,7 @@ The plan approved by the owner has four steps:
 | 2.8.3 loading | `Init28`, `Scene28Desc`, `Mem28Stream`, `g28Cook`, `DrainMeshes28` |
 | Burst start, staged across frames | `Start28Setup` → `Start28Walls` / `Start28Replay` → `Start28Cells` → `Start28Spawn`; `Create28` |
 | Ground map | `MapCellOne28` (columns, split cells), `ConvexSlope28`, `SlopeCorner28`, `SnapLevel28`, `AddBox28`, `AddConvex28`, `MapWallDir28`, `MapStep28` (per frame), `RecheckStep28`, `CacheStore28` / `CacheFind28` / `CacheReplay*` |
-| Level triangles (v69) and static shapes (v70) | `LvlHarvest`, `LvlOffset`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshOnShape28` / `LvlShapeHas`, `MeshShapes28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
+| Level triangles (v69), static shapes (v70), the game's PPU bake (v71) | `Hook_CookFluidHw` / `Hook_Scene77` → `BakeKeep28` / `BakeFile28` (`g_bake28`), `LvlHarvest`, `LvlOffset`, `LvlNear`, `LvlPick`, `MeshBegin28`, `MeshCellCovered28`, `MeshCoversWall28`, `MeshOnShape28` / `LvlShapeHas`, `MeshShapes28`, `MeshPrism28` / `AddPrism28`, `MeshStep28`, `MeshAfterMap28`; pure geometry in `LevelMesh.h` (`LmPhase`, `LmGrid*`, `LmRaySeg`, `LmMerge`, `LmRegister`) |
 | Chunks | `ChunkCapture233` (per game scene after its fetch), `ChunkSnapshot28`, `ChunkSync28`, `ChunkTwin28`, `ChunkConvex28`, offset sets (`OffSet28`, `SceneOffset`, `ChunkSeed`, `ChunkCalibrate`) |
 | Per frame | `TickBurst28`, `Tick28`, `Collect28*`, `Kick28All`, `TickFluid`, `TickFluidsForScene` |
 | Hooks | `Hook_CreateFluid`, `Hook_CreateEmitter`, `Hook_SetParticlesWriteData`, `Hook_ReleaseEmitter`, `Hook_ReleaseFluid`; the version banner is near `ShimLog("=== PhysX Shim v..` |
