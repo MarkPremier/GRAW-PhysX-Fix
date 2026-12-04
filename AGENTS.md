@@ -28,14 +28,19 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 The owner asked: fill the holes with the level triangles, but with no seams that catch
 the particles like last time ("invisible seams").
 
-- **Installed:** v86 as `PhysXLoader.real.dll`, rollback `PhysXLoader.dll.v85`. Not yet
-  tested in game. The game folder's ini has no `CardFill` key, so it is on (default 1).
+- **Installed:** v86b as `PhysXLoader.real.dll`, rollbacks `PhysXLoader.dll.v86` and
+  `PhysXLoader.dll.v85`. Not yet tested in game. The game folder's ini has no `CardFill` key, so it is on (default 1).
 - **Why the holes:** `PhysXBake-2/3.bin` (Guardrail 9, the 15:09 session) have almost no
   ground: only 14 and 30 of 445 downward rays within 14 m meet the bake. Most of their
   triangles are vertical faces (guardrail, kerb). The road the flecks land on is only in
   the level triangles. Bake 2 also has 80 triangles of a box-like object stored as
-  `(x, z, y)`; the shim's Y-up turn only handles `(x, -z, y)`, so they are dropped. That is
-  an object about 3 m from the blast, not the road. Not handled yet.
+  `(x, z, y)` (world x, height, world y); v86 only turned `(x, -z, y)` pieces, so they were
+  dropped. That is an object about 3 m from the blast (x 165.3-167.0, y -380.9 to -378.7,
+  1.6 m high), not the road. **v86b** (`MeshBegin28`) turns these too: y and z swapped,
+  which is a mirror, so corners 1 and 2 are swapped as well to keep the faces outward
+  (offline 74 of 80 faces point out from the box centre, 6 of 80 without the corner swap).
+  A piece is taken as `(x, h, -y)` if that puts it within 60 m of the blast, else as
+  `(x, h, y)` if that does, else dropped. Both count in the log's "turned from Y-up".
 - **Registration (the hard part):**
   - The old fit needs the ray map's ground rays, which card mode no longer casts.
   - The chunk set's seed is the blast that made the set, and the level triangles' offset

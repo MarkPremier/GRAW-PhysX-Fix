@@ -3995,10 +3995,17 @@ static int MeshBegin28(Burst28* f) {
         for (int t = 0; t < B->n; t++) {
             float a[9]; memcpy(a, B->tri + t * 9, 36);
             float cz = (a[2] + a[5] + a[8]) / 3.0f;
-            if (cz > f->o28z + 100.0f) {                   /* a Y-up piece: (x, -z, y) if that is near the blast */
-                const float sx = (a[0] + a[3] + a[6]) / 3.0f - f->o28x, sy = -(a[2] + a[5] + a[8]) / 3.0f - f->o28y;
-                if (sx * sx + sy * sy > 60.0f * 60.0f) continue;
-                for (int q = 0; q < 3; q++) { const float y = a[q * 3 + 1]; a[q * 3 + 1] = -a[q * 3 + 2]; a[q * 3 + 2] = y; }
+            if (fabsf(cz - f->o28z) > 100.0f) {            /* a Y-up piece, stored (x, h, -y) or (x, h, y) */
+                const float sx = (a[0] + a[3] + a[6]) / 3.0f - f->o28x;
+                const float sy1 = -cz - f->o28y, sy2 = cz - f->o28y;
+                if (sx * sx + sy1 * sy1 <= 60.0f * 60.0f) {     /* (x, h, -y): turned to (x, -z, y), a rotation */
+                    for (int q = 0; q < 3; q++) { const float y = a[q * 3 + 1]; a[q * 3 + 1] = -a[q * 3 + 2]; a[q * 3 + 2] = y; }
+                } else if (sx * sx + sy2 * sy2 <= 60.0f * 60.0f) {   /* v86b: (x, h, y) (bake 2, a box 3 m from the
+                                                                  * Guardrail 9 blast): y and z swapped, a mirror,
+                                                                  * so two corners swap to keep the faces outward */
+                    for (int q = 0; q < 3; q++) { const float y = a[q * 3 + 1]; a[q * 3 + 1] = a[q * 3 + 2]; a[q * 3 + 2] = y; }
+                    for (int k = 0; k < 3; k++) { const float t = a[3 + k]; a[3 + k] = a[6 + k]; a[6 + k] = t; }
+                } else continue;
                 f->mSoupSwap28++;
             }
             float x0 = a[0], x1 = a[0], y0 = a[1], y1 = a[1], z0 = a[2], z1 = a[2];
@@ -6302,7 +6309,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v86 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v86b for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
