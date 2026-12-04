@@ -152,6 +152,16 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89o: ClutterRange at the xml float reader (Claude, 2026-12-05)
+
+v89n's hook on 0x547340 never ran (owner's test: no `mass unit type` lines). The `in` id
+global 0xB74B34 is also read by the type loader around 0x54A990 (in/out to type+8/+0xC,
+third float +0x10, squares to +0x14/+0x18/+0x1C, method to +0x24; reached only through a
+vtable) and by 0x5508C0. All three read through VA 0x40CDA0 (`__thiscall` node, args
+`float* dest, int id`, `ret 8`, prologue `8B 81 98 00 00 00`). v89o hooks that reader and only
+for ids in/out (0xB74B34 / 0xB74B08) with a return address inside one of the three parsers logs
+`mass unit spawn in/out = X m (parser N)` and applies ClutterRange. Untested.
+
 ## v89n: mass units' spawn distances; [Effects] ClutterRange (Claude, 2026-12-05)
 
 Owner: the popping rubble is ordinary level rubble, there before any blast, not PhysX; grass
