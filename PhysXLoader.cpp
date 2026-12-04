@@ -221,15 +221,13 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 #define F28_SIM_METHOD       2       /* 1 = SPH, 2 = no interaction (the game asks for 2; v67) */
 #define F28_SETTLE_KICK      2.0f    /* v72: a stopped fleck whose sim twin is this fast and still
                                       * within 30 cm (a chunk hit it) moves again               */
-/* Ground snap: the 2.8 fluid only knows one flat ground plane, but GRAW's
- * ground isn't flat (road vs pavement, kerbs, dips). Landed particles are
- * drawn at the REAL ground under them, found by an engine raycast (cached
- * per particle, budgeted per frame). Physics is unchanged; render only. */
-#define F28_GROUND_SNAP      0   /* v48h OFF: the plane is at street level now (would re-draw debris on balconies) */
-#define F28_SNAP_HEIGHT      0.12f   /* "landed" = within this of the plane        */
-#define F28_SNAP_MAX         0.75f   /* only correct differences up to this (m)    */
-#define F28_SNAP_REQUERY     0.30f   /* re-raycast after moving this far (m)        */
-#define F28_SNAP_BUDGET      64      /* ground raycasts per fluid per frame         */
+/* v78: a fleck resting on the safety plane can be a few centimetres below the
+ * street. A short upward allowance restores its visibility without picking
+ * up the roofs or balconies that the old full-height snap could hit. */
+#define F28_SNAP_HEIGHT      0.015f  /* only flecks at the safety plane */
+#define F28_SNAP_MAX         0.045f  /* highest ground to accept above the plane */
+#define F28_SNAP_REQUERY     0.10f
+#define F28_SNAP_BUDGET      32      /* raycasts per burst per render tick */
 /* v48e: the burst is simulated as a ~0.7 m ball (SPH needs rest spacing) pushed off
  * any wall, but it should LOOK like it comes out of the impact point. For the first
  * F28_SRC_RAMP s each particle is drawn between the exact impact point and its real
@@ -237,7 +235,7 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 #define F28_SRC_RAMP         0.15f
 #define F28_RADIAL           0.7f    /* share of each launch direction taken from its spot in the
                                         ball (outward from the centre); the rest stays random */
-#define F28_SNAP_LIFT        0.02f   /* draw this far above the real surface        */
+#define F28_SNAP_LIFT        0.01f   /* draw this far above the real surface        */
 
 /* ── vtable hook function-pointer types ──────────────────────────── */
 
@@ -467,6 +465,7 @@ static DummyFluid g_fluids[MAX_FLUIDS];
 static int ChunkHit28(float wx, float wy, float wz, float* bottomZ);   /* v51 */
 static int  MeshBegin28(Burst28* f);                                   /* v69 */
 static int  MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz);
+static int  MeshHasSurface28(Burst28* f, float wx, float wy, float z);
 static int  MeshCoversWall28(Burst28* f, float px, float py, float z, float ux, float uy);
 static void MeshStep28(Burst28* f, double budgetMs, float maxDist);
 static void MeshAfterMap28(Burst28* f);
@@ -1677,7 +1676,7 @@ static int MapCell28(Burst28* f, float dx, float dy, float cell, int idx) {
 static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int allowSplit) {
     const float wx = f->o28x + dx, wy = f->o28y + dy;
     float p1[3], n1[3];
-    int rays = 1;
+    int rays = 1, meshSurface = 0;
     g_cell28 = idx;
     if (!GrawRaySeg(wx, wy, f->mTop28, wx, wy, f->rayBot28, p1, n1)) {
         if (MeshCellCovered28(f, dx, dy, idx, 0, 0.0f)) return rays;     /* v69: the triangles have ground here */
@@ -1711,11 +1710,12 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
                 if (GrawRaySeg(wx, wy, cb - 0.05f, wx, wy, f->rayBot28, p2, n2)) { memcpy(p1, p2, 12); memcpy(n1, n2, 12); }
             }
         }
-        if (MeshCellCovered28(f, dx, dy, idx, 1, p1[2])) return rays;    /* v69: the hit is on the triangles: no box */
-        f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2];
-        /* v48i: an object (car, crate...) near the blast: four half-size cells instead */
+        meshSurface = MeshCellCovered28(f, dx, dy, idx, 1, p1[2]);
         const float rise = p1[2] - f->mFloor28;
-        if (allowSplit && rise > F28_OBJ_MIN && rise < F28_OBJ_MAX && dx * dx + dy * dy < F28_OBJ_R * F28_OBJ_R) {
+        if (meshSurface && rise <= F28_OVERHANG_CHECK) return rays;
+        if (!meshSurface) { f->cellHas28[idx] = 1; f->cellTop28[idx] = p1[2]; }
+        /* v48i: an object (car, crate...) near the blast: four half-size cells instead */
+        if (!meshSurface && allowSplit && rise > F28_OBJ_MIN && rise < F28_OBJ_MAX && dx * dx + dy * dy < F28_OBJ_R * F28_OBJ_R) {
             const BYTE has = f->cellHas28[idx]; const float topSave = f->cellTop28[idx];
             const float q = cell * 0.25f;
             for (int k = 0; k < 4; k++)
@@ -1755,6 +1755,12 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             }
         }
         if (!haveUnder || !haveNext || under - nextZ < F28_OVERHANG_GAP) break;    /* solid down to it */
+        if (meshSurface) {   /* the upper surface is covered, but the street below may not be */
+            gz = nextZ; memcpy(gn, nn, sizeof(gn));
+            meshSurface = MeshHasSurface28(f, wx, wy, gz);
+            continue;
+        }
+        g_cell28 = idx;
         if (under > top - 0.05f) under = top - 0.05f;
         float rot[9], u[3], drop, hw;
         if (SlopeFrame28(gn, cell, rot, u, &drop, &hw)) {
@@ -1775,10 +1781,13 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
             g_kind28 = 2; AddBox28(f, c, h, NULL);
         }
         f->mOver28++;
-        gz = nextZ; gn[0] = nn[0]; gn[1] = nn[1]; gn[2] = nn[2];
+        gz = nextZ; memcpy(gn, nn, sizeof(gn));
+        meshSurface = MeshHasSurface28(f, wx, wy, gz);
     }
     if (dx == 0.0f && dy == 0.0f) f->mSurf28 = gz <= f->mBlastZ28 + 0.55f ? gz : f->mFloor28;
+    if (meshSurface) { g_cell28 = -1; return rays; }
 
+    g_cell28 = idx;
     float colTop = gz;
     {
         float rot[9], u[3], drop, hw;
@@ -1803,7 +1812,7 @@ static int MapCellOne28(Burst28* f, float dx, float dy, float cell, int idx, int
     if (colTop == gz) colTop = SnapLevel28(f, colTop);   /* v67: a flat top (not under a slope piece) */
     float topL = colTop - f->o28z;
     g_raised28 = colTop > f->mFloor28 + F28_OBJ_MIN;       /* v48i: kinematic (slides) */
-    if (topL > 0.03f) {
+    if (topL > 0.5f * F28_PLANE_BELOW) {  /* includes a flat floor 3 cm above the safety plane */
         float c[3] = { dx, (topL - 0.5f) * 0.5f, dy };
         float h[3] = { cell * 0.5f, (topL + 0.5f) * 0.5f, cell * 0.5f };
         g_kind28 = 0; AddBox28(f, c, h, NULL);
@@ -1827,6 +1836,15 @@ static unsigned NearBands28(const Burst28* f) {
  * Directions k % 4 == 0 at the near-blast heights are mapped up front (they
  * give the spawn push and burst aim). Returns rays used. */
 static int IsSyncWall28(int k) { return (k & 3) == 0; }
+/* Confirm the same face near a fallback box's proposed edge. A single ray can hit
+ * the end of a post or overhang and does not establish a solid wall beyond it. */
+static bool WallFace28(float x, float y, float z, float nx, float ny) {
+    float p[3], n[3];
+    return GrawRaySeg(x + nx * 0.20f, y + ny * 0.20f, z,
+                      x - nx * 0.20f, y - ny * 0.20f, z, p, n)
+        && n[0] * nx + n[1] * ny > 0.85f
+        && fabsf((p[0] - x) * nx + (p[1] - y) * ny) < 0.08f;
+}
 static int MapWallDir28(Burst28* f, int k, unsigned mask) {
     g_cell28 = -(100 + k);
     float a = k * (6.2831853f / F28_WALL_DIRS);
@@ -1874,11 +1892,21 @@ static int MapWallDir28(Burst28* f, int k, unsigned mask) {
             f->mMeshWallMiss28++;
         }
         float zlo = P[b0][2] - 0.5f, zhi = P[b1][2] + 0.5f;
-        float wd = d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f; if (wd < 0.2f) wd = 0.2f;
+        const float wd = fmaxf(0.2f, d * (3.14159265f / F28_WALL_DIRS) * 1.15f + 0.05f);
+        const float bandZ = P[b0][2], nearFloor = f->mFloor28 + 0.07f;
+        const float sideNeg = WallFace28(px + ny * wd, py - nx * wd, bandZ, nx, ny) ? wd : 0.08f;
+        const float sidePos = WallFace28(px - ny * wd, py + nx * wd, bandZ, nx, ny) ? wd : 0.08f;
+        rays += 2;
+        if (zlo < nearFloor) {
+            rays++;
+            if (!WallFace28(px, py, nearFloor, nx, ny)) zlo = bandZ - 0.10f;
+        }
+        const float mid = (sidePos - sideNeg) * 0.5f;
         /* box axes in the local Y-up frame: a0 = wall normal, a1 = up, a2 = along the wall */
         float rot[9] = { nx, 0, -ny,   0, 1, 0,   ny, 0, nx };
-        float c[3] = { px - nx * 0.15f - ox, (zlo + zhi) * 0.5f - f->o28z, py - ny * 0.15f - oy };
-        float h[3] = { 0.15f, (zhi - zlo) * 0.5f, wd };
+        float c[3] = { px - nx * 0.15f - ny * mid - ox, (zlo + zhi) * 0.5f - f->o28z,
+                       py - ny * 0.15f + nx * mid - oy };
+        float h[3] = { 0.15f, (zhi - zlo) * 0.5f, (sideNeg + sidePos) * 0.5f };
         g_kind28 = 3; AddBox28(f, c, h, rot);
         f->mWalls28++;
         b0 = b1 + 1;
@@ -2773,13 +2801,17 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
         if (dx * dx + dy * dy < F28_SNAP_REQUERY * F28_SNAP_REQUERY)
             return f->gok28[id] == 1 ? f->gz28[id] : f->o28z;
     }
-    if (*budget <= 0) return f->gok28[id] == 1 ? f->gz28[id] : f->o28z;   /* stale, but stable */
+    if (*budget <= 0) return f->o28z;
     (*budget)--;
-    float hz;
+    float p[3], n[3];
     q[0] = wx; q[1] = wy;
-    if (GrawFindGround(wx, wy, f->mTop28, f->o28z - 0.05f, &hz)) {
-        f->gz28[id] = hz; f->gok28[id] = 1;
-        return hz;
+    const unsigned __int64 savedMask = g_slotMask;
+    g_slotMask = F28_GROUND_SLOT;
+    const int hit = GrawRaySeg(wx, wy, f->o28z + F28_SNAP_MAX, wx, wy, f->o28z, p, n);
+    g_slotMask = savedMask;
+    if (hit && n[2] > 0.5f) {
+        f->gz28[id] = p[2]; f->gok28[id] = 1;
+        return p[2];
     }
     f->gok28[id] = 2;              /* nothing within range: leave it on the plane */
     return f->o28z;
@@ -3599,6 +3631,12 @@ static int MeshOnShape28(const Burst28* f, float x, float y, float z) {
     for (int i = 0; i < f->mNShp28; i++) if (LvlShapeHas(&f->mShp28[i], p, F28_SHAPE_TOL)) return 1;
     return 0;
 }
+static int MeshHasSurface28(Burst28* f, float wx, float wy, float z) {
+    if (!f->mesh28) return 0;
+    const float p0[3] = { wx, wy, z + F28_MESH_TOL }, p1[3] = { wx, wy, z - F28_MESH_TOL };
+    float t;
+    return LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) >= 0 || MeshOnShape28(f, wx, wy, z);
+}
 static int MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz) {
     if (!f->mesh28) return 0;
     float mz;
@@ -4380,17 +4418,6 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             float wx = lp[0] + f->o28x;                 /* local Y-up -> world Z-up */
             float wy = lp[2] + f->o28y;
             float wz = lp[1] + f->o28z;
-#if F28_GROUND_SNAP
-            if (lp[1] < F28_SNAP_HEIGHT) {              /* landed on the plane: draw it */
-                float gz = Ground28(f, id, wx, wy, &snapBudget);   /* on the REAL ground */
-                float corr = (gz + F28_SNAP_LIFT + lp[1]) - wz;
-                wz += corr;
-                if (f->frames28 <= 120) {
-                    f->snapN28++; f->snapSum28 += fabsf(corr);
-                    if (fabsf(corr) > f->snapMax28) f->snapMax28 = fabsf(corr);
-                }
-            }
-#endif
             if (ramp < 1.0f) {                          /* drawn out of the impact point */
                 wx = f->srcX28 + (wx - f->srcX28) * ramp;
                 wy = f->srcY28 + (wy - f->srcY28) * ramp;
@@ -4416,6 +4443,17 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                         if (slow) f->settleSlow28++; else f->settleCreep28++;
                     } else if (f->slowT28[id] >= 0.25f) { f->slowT28[id] = 1e-6f; f->vRef28[id] = sp; }   /* next window */
                 } else f->slowT28[id] = 0.0f;
+            }
+            if (fabsf(wz - f->o28z) < F28_SNAP_HEIGHT && (still || fabsf(lv[1]) < 0.15f)) {
+                const float ground = Ground28(f, id, wx, wy, &snapBudget);
+                if (ground > wz && ground > f->o28z) {
+                    const float lift = ground + F28_SNAP_LIFT - wz;
+                    wz += lift;
+                    if (f->frames28 <= 120) {
+                        f->snapN28++; f->snapSum28 += lift;
+                        if (lift > f->snapMax28) f->snapMax28 = lift;
+                    }
+                }
             }
             ((float*)dst)[0] = wx;
             ((float*)dst)[1] = wy;
@@ -5684,7 +5722,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v77 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v78 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, fallback wall extents checked by rays and safety-plane flecks drawn above nearby ground, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
