@@ -152,121 +152,25 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
-## v89p: ClutterRange in the spawner itself (Claude, 2026-12-05)
+## Rubble pop-in: investigated, dropped (v89l-v89p reverted) (Claude, 2026-12-05)
 
-v89o logged no in/out reads at all: the mass spawn XML is never parsed in the owner's game
-(baked data). The runtime type object (layout from the 0x54A990 parser) has in/out/inner at
-+8/+0xC/+0x10 (cm) and their squares at +0x14/+0x18/+0x1C. VA 0x54FA80 (`__thiscall` on the
-type, 1 arg, `ret 4`, prologue `83 EC 10 53 55`, called from 0x55236B) spawns buckets with
-distance^2 in [inner^2, in^2); 0x54FB90 despawns units past out^2 (distance from 0x53D110).
-v89p hooks 0x54FA80: logs each type once (`mass unit type ...: spawn in, out, inner`) and
-raises in/out (and squares) to ClutterRange when +0x14 == +8 squared. The xml reader hook is
-gone. Untested.
+Owner: ordinary level rubble (there before any blast, not PhysX) and grass pop in close to
+the player. Out of the shim's scope; owner agreed to leave it after these all failed in game
+(the code was reverted, these notes are what is left):
 
-## v89o: ClutterRange at the xml float reader (Claude, 2026-12-05)
-
-v89n's hook on 0x547340 never ran (owner's test: no `mass unit type` lines). The `in` id
-global 0xB74B34 is also read by the type loader around 0x54A990 (in/out to type+8/+0xC,
-third float +0x10, squares to +0x14/+0x18/+0x1C, method to +0x24; reached only through a
-vtable) and by 0x5508C0. All three read through VA 0x40CDA0 (`__thiscall` node, args
-`float* dest, int id`, `ret 8`, prologue `8B 81 98 00 00 00`). v89o hooks that reader and only
-for ids in/out (0xB74B34 / 0xB74B08) with a return address inside one of the three parsers logs
-`mass unit spawn in/out = X m (parser N)` and applies ClutterRange. Untested.
-
-## v89n: mass units' spawn distances; [Effects] ClutterRange (Claude, 2026-12-05)
-
-Owner: the popping rubble is ordinary level rubble, there before any blast, not PhysX; grass
-did not change with any bundle edit (all three `rubble_range.py` edits were reverted, the
-bundles are stock again). Engine (debug type info in quick.bundle names it): MassUnitManager /
-SimplePooledUnitTypes spawn mass units near the viewer; Drawers (MassUnit_ModelDrawer:
-start_draw, full_draw, max_distance, fade_in_at) could draw them farther, but no data file
-configures one.
-
-- VA 0x547340 (`__thiscall`, args type key (idstring), xml node; `ret 8`; prologue
-  `83 EC 18 53 55`; called from 0x5509BE) reads `<spawn in out>` into the {in, out} float
-  record (cm) that VA 0x544590 (`__thiscall`, arg `&key`, std::map find-or-insert) returns.
-  0x54EE00 gives each unit in^2 / out^2 (0x4E3F00 slots 8, 9).
-- v89n hooks 0x547340: logs every type's in/out (first 400) and with `[Effects] ClutterRange=N`
-  raises any in below N m to N m (out to at least N+1 m). Installed ini: 50. Untested; the log
-  will also say whether these values are what the rubble uses at all.
-
-## Rubble pop-in: a data edit, not the shim (Claude, 2026-12-04)
-
-The v89m log answered it: the camera's far plane is 6000 m (never hides anything), and the
-three SimpleUnit ModelGroups (78/54/70 chunks, reused by every blast) are the flying chunks,
-drawn for ~7 s after a blast and then not at all. The static rubble the owner saw popping in
-is level-placed mass units: `physx_$name` (bricks, half_brick, pipe, stone, stone2,
-concrete_tiny_01, concrete_small_02; type brush) and `b_debris_$name` in data/units. They
-`xi:include` `/data/units/mass.xml#xpointer(/mass/mass_object_brush_small/*)` = `<spawn
-in="1700" out="1800" method="pool"/>` (17 m). The grenade's own debris units
-(`\props\debris\$name_debris.xml`) use `mass_object_small` (80 m).
-
-`tools/rubble_range.py large|small|status` rewrites those six include sites (patch.bundle and
-quick.bundle, plain and compiled XML) in place to `mass_object_brush_large` (49/50 m, pool)
-or back. Grass, flyers and litter keep brush_small. Applied to the owner's install on
-2026-12-04 (game closed); untested in game yet. The DebrisRange hook (v89l/m) does nothing
-useful for this and can be dropped.
-
-Then (owner asked) `rubble_range.py clutter 4900 5000` set `mass_object_brush_small` itself
-(grass, flyers, litter: 4 copies, plain + compiled, both bundles) to 49/50 m too; `clutter
-1700 1800` restores the game's own. `mass_object_brush_medium` (34/35 m) is unchanged.
-
-Owner: no change in game. Reason: data/units was compiled with the `xi:include`s already
-resolved, so each compiled units file (binary XML: `XML`, version byte, string count, strings,
-then nodes) has its own `spawn` / `in` / `1700` / `out` / `1800` / `pool` strings; the macro
-text and data/units/mass.xml in the bundles are leftover sources. `rubble_range.py baked 4900
-5000` rewrites the 1700/1800 strings in the three compiled units files that have them
-(patch.bundle 0x54130 physx rubble; quick.bundle 0xAE0170 brushes incl. grass, litter,
-b_debris; quick.bundle 0xB663FC older physx copy) and logs offsets to
-tools/rubble_range_baked.json (local, not committed); `baked restore` undoes it. Applied
-2026-12-05, untested.
-
-## v89m: debris diagnostics every 2 s (Claude, 2026-12-04)
-
-v89l did not stop the pop-in (owner's test; the session ended 9 s after the blast, before
-v89l's 10 s summary, so the log said nothing). Further static reading:
-
-- `dsl::Model` render (Renderable slot 3, VA 0x73EE90) checks visibility in 0x73EDB0: the same
-  camera planes (camera+0x190) against the model's sphere (+0xB0, radius +0x1A0), then
-  0x73EA50 on `[[0xB70098]+0xC]`: a list of 16-byte spheres (+0x3C..+0x40), hidden if it
-  meets one (0x4C07D0). No distance or LOD test there.
-- `far_distance_clip` / `near_distance_clip` / `disable_culling` belong to
-  `EffectSurfaceParameters` (effect_surface, e.g. the chunks' smoke trails), not the chunks.
-- No settings file has a draw distance (`renderer_settings.xml`, `Settings/defaults.xml`).
-
-v89m: the 0x56BB10 hook logs its first 40 checks one by one, and a thread logs every 2 s
-the chunk-check counts plus the ModelGroups (vtable slot VA 0x9CA864 -> 0x61C710 hooked)
-that were drawn before but not in the last 2 s, i.e. culled before the chunk checks, with
-their chunks' distance when last drawn. Next: read the owner's log to see which it is.
-
-## v89l: debris chunks' draw distance; [Effects] DebrisRange (Claude, 2026-12-04)
-
-Owner saw grenade debris chunks lying on the ground pop in one by one as the player walks up
-(nearest first). Static trace of `graw.exe`:
-
-- The chunks (`<visualizer type="simple_unit">` in the effect's "Novodex Debris"
-  particle_effect: `terre1_sphere`, `pierre2_box`, ...) are drawn by
-  `EffectClasses::SimpleUnitVisualizer::Instance::ModelGroup` (RTTI; a
-  `dsl::RenderableObject3D`). Its `Renderable` render vfunc is VA 0x61C710: per chunk
-  (0x40-byte world matrices at group+0x30) it calls VA 0x56BB10 and draws only if that returns
-  true. 0x56BB10 has no other caller.
-- 0x56BB10 (`__cdecl`, args bound, world matrix, planes, occluders; returns al; prologue
-  `6A FF 68 CD 28 8D 00`): bounding sphere (center = matrix translation, radius = bound+0x18)
-  against six {point, normal} planes (0x18 bytes each, normals inward), then a box-corner test,
-  then the level occluders (`[[0xB70098]+0xC]`, 0x486E90 / 0x488BE0).
-- The planes are the current camera's frustum: camera = `[[0xB70098]]`, planes at +0x190,
-  world matrix at +0x80 (position +0xB0), FOV +0xF0, near +0xF8, far +0xFC (built by
-  0x6F46F0 -> 0x6F3E10(near, far), 0x6F3D20). The debris XML (`debris.diesel`
-  dynamic_objects) has no distance setting; object `max_distance` is unset (-1).
-- v89l hooks 0x56BB10 (`Hook_DebrisCull`). When the game hides a chunk it calls the original
-  again with the far plane (the plane the camera is deepest inside) pushed out to
-  `DebrisRange` (or without end, to classify), and every 10 s logs `debris chunks drawn: ...`
-  (checks, drawn, past the far plane with the nearest such distance, the far plane's distance,
-  hidden for other reasons). `[Effects] DebrisRange`: -1 = game (default in the repo ini),
-  0 = any distance, N = metres. Installed ini set to 0 for the owner's test.
-- Not yet confirmed in game which check causes the pop-in: if the log shows few "past the far
-  plane" and many "out of view or behind occluders", the cause is the occluders (or the whole
-  ModelGroup being culled before 0x61C710 runs), and this hook does not fix it.
+- Not the camera: far plane 6000 m. Debris chunk check VA 0x56BB10 (only caller the
+  SimpleUnitVisualizer ModelGroup render 0x61C710) and dsl::Model's 0x73EDB0 are frustum plus
+  a sphere list, no distance. SimpleUnit groups are only a blast's flying chunks (~7 s; the
+  update 0x61DAD0 shows a chunk only within its particle's birth/death times +0x40/+0x44).
+- Not settings files, object `max_distance` (no rubble object sets one), or
+  `EffectSurfaceParameters` far/near_distance_clip.
+- Not the mass-unit spawn data: changing `mass_object_brush_small` (17/18 m) in
+  data/units/mass.xml, the units' xi:include macro text, and the baked spawn strings in the
+  three compiled units files (patch 0x54130, quick 0xAE0170 / 0xB663FC) changed nothing, not
+  even grass. Hooks on the spawn parsers (0x547340, the type loader near 0x54A990, 0x5508C0, via
+  the xml float reader 0x40CDA0) and on the spawn update 0x54FA80 were never called.
+- Unexplored: the pooled path (`SimplePooledUnitTypes::update(Viewers, float)` per the debug
+  type info in quick.bundle) and level-baked brush data.
 
 ## v89k: authored effects bounce as authored; DustFallSize (Claude, 2026-12-04)
 

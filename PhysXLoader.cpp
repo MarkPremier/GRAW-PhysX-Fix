@@ -15,7 +15,6 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <intrin.h>
 #include <tlhelp32.h>   /* v51: profiler thread list */
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,8 +195,6 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
 static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
-static int      g_cfgClutterRange = 0;               /* v89n [Effects] ClutterRange: mass units (grass, litter, rubble) spawn out to at least N m (0 = game) */
-static int      g_cfgDebrisRange = -1;               /* v89l [Effects] DebrisRange: draw debris chunks out to N m (-1 the camera's far plane, 0 any distance) */
 static float    g_cfgDustFallSize = 1.0f;            /* v89k [Effects] DustFallSize: x the dust fall's sprite size (a look at it) */
 static int      g_cfgDustFall    = 1;                /* v89i [Effects] DustFall: 0 = no embassy dust fall (as without a PhysX card) */
 static int      g_cfgHitRange    = -1;               /* v89f [Effects] PhysXHitRange: bullet hits' PhysX effects up to N m (-1 game's 30 m, 0 any distance) */
@@ -1099,251 +1096,6 @@ static BOOL InstallEffSelHook() {
     FlushInstructionCache(GetCurrentProcess(), target, 7);
     ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s; DustFall %d, DustFallSize x%.1f)", (DWORD)target, g_cfgHitRange,
             g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance", g_cfgDustFall, g_cfgDustFallSize);
-    return TRUE;
-}
-
-/* ── v89l: how far the debris chunks are drawn ─────────────────────────
- * The chunks of a novodex particle effect (<visualizer type="simple_unit">: terre1_sphere,
- * pierre2_box, ...) are drawn by SimpleUnitVisualizer::Instance::ModelGroup (render = VA
- * 0x61C710). Each chunk is tested by VA 0x56BB10 (__cdecl: bound, world matrix, planes,
- * occluders; returns al) against the six planes of the current camera (camera + 0x190, six
- * {point, normal} pairs; the camera's position is at +0xB0, near/far at +0xF8/+0xFC) and then
- * the level's occluders. Its only caller is that loop. This logs why chunks are hidden and,
- * with [Effects] DebrisRange, moves the far plane out for them alone. */
-#define GRAW_RVA_DEBRISCULL 0x16BB10
-typedef unsigned char (__cdecl *PFN_DebrisCull)(void* bound, const float* m, const float* planes, void* occl);
-static PFN_DebrisCull g_realDebrisCull = NULL;
-static struct {
-    DWORD since; LONG checks, drawn, pastFar, rescued, other;
-    float nearestFar, farthestDrawn, farPlane, camFar;
-} g_dc;
-static CRITICAL_SECTION g_dcLock;
-static LONG g_dcSeen = 0;                                /* v89m: checks logged one by one */
-/* v89m: the groups (one per simple_unit visualizer in a blast) and whether the game draws them */
-#define GRAW_VA_MG_RENDER_SLOT 0x5CA864                  /* RVA of ModelGroup's Renderable vtable slot 3 (0x61C710) */
-#define GRAW_RVA_RENDERCTX     0x770098
-typedef void (__thiscall *PFN_MGRender)(void* self, void* a);
-static PFN_MGRender g_realMGRender = NULL;
-static struct DcGroup { void* self; DWORD lastDraw; float lastNear, lastFar; int chunks; LONG draws; } g_dcg[64];
-
-static int DcCamPos(float* c) {
-    __try {
-        const BYTE* ctx = *(const BYTE**)(g_grawBase + GRAW_RVA_RENDERCTX);
-        const BYTE* cam = ctx ? *(const BYTE**)ctx : NULL;
-        if (!cam) return 0;
-        memcpy(c, cam + 0xB0, 12);
-        return 1;
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
-}
-
-static void __fastcall Hook_MGRender(void* self, void* edx, void* a) {
-    float c[3], nearD = 1e30f, farD = 0.0f; int n = 0;
-    if (DcCamPos(c)) {
-        __try {
-            const BYTE* d = *(const BYTE**)((const BYTE*)self + 0x30);
-            const float* m0 = *(const float**)(d + 0x30);
-            const float* m1 = *(const float**)(d + 0x34);
-            for (const float* m = m0; m && m < m1 && n < 256; m += 16, n++) {
-                const float dx = m[12] - c[0], dy = m[13] - c[1], dz = m[14] - c[2];
-                const float r = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (r < nearD) nearD = r; if (r > farD) farD = r;
-            }
-        } __except(EXCEPTION_EXECUTE_HANDLER) { n = -1; }
-    }
-    EnterCriticalSection(&g_dcLock);
-    int slot = -1, old = 0;
-    for (int i = 0; i < 64; i++) {
-        if (g_dcg[i].self == self) { slot = i; break; }
-        if (slot < 0 && (!g_dcg[i].self || GetTickCount() - g_dcg[i].lastDraw > 120000)) slot = i;
-        if (g_dcg[i].self && g_dcg[old].self && g_dcg[i].lastDraw < g_dcg[old].lastDraw) old = i;
-    }
-    if (slot < 0) slot = old;
-    if (g_dcg[slot].self != self) {
-        memset(&g_dcg[slot], 0, sizeof(g_dcg[slot])); g_dcg[slot].self = self;
-        ShimLog("debris group %p: first drawn, %d chunks, %.1f-%.1f m from the camera", self, n, nearD / 100.0f, farD / 100.0f);
-    }
-    g_dcg[slot].lastDraw = GetTickCount(); g_dcg[slot].lastNear = nearD; g_dcg[slot].lastFar = farD;
-    g_dcg[slot].chunks = n; g_dcg[slot].draws++;
-    LeaveCriticalSection(&g_dcLock);
-    g_realMGRender(self, a);
-}
-
-/* every 2 s: chunk checks, and groups the game stopped drawing (culled before the chunk checks) */
-static DWORD WINAPI DebrisLogThread(void*) {
-    for (;;) {
-        Sleep(2000);
-        float c[3] = { 0, 0, 0 }; const int camOk = DcCamPos(c);
-        EnterCriticalSection(&g_dcLock);
-        const DWORD now = GetTickCount();
-        int live = 0, drawn = 0, skipped = 0; char sk[512]; int sl = 0; sk[0] = 0;
-        for (int i = 0; i < 64; i++) {
-            if (!g_dcg[i].self || now - g_dcg[i].lastDraw > 120000) continue;
-            live++;
-            if (now - g_dcg[i].lastDraw < 2100) drawn++;
-            else {
-                skipped++;
-                if (sl < 440) sl += _snprintf(sk + sl, sizeof(sk) - sl, " %p(%d chunks, %.0f-%.0f m when last drawn %.0f s ago)",
-                                              g_dcg[i].self, g_dcg[i].chunks, g_dcg[i].lastNear / 100.0f, g_dcg[i].lastFar / 100.0f,
-                                              (now - g_dcg[i].lastDraw) / 1000.0);
-            }
-        }
-        if (g_dc.checks || skipped) {
-            ShimLog("debris: %d groups alive, %d drawn in the last 2 s, %d NOT drawn by the game (culled before the chunk checks):%s",
-                    live, drawn, skipped, skipped ? sk : " none");
-            ShimLog("debris chunk checks in 2 s: %ld: %ld drawn (farthest %.1f m), %ld past the camera's far plane (nearest %.1f m; "
-                    "far plane %.1f m, camera far %.1f m)%s, %ld out of view or behind occluders; camera at (%.1f %.1f %.1f)%s",
-                    g_dc.checks, g_dc.drawn, g_dc.farthestDrawn / 100.0f, g_dc.pastFar, g_dc.nearestFar / 100.0f,
-                    g_dc.farPlane / 100.0f, g_dc.camFar / 100.0f,
-                    !g_dc.pastFar ? "" : g_cfgDebrisRange < 0 ? " -- hidden (DebrisRange -1)" : g_dc.rescued == g_dc.pastFar ? " -- drawn anyway (DebrisRange)"
-                    : " -- some past DebrisRange stay hidden", g_dc.other, c[0] / 100.0f, c[1] / 100.0f, c[2] / 100.0f, camOk ? "" : " (no camera)");
-        }
-        memset(&g_dc, 0, sizeof(g_dc));
-        LeaveCriticalSection(&g_dcLock);
-    }
-}
-
-static unsigned char __cdecl Hook_DebrisCull(void* bound, const float* m, const float* planes, void* occl) {
-    const unsigned char r = g_realDebrisCull(bound, m, planes, occl);
-    float moved[36], dist = 0.0f, farD = 0.0f, camFar = 0.0f;
-    int fi = -1;
-    __try {
-        const BYTE* cam = (const BYTE*)planes - 0x190;
-        const float* c = (const float*)(cam + 0xB0);
-        camFar = *(const float*)(cam + 0xFC);
-        const float dx = m[12] - c[0], dy = m[13] - c[1], dz = m[14] - c[2];
-        dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        for (int i = 0; i < 6; i++) {                     /* the far plane: the one the camera is deepest inside */
-            const float* q = planes + i * 6;
-            const float d = (c[0] - q[0]) * q[3] + (c[1] - q[1]) * q[4] + (c[2] - q[2]) * q[5];
-            if (fi < 0 || d > farD) { fi = i; farD = d; }
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) { fi = -1; }
-
-    unsigned char out = r;
-    EnterCriticalSection(&g_dcLock);
-    g_dc.checks++;
-    if (r) { g_dc.drawn++; if (dist > g_dc.farthestDrawn) g_dc.farthestDrawn = dist; }
-    else if (fi >= 0) {
-        /* again with the far plane pushed out: to the set range, or (to see why) without end */
-        const float want = g_cfgDebrisRange > 0 ? g_cfgDebrisRange * 100.0f : 1.0e8f;
-        unsigned char r2 = 0;
-        if (want > farD) {
-            memcpy(moved, planes, sizeof(moved));
-            float* q = moved + fi * 6;
-            q[0] -= q[3] * (want - farD); q[1] -= q[4] * (want - farD); q[2] -= q[5] * (want - farD);
-            r2 = g_realDebrisCull(bound, m, moved, occl);
-        }
-        if (r2) {
-            g_dc.pastFar++;
-            if (g_dc.nearestFar <= 0.0f || dist < g_dc.nearestFar) g_dc.nearestFar = dist;
-            if (g_cfgDebrisRange >= 0) { out = 1; g_dc.rescued++; }
-        } else g_dc.other++;
-    } else g_dc.other++;
-    g_dc.farPlane = farD; g_dc.camFar = camFar;
-    LeaveCriticalSection(&g_dcLock);
-    const LONG k = InterlockedIncrement(&g_dcSeen);
-    if (k <= 40)
-        ShimLog("debris chunk check #%ld: %.1f m from the camera, far plane %.1f m (camera far %.1f m): %s", k, dist / 100.0f,
-                farD / 100.0f, camFar / 100.0f, r ? "drawn" : out ? "hidden by the game, drawn (DebrisRange)" : "hidden");
-    return out;
-}
-
-static BOOL InstallDebrisCullHook() {
-    if (!g_grawBase) return FALSE;
-    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_DEBRISCULL);
-    static const BYTE expect[7] = { 0x6A, 0xFF, 0x68, 0xCD, 0x28, 0x8D, 0x00 };   /* push -1 / push 0x8D28CD */
-    for (int i = 0; i < 7; i++)
-        if (target[i] != expect[i]) {
-            ShimLog("debris draw-check hook: unexpected code at 0x%08X -- skipped", (DWORD)target);
-            return FALSE;
-        }
-    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tramp) return FALSE;
-    memcpy(tramp, target, 7);
-    tramp[7] = 0xE9;
-    *(DWORD*)(tramp + 8) = (DWORD)(target + 7) - (DWORD)(tramp + 12);
-    g_realDebrisCull = (PFN_DebrisCull)tramp;
-    DWORD oldProtect;
-    if (!VirtualProtect(target, 7, PAGE_EXECUTE_READWRITE, &oldProtect)) { g_realDebrisCull = NULL; return FALSE; }
-    target[0] = 0xE9;
-    *(DWORD*)(target + 1) = (DWORD)Hook_DebrisCull - (DWORD)(target + 5);
-    target[5] = 0x90; target[6] = 0x90;
-    VirtualProtect(target, 7, oldProtect, &oldProtect);
-    FlushInstructionCache(GetCurrentProcess(), target, 7);
-    InitializeCriticalSection(&g_dcLock);
-    {   /* v89m: the ModelGroup's render, through its vtable */
-        void** slot = (void**)(g_grawBase + GRAW_VA_MG_RENDER_SLOT);
-        if (*slot == (void*)(g_grawBase + 0x21C710)) {
-            DWORD op;
-            if (VirtualProtect(slot, 4, PAGE_READWRITE, &op)) {
-                g_realMGRender = (PFN_MGRender)*slot; *slot = (void*)Hook_MGRender; VirtualProtect(slot, 4, op, &op);
-            }
-        } else ShimLog("debris group hook: unexpected vtable entry %p -- skipped", *slot);
-        CloseHandle(CreateThread(NULL, 0, DebrisLogThread, NULL, 0, NULL));
-    }
-    ShimLog("debris draw-check hook installed at 0x%08X, group hook %s (DebrisRange %d%s)", (DWORD)target, g_realMGRender ? "on" : "off", g_cfgDebrisRange,
-            g_cfgDebrisRange < 0 ? ": the camera's far plane, as the game" : g_cfgDebrisRange ? " m" : ": any distance");
-    return TRUE;
-}
-
-/* ── v89n-p: mass units' spawn distances ──────────────────────────────
- * Level clutter (grass, litter, rubble brushes, ...) is spawned by the MassUnitManager only
- * near the player. The XML spawn parsers (0x547340, ~0x54A990, 0x5508C0) never run in the
- * owner's game (v89n/o logged nothing), so the values come from baked data; but every type
- * object has them at runtime: in/out/third at +8/+0xC/+0x10 (cm), their squares at
- * +0x14/+0x18/+0x1C. VA 0x54FA80 (__thiscall on the type, 1 arg, ret 4; called from
- * 0x55236B) spawns buckets whose distance^2 is in [third^2, in^2); 0x54FB90 despawns units
- * whose distance^2 (0x53D110) exceeds out^2. v89p hooks 0x54FA80 and, before the game's
- * update, raises in/out to [Effects] ClutterRange (only when +0x14 really is +8 squared). */
-#define GRAW_RVA_MASSUPDATE 0x14FA80
-typedef void (__thiscall *PFN_MassUpdate)(void* type, void* a);
-static PFN_MassUpdate g_realMassUpdate = NULL;
-static void* g_massSeen[256];
-static LONG g_massSeenN = 0;
-
-static void __fastcall Hook_MassUpdate(void* type, void* edx, void* a) {
-    __try {
-        float* f = (float*)type;
-        const float in = f[2], out = f[3], third = f[4];
-        int known = 0;
-        for (LONG i = 0; i < g_massSeenN; i++) if (g_massSeen[i] == type) { known = 1; break; }
-        const int sane = in > 0.0f && in < 1.0e6f && fabsf(f[5] - in * in) <= 0.01f * in * in + 1.0f;
-        int raised = 0;
-        if (sane && g_cfgClutterRange > 0) {
-            const float want = g_cfgClutterRange * 100.0f;
-            if (in < want) { f[2] = want; f[5] = want * want; raised = 1; }
-            if (f[3] < f[2] + 100.0f) { f[3] = f[2] + 100.0f; f[6] = f[3] * f[3]; raised = 1; }
-        }
-        if (!known && g_massSeenN < 256) {
-            g_massSeen[g_massSeenN++] = type;
-            ShimLog("mass unit type %p: spawn in %.1f m, out %.1f m, inner %.1f m%s%s", type, in / 100.0f, out / 100.0f,
-                    third / 100.0f, sane ? "" : " (layout not as expected: left alone)",
-                    raised ? " -> raised (ClutterRange)" : "");
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
-    g_realMassUpdate(type, a);
-}
-
-static BOOL InstallMassSpawnHook() {
-    if (!g_grawBase) return FALSE;
-    BYTE* target = (BYTE*)(g_grawBase + GRAW_RVA_MASSUPDATE);
-    static const BYTE expect[5] = { 0x83, 0xEC, 0x10, 0x53, 0x55 };   /* sub esp,10 / push ebx / push ebp */
-    for (int i = 0; i < 5; i++)
-        if (target[i] != expect[i]) { ShimLog("mass spawn hook: unexpected code at 0x%08X -- skipped", (DWORD)target); return FALSE; }
-    BYTE* tramp = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tramp) return FALSE;
-    memcpy(tramp, target, 5);
-    tramp[5] = 0xE9;
-    *(DWORD*)(tramp + 6) = (DWORD)(target + 5) - (DWORD)(tramp + 10);
-    g_realMassUpdate = (PFN_MassUpdate)tramp;
-    DWORD op;
-    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &op)) { g_realMassUpdate = NULL; return FALSE; }
-    target[0] = 0xE9;
-    *(DWORD*)(target + 1) = (DWORD)Hook_MassUpdate - (DWORD)(target + 5);
-    VirtualProtect(target, 5, op, &op);
-    FlushInstructionCache(GetCurrentProcess(), target, 5);
-    ShimLog("mass spawn hook (spawn update) installed at 0x%08X (ClutterRange %d%s)", (DWORD)target, g_cfgClutterRange,
-            g_cfgClutterRange ? " m" : ": the game's own");
     return TRUE;
 }
 
@@ -7329,8 +7081,6 @@ static void LoadConfig(const char* exeDir) {
     GetPrivateProfileStringA("Effects", "DustFallSize", "", v, sizeof(v), ini);    /* v89k */
     if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 50.0f) g_cfgDustFallSize = x; }
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
-    { int r = GetPrivateProfileIntA("Effects", "DebrisRange", -1, ini); if (r >= -1 && r <= 5000) g_cfgDebrisRange = r; }   /* v89l */
-    { int r = GetPrivateProfileIntA("Effects", "ClutterRange", 0, ini); if (r >= 0 && r <= 500) g_cfgClutterRange = r; }   /* v89n */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
@@ -7361,7 +7111,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89p for GRAW (mass units' spawn distances raised in the spawner, [Effects] ClutterRange, [Effects] ClutterRange; debris groups and chunk checks logged every 2 s; debris chunks' draw distance, [Effects] DebrisRange; authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89k for GRAW (authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -7378,8 +7128,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
          * attach: the render loop hasn't started yet. */
         InstallRenderHook();
         InstallEffSelHook();     /* v89f: bullet hits' PhysX effects: log the range check, PhysXHitRange */
-        InstallDebrisCullHook(); /* v89l: debris chunks' draw distance: logged, [Effects] DebrisRange */
-        InstallMassSpawnHook();  /* v89n: mass units' spawn distances: logged, [Effects] ClutterRange */
 #if RAYLEARN_ENABLE
         InstallRayLearnHook();   /* diagnostic: log the game's own raycast setups */
 #endif
