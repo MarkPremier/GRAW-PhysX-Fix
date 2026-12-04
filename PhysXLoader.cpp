@@ -4106,7 +4106,12 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
             }
         }
         const float* so = SceneOffset(si);
-        const float cx = so ? so[0] : f->o28x, cy = so ? so[1] : f->o28y;
+        /* v88d: around the set's seed first, then around the blast itself. The seed can belong
+         * to another blast (a set made for the dust fall 60 m away, or not yet re-estimated);
+         * the offset that lines up has always been within a few metres of the blast. */
+        for (int pass = 0; pass < 2; pass++) {
+        const float cx = pass || !so ? f->o28x : so[0], cy = pass || !so ? f->o28y : so[1];
+        if (pass && (!so || (so[0] - cx) * (so[0] - cx) + (so[1] - cy) * (so[1] - cy) < 4.0f)) break;
         LmFit fit;
         QueryPerformanceCounter(&t0);
         const int ok = LmRegisterWide(L->tri, L->nTri, &L->grid, smp, ns, f->mTop28, cx, cy, F28_FILL_HALFW, &fit);
@@ -4120,7 +4125,7 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
         ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): scene[%d] fitted to %d game ground rays around (%.2f, %.2f)%s: "
                 "offset (%.3f, %.3f), %d on its triangles within 1 cm (%d over any), 0.3 m off %d, best other minimum %d at (%.2f, %.2f) "
                 "(%d compared), mean error %.1f mm, %.1f ms -- %s",
-                f->fidx, f->bidx, holes, cells, si, ns, cx, cy, so ? " (its set's seed)" : " (the blast)",
+                f->fidx, f->bidx, holes, cells, si, ns, cx, cy, so && !pass ? " (its set's seed)" : " (the blast)",
                 fit.ox, fit.oy, fit.inl, fit.cov, fit.inl03, fit.rival, fit.rox, fit.roy, fit.nMin, fit.cost * 1000.0f,
                 (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
                 L->cardState == 1 ? "USED" : !ok ? "failed (out of memory / too wide)" : !good ? "not used (too few rays on the triangles)"
@@ -4129,6 +4134,7 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
             g_cardLast28[si].ok = 1; g_cardLast28[si].off[0] = fit.ox; g_cardLast28[si].off[1] = fit.oy;
             off[0] = fit.ox; off[1] = fit.oy; *how = 4; return si;
         }
+        }                                                     /* v88d: seed, then blast */
     }
     if (!nc && !f->mQuiet28) ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells), but no scene's level triangles reach here yet -- waiting a few ticks",
                      f->fidx, f->bidx, holes, cells);
@@ -4139,9 +4145,10 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
 /* v88c diagnostic: the level triangles make the embassy monument's stairs a 28 degree
  * ramp. Cast the game's rays with several slot masks along the nearest such slope, to see
  * whether any of them meets the visible steps. First 4 bursts with a slope only. */
+#define F28_STAIR_PROBES 0        /* v88d: off -- every mask saw the same ramp (AGENTS.md v88c) */
 static int g_stairProbes28 = 0;
 static void StairProbe28(Burst28* f) {
-    if (g_stairProbes28 >= 4 || !f->mTri28) return;
+    if (g_stairProbes28 >= F28_STAIR_PROBES || !f->mTri28) return;
     int best = -1; float bd = 64.0f, bn[3] = { 0, 0, 1 }, bc[3] = { 0, 0, 0 };
     for (int t = 0; t < f->mNTri28; t++) {
         const float* a = f->mTri28 + t * 9;
@@ -6592,7 +6599,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v88c for GRAW (where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v88d for GRAW (where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

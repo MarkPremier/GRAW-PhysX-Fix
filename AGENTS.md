@@ -152,6 +152,28 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v88d: stair probe result, and fits that also search around the blast (Claude, 2026-12-04)
+
+- **Installed:** v88d as `PhysXLoader.real.dll`, rollback `PhysXLoader.real.dll.v88c`.
+- **Stair probe result (v88c log, 19:19, monument stairs):** the game's rays with the
+  ground mask, mask 0, the sight mask (`F28_LOS_SLOT`) and every slot all return the
+  same smooth ramp, e.g. 4.00 m falling to 2.98 m over 2 m, 2.5 cm every 5 cm. **No
+  collision anywhere in GRAW 1 has the visible steps.** The PPU card most likely had the
+  ramp too, so flecks sliding down it is probably authentic. The probe is now off
+  (`F28_STAIR_PROBES 0`); set it to 4 to run it again.
+- **Line-up failures seen in the same log:**
+  - A new set of chunk scenes keeps the old seed until it is re-estimated. For the
+    `embassy_dustfall_physx` blast at (-48.1, 71.0) the fit searched around
+    (-23.76, 5.86), the previous grenade's seed: 23 and 0 inliers.
+  - The re-estimate can be wrong too: a grenade at (-22.6, 9.0) got seed
+    (-46.63, -12.45): 0 inliers. The same slot lined up at (-22.610, 5.631) for the
+    grenades just before and after.
+  - Every offset that lined up was within about 3.5 m of its blast.
+- **What v88d does (`CardFillPick28`):** if the fit around the set's seed is not used and
+  the seed is more than 2 m from the blast, it runs `LmRegisterWide` again around the
+  blast itself (same ±9 m, same pinned/unique tests). The log line says
+  `around (x, y) (the blast)`. Cost: one more ~10 ms fit, only when the first fails.
+
 ## Every PhysX fluid effect in GRAW 1 (Claude, 2026-12-04, static reading of the bundles)
 
 `Bundles/quick.bundle` and `patch.bundle` define 12 `<fluid>` effects. Each was traced to
