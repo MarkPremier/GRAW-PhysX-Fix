@@ -412,6 +412,48 @@ The plan approved by the owner has four steps:
   car/post/box shape" and "(K bands on copied shapes)"; the done line "N static
   shapes".
 
+### How the AGEIA card got its collision (graw.exe RE, 2026-12-04)
+
+- **Scene settings (recorder `R_SCENE`, `tools/ppu-recorder/mirror.py --desc`):** every
+  game scene asks for gravity (0, 0, −9.81) at +0x0C, maxTimestep 1/60 at +0x1C,
+  maxIter 4 at +0x20, timestep method 0 (fixed) at +0x24. The game calls simulate()
+  about 140 times a second with the frame time (~0.007 s), so physics, and the
+  card's fluid, stepped at a fixed 60 Hz.
+- **Speed cap on the card:** motionLimitMultiplier 3.6 × (1 / restPPM 50) = 7.2 cm per
+  step = **4.3 m/s** at 60 Hz. The emitters ask for 5.4–6 m/s, so the card probably
+  clipped the throw. The shim's 2.8.3 fluid uses 7 × 5 cm (about 21 m/s). Not changed yet.
+- **The `<sample>` block** (parser `0x692DD0`): slot mask +0, mirror_radius +8,
+  dynamic +0xC, collide_as_ray +0xD, max_mesh_vertices_soft +0x10, hard +0x14,
+  min_area +0x18 (it sits at effect desc +0xF8).
+- **Mirror** (`0x6925A0`): a world query of radius mirror_radius around the blast;
+  per body, callback `0x6924F0` (skips flag bit 14; min_area check via `0x4854A0`)
+  then `0x579AA0` (mode 2 if dynamic, else 0) mirrors it into the fluid's scene.
+  - The recording shows the result: static convex actors in world coordinates
+    inside the fluid's own scene. Near blast 2 the car became 17 pieces (3 thin
+    plates at 0.9 / 1.35 / 1.8 m and 14 fins 0.1 × 0.4 m, 6.2 m long, in four layers);
+    a lamp post became a 14-point hull 9.2 m tall plus its base. Later blasts got only
+    the bottom row of 5 fins. Listed by `mirror.py`.
+- **Meshes are baked, not mirrored as actors** (`0x577DF0` → `0x574160`): the
+  collected triangle soup goes to NxCooking's `NxCookFluidHardwareTriangles(50, 1.2,
+  3.6, 256, float3* soup, nTriangles, stream)` (graw.exe IAT 0x9AB234; `bakelog`
+  writes `bake_vertices_*.dat`). The cooked stream is then given to the fluid's scene
+  through 2.3.3 NxScene vtable slot 77 (one NxStream&, returns bool; right after the
+  four implicit-mesh slots 73–76, so presumably createFluidHardwareTriangleMesh).
+  So **on the card the debris collided with the game's own level triangles within
+  6 m of the blast** (after the min_area / vertex limits), plus the mirrored convexes.
+- **Novodex console** (strings near 0x9C4B18): `hw_actors`, `dump`, `bakelog`, and
+  `enable/disable/toggle [subsystem]` with subsystems mirror, ic, hardware, meshes,
+  convexes, capsules, boxes, spheres, units.
+- **v70b (diagnostic):** hooks graw.exe's `NxCookFluidHardwareTriangles` import
+  (`HookBakeImport`, `Hook_CookFluidHw`) and scene slot 77 (`Hook_Scene77`). It logs
+  "PPU bake N: ... triangles ... bounds" and "slot 77 ... -> r", and saves the first 24
+  soups as `PhysXBake-N.bin` in the game folder (4 floats: restPPM, krm, mlm, packets;
+  u32 nTri; nTri × 9 floats).
+  - Next: check whether the game still bakes under the software core, which frame the
+    soup is in (world or a chunk scene's), and how it compares with the v69 triangles
+    and the 6 m radius. If it is there, use exactly these triangles (and the fluid
+    scene's mirrored convexes) as the debris collision.
+
 ### Next
 
 - The owner tests v70 near cars and posts. Check in the log that the shapes are added,

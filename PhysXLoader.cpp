@@ -4998,6 +4998,92 @@ static int __fastcall Hook_FetchResults(void* thisPtr, void* edx,
 
 static void* __fastcall Hook_CreateScene(void* thisPtr, void* edx, const void* desc);
 
+/* ── v70b: what the game gave the AGEIA card for the debris to collide with ──
+ * graw.exe (RE 2026-12-04): each debris effect's <sample mirror_radius=600 slot_mask=...
+ * dynamic collide_as_ray max_mesh_vertices_soft/hard min_area=1000> (parsed by
+ * 0x692DD0 into: mask +0, radius +8, dynamic +0xC, collide_as_ray +0xD, soft +0x10,
+ * hard +0x14, min_area +0x18) drives a world query around the blast (0x6925A0 ->
+ * callback 0x6924F0 -> 0x579AA0 mirrors each body into the fluid's scene: boxes and
+ * convexes as static actors, as the recordings show). Mesh triangles are collected as a
+ * triangle soup and baked once (0x577DF0 -> 0x574160) with NxCooking's
+ * NxCookFluidHardwareTriangles(restPPM 50, kernelRadiusMult 1.2, motionLimitMult 3.6,
+ * packetSizeMult 256, float3* soup, nTriangles, stream), then handed to the fluid's
+ * scene through NxScene vtable slot 77 (one NxStream& argument, returns bool:
+ * presumably createFluidHardwareTriangleMesh, after the four implicit-mesh slots 73-76).
+ * The PPU's fluid collided with exactly those triangles. This build logs each bake and
+ * saves its soup (PhysXBake-N.bin, first 24), and logs slot 77 -- to see whether the
+ * game still bakes under the software core and in which frame the triangles are. */
+typedef unsigned char (__cdecl* PFN_CookFluidHw)(float, float, float, unsigned, const float*, unsigned, void*);
+static PFN_CookFluidHw g_origCookFluidHw = NULL;
+typedef unsigned char (__fastcall* PFN_Scene77)(void*, void*, void*);
+static PFN_Scene77 g_origScene77 = NULL;
+static volatile LONG g_nBake = 0;
+static unsigned char __cdecl Hook_CookFluidHw(float ppm, float krm, float mlm, unsigned psm, const float* v, unsigned nTri, void* stream) {
+    const LONG k = InterlockedIncrement(&g_nBake);
+    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+    int ok = 1;
+    __try {
+        for (unsigned i = 0; i < nTri * 3; i++) for (int c = 0; c < 3; c++) {
+            const float x = v[i * 3 + c]; if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    if (ok && k <= 24 && nTri && nTri < 1000000) {
+        char path[MAX_PATH]; GetModuleFileNameA(NULL, path, MAX_PATH);
+        char* s = strrchr(path, '\\'); if (s) s[1] = 0;
+        char name[64]; sprintf(name, "PhysXBake-%ld.bin", k);
+        strncat(path, name, MAX_PATH - strlen(path) - 1);
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            const float hdr[4] = { ppm, krm, mlm, (float)psm };
+            fwrite(hdr, 4, 4, f); fwrite(&nTri, 4, 1, f); fwrite(v, 36, nTri, f); fclose(f);
+        }
+    }
+    unsigned char r = 0;
+    __try { r = g_origCookFluidHw ? g_origCookFluidHw(ppm, krm, mlm, psm, v, nTri, stream) : 0; }
+    __except(EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+    ShimLog("PPU bake %ld: NxCookFluidHardwareTriangles(restPPM %.1f, kernelRadius x%.2f, motionLimit x%.2f, packets x%u, %u triangles) -> %d; "
+            "bounds (%.2f, %.2f, %.2f)-(%.2f, %.2f, %.2f)%s", k, ppm, krm, mlm, psm, nTri, r,
+            lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], k <= 24 ? " -- saved as PhysXBake-N.bin" : "");
+    return r;
+}
+static unsigned char __fastcall Hook_Scene77(void* scene, void* edx, void* stream) {
+    unsigned char r = 0;
+    __try { r = g_origScene77 ? g_origScene77(scene, edx, stream) : 0; } __except(EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+    static LONG n = 0;
+    if (InterlockedIncrement(&n) <= 200)
+        ShimLog("PPU bake: scene %p vtable slot 77 (the baked triangles for its fluid) -> %d", scene, r);
+    return r;
+}
+/* graw.exe's import of NxCookFluidHardwareTriangles -> Hook_CookFluidHw (once). */
+static void HookBakeImport() {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    __try {
+        BYTE* b = (BYTE*)GetModuleHandleA(NULL);
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+        IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        for (IMAGE_IMPORT_DESCRIPTOR* id = (IMAGE_IMPORT_DESCRIPTOR*)(b + dir.VirtualAddress); id->Name; id++) {
+            if (_stricmp((const char*)(b + id->Name), "NxCooking.dll")) continue;
+            IMAGE_THUNK_DATA* nameT = (IMAGE_THUNK_DATA*)(b + (id->OriginalFirstThunk ? id->OriginalFirstThunk : id->FirstThunk));
+            IMAGE_THUNK_DATA* iat = (IMAGE_THUNK_DATA*)(b + id->FirstThunk);
+            for (; nameT->u1.AddressOfData; nameT++, iat++) {
+                if (IMAGE_SNAP_BY_ORDINAL(nameT->u1.Ordinal)) continue;
+                const IMAGE_IMPORT_BY_NAME* ibn = (const IMAGE_IMPORT_BY_NAME*)(b + nameT->u1.AddressOfData);
+                if (strcmp((const char*)ibn->Name, "NxCookFluidHardwareTriangles")) continue;
+                DWORD old;
+                if (!VirtualProtect(&iat->u1.Function, 4, PAGE_READWRITE, &old)) { ShimLog("PPU bake: VirtualProtect failed"); return; }
+                g_origCookFluidHw = (PFN_CookFluidHw)iat->u1.Function;
+                iat->u1.Function = (DWORD)Hook_CookFluidHw;
+                VirtualProtect(&iat->u1.Function, 4, old, &old);
+                ShimLog("PPU bake: hooked graw.exe's NxCookFluidHardwareTriangles import (was %p)", g_origCookFluidHw);
+                return;
+            }
+        }
+        ShimLog("PPU bake: graw.exe has no NxCookFluidHardwareTriangles import");
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ShimLog("PPU bake: exception hooking the import"); }
+}
+
 /* ── Vtable patching ─────────────────────────────────────────────── */
 
 static int FindVtableSlot(DWORD* vt, DWORD target) {
@@ -5048,7 +5134,11 @@ static void PatchSceneVtable(void* scene) {
     if (releaseIdx >= 0) vt[releaseIdx] = (DWORD)Hook_ReleaseFluid;
     if (simIdx   >= 0)   vt[simIdx]     = (DWORD)Hook_Simulate;
     if (fetchIdx >= 0)   vt[fetchIdx]   = (DWORD)Hook_FetchResults;
+    if ((DWORD)vt - g_physxBase == RVA233_SCENE_VT) {                  /* v70b: the fluid's baked triangles */
+        g_origScene77 = (PFN_Scene77)vt[77]; vt[77] = (DWORD)Hook_Scene77;
+    }
     VirtualProtect(vt, size, oldProtect, &oldProtect);
+    HookBakeImport();                                                  /* v70b */
 
     ShimLog("  Scene vtable patched (createFluid+backend%s%s)",
             simIdx >= 0 ? "+simulate" : "",
@@ -5354,7 +5444,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v70 for GRAW (debris lands on the game's own level triangles, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v70b for GRAW (logs the PPU fluid bake; debris lands on the game's own level triangles, as cooked prisms, and hits its cars, posts and boxes exactly; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
