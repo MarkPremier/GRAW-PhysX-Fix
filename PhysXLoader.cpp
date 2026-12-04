@@ -228,7 +228,9 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 #define F28_CARD_SNAP_MAX    0.70f   /* cap above safety plane; Guardrail 9 gaps reach 0.53 m */
 #define F28_CARD_SNAP_ABOVE  0.08f   /* search at most this far above the measured blast floor */
 #define F28_SNAP_REQUERY     0.10f
-#define F28_SNAP_BUDGET      32      /* raycasts per burst per render tick */
+#define F28_SNAP_BUDGET      32      /* legacy per-particle ray budget */
+#define F28_DRAW_FLOOR_CELL  0.40f   /* shared samples over the walkable surface */
+#define F28_DRAW_FLOOR_GRID  120     /* 48 m square centered on the burst */
 /* v48e: the burst is simulated as a ~0.7 m ball (SPH needs rest spacing) pushed off
  * any wall, but it should LOOK like it comes out of the impact point. For the first
  * F28_SRC_RAMP s each particle is drawn between the exact impact point and its real
@@ -351,6 +353,10 @@ static DWORD  g_fluidVtable[FLUID_VTABLE_SLOTS];
 static DWORD  g_emitterVtable[EMITTER_VTABLE_SLOTS];
 static BYTE*  g_fluidThunks   = NULL;
 static BYTE*  g_emitterThunks = NULL;
+struct DrawFloorCell28 {
+    float z, dzdx, dzdy;
+    BYTE state;                         /* 0 unchecked, 1 no floor, 2 ground hit */
+};
 /* One explosion's real 2.8.3 fluid (v47j: a game fluid can carry several --
  * rapid rockets reuse the live fluid and just add emitters). */
 typedef struct Burst28 {
@@ -375,6 +381,8 @@ typedef struct Burst28 {
     float*      slowT28;         /* ... how long it has been slow on the ground  */
     float*      vRef28;          /* ... its speed when that window began         */
     int         settleSlow28, settleCreep28, settleKick28;
+    DrawFloorCell28* drawFloor28; /* card draw-height cache, never used for physics */
+    unsigned    snapRayN28;
     unsigned    snapN28;         /* stats over the first 300 frames             */
     double      snapSum28;
     float       snapMax28;
@@ -1243,8 +1251,9 @@ static void Free28(Burst28* f) {
     f->nChunk28 = 0;                                   /* v51: twins went with the scene */
     for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
     void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28,
-                     f->frz28, f->fp28, f->slowT28, f->vRef28 };
-    for (int i = 0; i < 12; i++) if (bufs[i]) HeapFree(GetProcessHeap(), 0, bufs[i]);
+                     f->frz28, f->fp28, f->slowT28, f->vRef28, f->drawFloor28 };
+    for (void* buf : bufs) if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    f->drawFloor28 = NULL;
     f->pos28 = f->vel28 = f->age28 = f->maxLife28 = f->gz28 = f->gq28 = NULL;
     f->id28 = NULL; f->gok28 = NULL;
     f->frz28 = NULL; f->fp28 = f->slowT28 = f->vRef28 = NULL;          /* v72 */
@@ -2411,6 +2420,8 @@ static void StreamEmit28(Burst28* f, float dt) {
  * flash. The scan scratch lists (g_sbox28, g_whit28) are shared, so one blast starts at a
  * time and any other waits for its turn. */
 #define F28_START_MS 2.0
+#define F28_CARD_START_MS 4.0
+static double StartBudget28() { return g_cfgStyle == 2 ? F28_CARD_START_MS : F28_START_MS; }
 static struct {
     Burst28* f; DummyFluid* fl; DummyEmitter* em; DummyEmitter e0;
     int stage, nHits, floorMask, usedCache, stream;
@@ -2499,6 +2510,9 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
         f->planeLow28 = nLow;
     }
     f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
+    if (g_cfgStyle == 2 && floorZ - f->o28z > F28_SNAP_MAX) {
+        f->drawFloor28 = (DrawFloorCell28*)Alloc28(sizeof(DrawFloorCell28) * F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
+    }
     f->srcX28 = em->ox; f->srcY28 = em->oy;
     f->srcZ28 = em->oz > floorZ + 0.05f ? em->oz : floorZ + 0.05f;   /* not under the ground */
     f->t28 = 0.0f;
@@ -2596,7 +2610,7 @@ static int Start28Cells(LARGE_INTEGER t0, LARGE_INTEGER fq) {
     int did = 0;
     if (f->mNShp28 || (f->mesh28 && f->mPolyCur28 < f->mNPoly28)) {  /* source collision near the spawn first */
         QueryPerformanceCounter(&t);
-        double left = F28_START_MS - (t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+        double left = StartBudget28() - (t.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
         const float push = sqrtf(bx * bx + bz * bz);
         MeshStep28(f, left > 0.3 ? left : 0.3, r + push + 1.0f);
         if (f->mPolyCur28 < f->mNPoly28 && f->mPolyD28[f->mPolyCur28] <= r + push + 1.0f) {   /* more next frame */
@@ -2849,7 +2863,7 @@ static int Create28(DummyFluid* fl, DummyEmitter* em) {
                     f->stMs28[0], f->stMs28[1], f->stMs28[2], f->stMs28[4], f->stMs28[3], f->stMax28);
             return 1;
         }
-        if (used >= F28_START_MS || (st == 2 && g_pc28.stage == 2) || (st == 4 && g_pc28.stage == 4)) {   /* this frame's share is used */
+        if (used >= StartBudget28() || (st == 2 && g_pc28.stage == 2) || (st == 4 && g_pc28.stage == 4)) {   /* this frame's share is used */
             g_recSBox28 = 0;
             f->stFrames28++; if (used > f->stMax28) f->stMax28 = used;
             return 2;
@@ -2884,9 +2898,7 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
     q[0] = wx; q[1] = wy;
     const unsigned __int64 savedMask = g_slotMask;
     g_slotMask = F28_GROUND_SLOT;
-    const bool deepCardGap = g_cfgStyle == 2 && f->mFloor28 - f->o28z > F28_SNAP_MAX;
-    const float top = deepCardGap ? CardSnapTop28(f) : f->o28z + F28_SNAP_MAX;
-    const int hit = GrawRaySeg(wx, wy, top, wx, wy, f->o28z, p, n);
+    const int hit = GrawRaySeg(wx, wy, f->o28z + F28_SNAP_MAX, wx, wy, f->o28z, p, n);
     g_slotMask = savedMask;
     if (hit && n[2] > 0.5f) {
         f->gz28[id] = p[2]; f->gok28[id] = 1;
@@ -2894,6 +2906,40 @@ static float Ground28(Burst28* f, unsigned id, float wx, float wy, int* budget) 
     }
     f->gok28[id] = 2;              /* nothing within range: leave it on the plane */
     return f->o28z;
+}
+
+/* Resolve a cell as soon as any fleck would go below its floor. Every fleck in
+ * the cell gets the same measured surface immediately, without a per-frame ray
+ * quota that could alternately hide and show moving flecks. The normal keeps
+ * draw heights continuous across cells on the same slope. */
+static float CardGroundDraw28(Burst28* f, float wx, float wy) {
+    const float top = CardSnapTop28(f);
+    const float step = F28_DRAW_FLOOR_CELL;
+    const int offset = F28_DRAW_FLOOR_GRID / 2;
+    const int ix = (int)floorf((wx - f->o28x) / step);
+    const int iy = (int)floorf((wy - f->o28y) / step);
+    const bool inGrid = f->drawFloor28 && ix >= -offset && ix < offset && iy >= -offset && iy < offset;
+    const float cx = inGrid ? f->o28x + (ix + 0.5f) * step : wx;
+    const float cy = inGrid ? f->o28y + (iy + 0.5f) * step : wy;
+    DrawFloorCell28 point = {};
+    DrawFloorCell28* sample = inGrid ? &f->drawFloor28[(iy + offset) * F28_DRAW_FLOOR_GRID + ix + offset] : &point;
+    if (!sample->state) {
+        float p[3], n[3];
+        const unsigned __int64 savedMask = g_slotMask;
+        g_slotMask = F28_GROUND_SLOT;
+        const int hit = GrawRaySeg(cx, cy, top, cx, cy, f->o28z, p, n);
+        g_slotMask = savedMask;
+        f->snapRayN28++;
+        if (hit && n[2] > 0.5f) {
+            sample->z = p[2];
+            sample->dzdx = -n[0] / n[2];
+            sample->dzdy = -n[1] / n[2];
+            sample->state = 2;
+        } else sample->state = 1;
+    }
+    if (sample->state != 2) return f->o28z;
+    const float drawZ = sample->z + sample->dzdx * (wx - cx) + sample->dzdy * (wy - cy);
+    return fminf(top, fmaxf(f->o28z, drawZ));
 }
 
 /* ── v51: the game's own flying chunks as kinematic twins ───────────────
@@ -4623,8 +4669,8 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 f->snapN28 ? f->snapSum28 / f->snapN28 : 0.0, f->snapMax28);
 
     if (f->frames28 == 300 && g_cfgStyle == 2 && f->snapN28)
-        ShimLog("  fluid[%d] burst %d: visible ground recovery: %u draws, peak lift %.3f m",
-                f->fidx, f->bidx, f->snapN28, f->snapMax28);
+        ShimLog("  fluid[%d] burst %d: visible ground recovery: %u draws, %u shared floor samples, peak lift %.3f m",
+                f->fidx, f->bidx, f->snapN28, f->snapRayN28, f->snapMax28);
     if (f->frames28 == 300 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
         ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped in its first %.1f s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
                 f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->t28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
@@ -4676,7 +4722,8 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 } else f->slowT28[id] = 0.0f;
             }
             if (NeedsGroundDrawCheck28(f, wz, lv[1], still != 0)) {
-                const float ground = Ground28(f, id, wx, wy, &snapBudget);
+                const bool deepCardGap = g_cfgStyle == 2 && f->mFloor28 - f->o28z > F28_SNAP_MAX;
+                const float ground = deepCardGap ? CardGroundDraw28(f, wx, wy) : Ground28(f, id, wx, wy, &snapBudget);
                 if (ground > wz && ground > f->o28z) {
                     const float lift = ground + F28_SNAP_LIFT - wz;
                     wz += lift;
@@ -5867,6 +5914,7 @@ static const char* k_iniTemplate =
     "; and costs more CPU. GroundStickiness is calibrated at 60 Hz and converted internally.\n"
     "StepRate=120\n"
     "; card = GRAW's emitter and baked collision, with no ray-built barriers (default)\n"
+    ";        shares ground height samples so flecks over bake gaps draw on the first frame\n"
     ";        4000 flecks a second\n"
     ";        for 0.45 s, sprayed over a half sphere at the speed limit from up to 0.9 m around\n"
     ";        the impact, so they stop one by one; ball = a dense burst (v48-v73);\n"
@@ -5956,7 +6004,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v83 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, restores draw height over gaps confirmed by ground rays, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v84 for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
