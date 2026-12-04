@@ -10,7 +10,8 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the owner's real e-mail address in commits, files or requests.
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
   every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
-  The latest release is v63; everything since is local commits.
+  The latest release is v86b (2026-12-04, owner-tested; zip built into dist/ from
+  PhysXLoader.dll, PhysXShim.ini and release/*). Later work is local until asked.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
   - Throw speed `SpeedCap` 8.64 m/s, measured from the owner's PPU video. Owner: "looks a
