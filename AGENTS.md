@@ -172,6 +172,44 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
 - Unexplored: the pooled path (`SimplePooledUnitTypes::update(Viewers, float)` per the debug
   type info in quick.bundle) and level-baked brush data.
 
+## Online references checked for authentic settings (Claude, 2026-12-05; no code change)
+
+**PhysX 2.x docs.** The 2.8.1 SDK help files (`PhysicsSDK.chm`, `PhysXDocumentation.chm`) and
+release notes back to 2.3.2 are mirrored in GitHub repo `badotter/badotter-ogitor-physx`
+(`Dependencies/physx/Docs`, `release_notes.html`). NVIDIA no longer hosts them.
+- 2.8.0 renamed the 2.3-era fluid fields: `staticCollisionAdhesion` became
+  `dynamicFrictionForStaticShapes`, `dynamicCollisionAdhesion` became
+  `dynamicFrictionForDynamicShapes`, and `*CollisionRestitution` became `restitutionFor*Shapes`.
+  So the game's "adhesion" (desc 0x94/0xA4) is dynamic friction: the share of tangential
+  velocity removed at each contact. 1 sticks, 0 slides. That is the shim's mapping already.
+- The fluid damping is "applied similarly to the damping parameter for rigid bodies"
+  (reasonable 0-1). It is a global velocity damping, not a per-contact one.
+- 2.3.2 added `motionLimitMultiplier`. The notes say it "effectively limits the maximal velocity
+  of a particle", and the emitter docs say emission speed is bound by it. 3.6 is the SDK
+  default (3 x kernelRadiusMultiplier), so GRAW kept the default. This confirms the per-step
+  speed cap. Nothing in the docs explains the ~120 steps/s seen in the PPU video: compartments
+  only have `timeScale`, and fluid scenes (2.3.2: "a special hardware scene") step with the scene.
+- `collisionDistanceMultiplier` only arrived for hardware fluids in 2.6. GRAW's 2.3.3 card
+  kept no gap between flecks and surfaces.
+
+**PPU stills** (no measurable video survives: the Tom's Hardware zips, the PC Perspective
+fileshack links and an AnandTech forum owner's AVI are all 404 and not in the Wayback Machine):
+- bit-tech BFG review p.4, 1600x1200 originals
+  (`images.bit-tech.net/content_images/2006/05/bfg_ageia_physx_ppu_review/{car1p,car2p,wallp,sparksp}.jpg`,
+  PPU off is the name without `p`):
+  - grenade on a car: dozens of dark 10-20 cm chunks; a moment later, chunks above the
+    third-floor windows and fine dark specks in the dust near the ground;
+  - "it all fades away to nothing shortly afterwards";
+  - pistol shots on a stone wall: dozens of 3D rocks (2-15 cm) and spark streaks;
+  - bullet sparks on a car bounce on the road and the body and fade after a few seconds.
+- PC Perspective BFG/ASUS reviews p.4-5 (550 px only): with the card, shots at a kerb throw a
+  fountain of small dark specks (`graw-physx-7`); without it, only a dust puff.
+- The chunks, rocks, specks and sparks are the game's `bullet_*_physx` / `efx_*` rigid-body
+  `<particle_effect>`s (see "Every PhysX fluid effect"). They run on NVIDIA's 2.3.3 CPU core when
+  the selector's 30 m check passes (v89g: it does). They are not the shim's fluid. The stills
+  are a visual check for the owner, not tuning data. `Damping` 0.3 / `Bounce` 0 /
+  `GroundStickiness` can only be checked against the owner's PPU video.
+
 ## v89q: DustFallSize defaults to 1.5 (Claude, 2026-12-05)
 
 Owner tried 2 and 1, then chose 1.5 as the default (released as v89q). Only the default
