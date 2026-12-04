@@ -176,6 +176,15 @@ v89k: authored effects take their own restitution (fd 0x90 static, 0xA0 dynamic)
 dust fall's sprite size in the render hook (fluid flagged `dustFall` in createEmitter: authored,
 >= 10000 particles, >= 5.5 s); the owner's game ini has 10 to see what the effect is.
 
+Owner's video at x10 (2026-12-04 22:28): the dust fall is dark specks slowly drifting down
+over the ruined embassy. That is the authored effect: visualizer `spark`, normal blend,
+`size="4 4"` (4 cm; the grenade's is 9 cm `one_FirePaper`), grey 68 -> 26, 200/s for 120 s
+from a 13 x 13 x 5 m volume 13 m up, 6 s life (~1200 live). At 30 m a 4 cm speck is ~1-2 px,
+so at x1 it is barely visible; the owner had not noticed it. Its desc asks for
+externalAcceleration (0, 0, 6500) at 0x68 (scene gravity (0, 0, -9.81) at scene desc 0x04);
+the grenade's asks for (0, 0, 6800) and the PPU video shows grenade debris falling, so the card
+did not apply it as an acceleration; the shim ignores it for both.
+
 ## v89j: the dust fall at the card's speed again (Claude, 2026-12-04)
 
 After comparing with `DustFall=0`, the owner asked for the PhysX dust back "with their
