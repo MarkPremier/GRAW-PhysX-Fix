@@ -152,6 +152,30 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89k: authored effects bounce as authored; DustFallSize (Claude, 2026-12-04)
+
+Authenticity audit (owner asked what else might be missing or not authentic):
+
+- Only four fluid effects are reachable from gameplay selectors: `GrenadeExplo_physx`,
+  `GrenadeLauncherExplo_physx`, `embassy_dustfall_physx` (only in quick.bundle's level data),
+  `heavy_bullet_sandbag_physx`. All four appear in the recordings (emitter speeds 600, 540,
+  600 / 20000 particles, 4.0 / 20 particles). `Dust`, `fluid_smoke`, `foam`,
+  `heatshimmer_physx`, `shrapnels` and the `*_test` effects are referenced by no selector.
+- Every recorded fluid desc has restPPM 50, motionLimitMultiplier 3.6 (offset 0x54), so the
+  card's cap is 3.6/50 x 120 = 8.64 m/s for all four (matching the video).
+- Not authentic by the owner's choice: `Stairs`, `CardFill`/level-ground fill. Tuned to the
+  PPU video instead of copied (grenades only): Damping 0.3 (game 0.6), Bounce 0 (game 0.3),
+  GroundStickiness 0.008 (game 0.02 at 60 Hz), Settle/Creep (2.8.3 has no static friction).
+- 2.3.3 NxFluidDesc: static restitution 0x74, static adhesion 0x78, dynamic restitution 0x7C,
+  dynamic adhesion 0x80 (recorded sandbag 0.1/0.8/0.5/0.5, dust fall 0.3/0.02/1/1). Note
+  `FD_LEGACY_ACCEL` (0x74) is really static restitution; the external acceleration is
+  0x68-0x70 (dust fall (0, 0, 6500)).
+
+v89k: authored effects take their own restitution (fd 0x90 static, 0xA0 dynamic) instead of
+`Bounce`/`ChunkBounce`; the grenades are unchanged. `[Effects] DustFallSize` multiplies the
+dust fall's sprite size in the render hook (fluid flagged `dustFall` in createEmitter: authored,
+>= 10000 particles, >= 5.5 s); the owner's game ini has 10 to see what the effect is.
+
 ## v89j: the dust fall at the card's speed again (Claude, 2026-12-04)
 
 After comparing with `DustFall=0`, the owner asked for the PhysX dust back "with their

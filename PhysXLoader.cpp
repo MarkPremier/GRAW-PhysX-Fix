@@ -75,6 +75,8 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define FD_DAMPING            0x64
 #define FD_STATIC_ADHESION    0x78
 #define FD_DYNAMIC_ADHESION   0x80
+#define FD_STATIC_RESTITUTION 0x74 /* v89k: recorded sandbag 0.1, dust fall 0.3 */
+#define FD_DYNAMIC_RESTITUTION 0x7C /* v89k: recorded sandbag 0.5, dust fall 1.0 */
 #define FD_SIM_METHOD         0x8C
 #define FD_LEGACY_ACCEL       0x74 /* historical ballistic fallback values */
 
@@ -193,6 +195,7 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
 static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
+static float    g_cfgDustFallSize = 1.0f;            /* v89k [Effects] DustFallSize: x the dust fall's sprite size (a look at it) */
 static int      g_cfgDustFall    = 1;                /* v89i [Effects] DustFall: 0 = no embassy dust fall (as without a PhysX card) */
 static int      g_cfgHitRange    = -1;               /* v89f [Effects] PhysXHitRange: bullet hits' PhysX effects up to N m (-1 game's 30 m, 0 any distance) */
 
@@ -334,6 +337,7 @@ struct EffectFluid233 {
     unsigned maxParticles, method;
     float restPpm, density, kernelRadius, stiffness, viscosity, damping;
     float staticAdhesion, dynamicAdhesion;
+    float staticRestitution, dynamicRestitution;   /* v89k */
 };
 
 typedef struct {
@@ -371,6 +375,7 @@ struct DummyFluid {
     float       gx, gy, gz;      /* gravity from desc (negligible) */
     EffectFluid233 effect;
     bool        hasDebrisEmitter;
+    bool        dustFall;       /* v89k: the embassy dust fall's fluid (DustFallSize) */
     SimParticle* parts;
     unsigned    nParts;
     DummyEmitter emitters[MAX_EMITTERS_PER_FLUID];
@@ -598,6 +603,14 @@ static BOOL IsOurFluidBuffer(void* buf) {
     if (!buf) return FALSE;
     for (int i = 0; i < MAX_FLUIDS; i++)
         if (g_fluids[i].inUse && g_fluids[i].hasDebrisEmitter && (void*)g_fluids[i].bufPos == buf) return TRUE;
+    return FALSE;
+}
+
+/* v89k: is `buf` the embassy dust fall's render buffer? (DustFallSize) */
+static BOOL IsDustFallBuffer(void* buf) {
+    if (!buf) return FALSE;
+    for (int i = 0; i < MAX_FLUIDS; i++)
+        if (g_fluids[i].inUse && g_fluids[i].dustFall && (void*)g_fluids[i].bufPos == buf) return TRUE;
     return FALSE;
 }
 
@@ -943,14 +956,22 @@ static void __fastcall Hook_Render(void* rs, void* edx, void* FE) {
                 *pH = sH * g_cfgSize;
                 sized = 1;
             }
+        } else if (g_cfgDustFallSize != 1.0f && IsDustFallBuffer(buf)) {   /* v89k: DustFallSize */
+            pW = (float*)((char*)rs + 0x24); pH = (float*)((char*)rs + 0x28);
+            sW = *pW; sH = *pH;
+            static int logged = 0;
+            if (!logged) { logged = 1; ShimLog("render: the embassy dust fall's sprites w=%.4f h=%.4f -> x%.1f (DustFallSize)", sW, sH, g_cfgDustFallSize); }
+            if (sW > 0.0f && sW < 1000.0f && sH > 0.0f && sH < 1000.0f) {
+                *pW = sW * g_cfgDustFallSize; *pH = sH * g_cfgDustFallSize; sized = 1;
+            }
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) { ours = 0; }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ours = 0; sized = 0; }
 
     g_realRender(rs, edx, FE);                       /* original render (outside SEH) */
 
-    if (ours) {
+    if (ours || sized) {
         __try {                                      /* restore for other effects */
-            *pRGB = sRGB; *pCurve = sCurve;
+            if (ours) { *pRGB = sRGB; *pCurve = sCurve; }
             if (sized) { *pW = sW; *pH = sH; }
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
@@ -1073,8 +1094,8 @@ static BOOL InstallEffSelHook() {
     target[5] = 0x90; target[6] = 0x90;
     VirtualProtect(target, 7, oldProtect, &oldProtect);
     FlushInstructionCache(GetCurrentProcess(), target, 7);
-    ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s; DustFall %d)", (DWORD)target, g_cfgHitRange,
-            g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance", g_cfgDustFall);
+    ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s; DustFall %d, DustFallSize x%.1f)", (DWORD)target, g_cfgHitRange,
+            g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance", g_cfgDustFall, g_cfgDustFallSize);
     return TRUE;
 }
 
@@ -1117,7 +1138,8 @@ static DummyFluid* AcquireFluid(const void* desc, void* scene) {
             SafeReadU(d + FD_MAXPARTICLES), SafeReadU(d + FD_SIM_METHOD),
             SafeReadF(d + FD_REST_PPM), SafeReadF(d + FD_REST_DENSITY), SafeReadF(d + FD_KERNEL_RADIUS),
             SafeReadF(d + FD_STIFFNESS), SafeReadF(d + FD_VISCOSITY), SafeReadF(d + FD_DAMPING),
-            SafeReadF(d + FD_STATIC_ADHESION), SafeReadF(d + FD_DYNAMIC_ADHESION)
+            SafeReadF(d + FD_STATIC_ADHESION), SafeReadF(d + FD_DYNAMIC_ADHESION),
+            SafeReadF(d + FD_STATIC_RESTITUTION), SafeReadF(d + FD_DYNAMIC_RESTITUTION)
         };
     }
 
@@ -2521,6 +2543,9 @@ static void EffectFluidDesc28(BYTE* fd, const EffectFluid233& effect, Burst28* f
         F28(fd, 0x94) = GroundFriction28(effect.staticAdhesion);
     if (effect.dynamicAdhesion >= 0.0f && effect.dynamicAdhesion <= 1.0f)
         F28(fd, 0xA4) = GroundFriction28(effect.dynamicAdhesion);
+    /* v89k: their own bounce, not the grenade-tuned Bounce / ChunkBounce */
+    if (effect.staticRestitution >= 0.0f && effect.staticRestitution <= 1.0f) F28(fd, 0x90) = effect.staticRestitution;
+    if (effect.dynamicRestitution >= 0.0f && effect.dynamicRestitution <= 1.0f) F28(fd, 0xA0) = effect.dynamicRestitution;
     U28(fd, 0xB4) = effect.method == 1 || effect.method == 4 ? effect.method : 2;
     U28(fd, 0xE0) = (DWORD)f->lifeOut28; U28(fd, 0xE4) = (DWORD)f->densityOut28;
     U28(fd, 0xFC) = 4; U28(fd, 0x100) = 4;
@@ -3055,9 +3080,9 @@ static int Start28Spawn() {
     }
     if (f->authored28)
         ShimLog("  fluid[%d] burst %d: authored effect pool=%u emitter=%u type=%u method=%u rate=%.1f/s "
-                "life=%.2f s launch=%.3f m/s damping=%.4f adhesion=(%.3f, %.3f)",
+                "life=%.2f s launch=%.3f m/s damping=%.4f adhesion=(%.3f, %.3f) bounce=(%.2f, %.2f)",
                 f->fidx, f->bidx, N, em->maxParticles, em->type, U28(fd, 0xB4), em->rate, f->lifeSeconds28,
-                f->emSpeed28, F28(fd, 0x6C), fl->effect.staticAdhesion, fl->effect.dynamicAdhesion);
+                f->emSpeed28, F28(fd, 0x6C), fl->effect.staticAdhesion, fl->effect.dynamicAdhesion, F28(fd, 0x90), F28(fd, 0xA0));
     else if (stream)
         ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, STREAM of %u particles at %.0f/s from the impact point "
                 "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) %s launch speed=%.2f m/s",
@@ -6306,6 +6331,7 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         }
         e->authored = desc && !IsTunedDebrisEffect(f->effect, *e);
         if (!e->authored) f->hasDebrisEmitter = true;
+        if (e->authored && e->maxParticles >= 10000 && e->life >= 5.5f) f->dustFall = true;   /* v89k */
         e->accum   = 0.0f;
         e->emitted = 0;
         /* Find the real floor under the blast so debris falls to the ground
@@ -7052,6 +7078,8 @@ static void LoadConfig(const char* exeDir) {
     GetPrivateProfileStringA("Debris", "StairRise", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.10f && x <= 0.50f) g_cfgStairRise = x; }
     g_cfgDustFall = GetPrivateProfileIntA("Effects", "DustFall", 1, ini) != 0;    /* v89i */
+    GetPrivateProfileStringA("Effects", "DustFallSize", "", v, sizeof(v), ini);    /* v89k */
+    if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 50.0f) g_cfgDustFallSize = x; }
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
@@ -7083,7 +7111,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89j for GRAW ([Effects] DustFall; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89k for GRAW (authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
