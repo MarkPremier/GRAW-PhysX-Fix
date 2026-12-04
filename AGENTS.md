@@ -488,6 +488,30 @@ The plan approved by the owner has four steps:
   - Log line: "ground = the card's own triangles: N of the game's PPU bake K (of M;
     S turned from Y-up) + level triangles ..., X more (D already in the bake) ...".
 
+### v71 test (2026-12-04, recording `PhysXRecord-20261204-111451`)
+
+- **Cars:** debris no longer passes through them. Every burst had a non-zero soup count,
+  including the first. "Already in the bake" was mostly 0: where the bake covers the
+  road, its strips and the level triangles differ slightly, so both are kept.
+- **Lines of debris "across a seam"** (also visible in the v69/v70 recordings):
+  - In `topdown.py`, dense, lower (blue) lines, 20 m and longer.
+  - They are real valleys in GRAW's road triangles, not prism cracks. At
+    (126.2, −381.5) the road falls 5.5 cm per metre from both sides to x = 126.234.
+    At (167.1, −373.0) it has two dips, 5–8 cm deep, at y −0.7 and +1.8 from the
+    blast.
+  - The particles sit exactly in the valley bottoms. Bakes 1, 4 and 5 contain the
+    same sloped strips, so the card's debris lay on them too.
+- **`tools/physx28-probe/probe19.cpp`** (a V-valley of two tilted static boxes, 600
+  particles at 6 m/s) reproduces it:
+  - current settings (friction 0.008, damping 0.3): 19% end in the valley bottom by
+    5 s, still sliding at 0.5 m/s;
+  - the game's own numbers (0.02, 0.6): 22%, with a shorter spread.
+  - The 2.8.3 software fluid ignores every candidate static-friction field (fd 0x88,
+    0x8C, 0x98, 0x9C, 0xA8, 0xAC give identical runs), so a slow fleck can't be held
+    on a slope.
+  - Any fix would be non-authentic: flatten shallow cross-slopes in the prisms, or
+    freeze slow grounded particles from the shim.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:

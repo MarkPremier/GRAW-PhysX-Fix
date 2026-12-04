@@ -1,0 +1,99 @@
+// Probe 19 (v71): debris in a road's drainage valley. Two static boxes make a V along z
+// (each side rising `slope` per metre, like GRAW's road at 126,-381); 600 particles are
+// thrown out from a blast at x = bx. Prints spread, speed and how many sit in the
+// valley bottom, for sliding friction (fd 0x94), static friction (fd 0x98) and damping.
+// Usage: probe19 friction staticFriction damping slope bx [fdOffsetHex value]
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#define VT(o,i) ((*(void***)(o))[i])
+#define U(p,o) (*(uint32_t*)((char*)(p)+(o)))
+#define F(p,o) (*(float*)((char*)(p)+(o)))
+typedef void*   (__cdecl    *NpCreate_t)(uint32_t, void*, void*, const void*, uint32_t*);
+typedef void*   (__fastcall *Create_t)(void*, void*, const void*);
+typedef void    (__fastcall *Sim_t)(void*, void*, float);
+typedef uint8_t (__fastcall *Fetch_t)(void*, void*, uint32_t, uint32_t, uint32_t*);
+typedef void    (__fastcall *Rel_t)(void*, void*, void*);
+class Stream { public:
+    virtual void reportError(int c, const char* m, const char*, int) { printf("  [err %d] %s\n", c, m ? m : ""); }
+    virtual int  reportAssertViolation(const char* m, const char*, int) { printf("  [assert] %s\n", m ? m : ""); return 0; }
+    virtual void print(const char* m) { printf("  [physx] %s\n", m ? m : ""); } };
+#pragma pack(push, 4)
+class BoxDesc { public:
+    virtual ~BoxDesc() {} virtual void setToDefault() {} virtual bool isValid() const { return true; } virtual uint32_t checkValid() const { return 0; }
+    uint32_t type; float localPose[12]; uint32_t shapeFlags; uint16_t group, materialIndex; void* ccdSkeleton;
+    float density, mass, skinWidth; void* userData; const char* name; uint32_t groupsMask[4]; uint32_t ncct; float dims[3];
+    BoxDesc(const float c[3], const float h[3], float ang = 0.f) {
+        type = 2; memset(localPose, 0, sizeof localPose); localPose[8] = 1.f;
+        localPose[0] = cosf(ang); localPose[1] = -sinf(ang); localPose[3] = sinf(ang); localPose[4] = cosf(ang);
+        localPose[9] = c[0]; localPose[10] = c[1]; localPose[11] = c[2];
+        shapeFlags = 8; group = 0; materialIndex = 0; ccdSkeleton = NULL; density = 1.f; mass = -1.f; skinWidth = -1.f;
+        userData = NULL; name = NULL; memset(groupsMask, 0, sizeof groupsMask); ncct = 0; memcpy(dims, h, 12); } };
+#pragma pack(pop)
+static void* sdk;
+static void* MakeScene() {
+    static uint8_t sd[0xA4]; memset(sd, 0, sizeof sd);
+    F(sd, 4) = -9.8f; F(sd, 0x2C) = 1.f / 60; U(sd, 0x30) = 8; U(sd, 0x44) = 0;     // no ground plane: boxes only
+    U(sd, 0x58) = 2; U(sd, 0x68) = 2; U(sd, 0x74) = 2; U(sd, 0x80) = 5; U(sd, 0x84) = 4; U(sd, 0x8C) = 100; U(sd, 0xA0) = 32;
+    return ((Create_t)VT(sdk, 4))(sdk, 0, sd);
+}
+static void AddBox(void* scene, const float c[3], const float h[3], float ang) {      // static, turned about z
+    BoxDesc box(c, h, ang); void* shapes[1] = { &box }; static uint8_t ad[0x70]; memset(ad, 0, sizeof ad);
+    F(ad, 0x00) = 1; F(ad, 0x10) = 1; F(ad, 0x20) = 1; U(ad, 0x54) = 1;
+    U(ad, 0x58) = (uint32_t)&shapes[0]; U(ad, 0x5C) = (uint32_t)&shapes[1]; U(ad, 0x60) = (uint32_t)&shapes[1];
+    if (!((Create_t)VT(scene, 7))(scene, 0, ad)) printf("  [createActor FAILED]");
+}
+const int N = 600; static float ip[N*3], iv[N*3], op[N*3], ov[N*3]; static uint32_t nIn, nOut, oid[N];
+int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    float fric = argc > 1 ? (float)atof(argv[1]) : 0.008f, sfric = argc > 2 ? (float)atof(argv[2]) : 0.f;
+    float damp = argc > 3 ? (float)atof(argv[3]) : 0.3f, slope = argc > 4 ? (float)atof(argv[4]) : 0.055f;
+    float bx = argc > 5 ? (float)atof(argv[5]) : 0.f;
+    int xo = argc > 6 ? (int)strtol(argv[6], NULL, 16) : 0; float xv = argc > 7 ? (float)atof(argv[7]) : 0.f;   // extra fd float
+    LoadLibraryA("C:/Program Files (x86)/NVIDIA Corporation/PhysX/Common/cudart32_65.dll");
+    HMODULE h = LoadLibraryA("C:/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/v2.8.3/PhysXCore.dll");
+    Stream st; uint32_t sdkd[16] = { 0x10000, 256, 2048, 0, 1 }, err = 0;
+    sdk = ((NpCreate_t)GetProcAddress(h, "NpCreatePhysicsSDK"))(0x02080300, NULL, &st, sdkd, &err);
+    void* sc = MakeScene();
+    const float a = atanf(slope), ca = cosf(a), sa = sinf(a), hh[3] = { 10.f, 0.5f, 20.f };
+    { float c[3] = {  10 * ca + 0.5f * sa, 10 * sa - 0.5f * ca, 0 }; AddBox(sc, c, hh,  a); }   // x > 0 rises with x
+    { float c[3] = { -10 * ca - 0.5f * sa, 10 * sa - 0.5f * ca, 0 }; AddBox(sc, c, hh, -a); }   // x < 0 rises with -x
+    srand(1);
+    for (int i = 0; i < N; i++) {
+        float x, y, z; do { x = rand() / (float)RAND_MAX * 2 - 1; y = rand() / (float)RAND_MAX * 2 - 1; z = rand() / (float)RAND_MAX * 2 - 1; } while (x*x+y*y+z*z > 1);
+        ip[i*3] = bx + x * 0.35f; ip[i*3+1] = 0.6f + slope * fabsf(bx) + y * 0.35f; ip[i*3+2] = z * 0.35f;
+        float dx = x * 1.8f, dz = z * 1.8f, dy = 0.6f + 0.9f * (0.5f + 0.5f * y), l = sqrtf(dx*dx + dy*dy + dz*dz) + 1e-4f;
+        float s = 6.f * (0.9f + 0.2f * rand() / (float)RAND_MAX);
+        iv[i*3] = dx / l * s; iv[i*3+1] = dy / l * s; iv[i*3+2] = dz / l * s;
+    }
+    nIn = N;
+    static uint8_t fd[0x160]; memset(fd, 0, sizeof fd);
+    U(fd, 0) = (uint32_t)&nIn; U(fd, 4) = (uint32_t)ip; U(fd, 8) = (uint32_t)iv; U(fd, 0x20) = 12; U(fd, 0x24) = 12;
+    U(fd, 0x40) = N; F(fd, 0x48) = 20; F(fd, 0x4C) = 1000; F(fd, 0x50) = 1.2f; F(fd, 0x54) = 7; F(fd, 0x58) = 0.12f; U(fd, 0x5C) = 16;
+    F(fd, 0x60) = 20; F(fd, 0x64) = 6; F(fd, 0x6C) = damp; F(fd, 0x84) = 1;
+    F(fd, 0x90) = 0; F(fd, 0x94) = fric; F(fd, 0x98) = sfric; F(fd, 0xA0) = 0; F(fd, 0xA4) = 0.02f;
+    F(fd, 0xB0) = 0.2f; U(fd, 0xB4) = 2; U(fd, 0xB8) = 3;
+    if (xo) F(fd, xo) = xv;
+    U(fd, 0xD4) = (uint32_t)&nOut; U(fd, 0xD8) = (uint32_t)op; U(fd, 0xDC) = (uint32_t)ov; U(fd, 0xE8) = (uint32_t)oid;
+    U(fd, 0xF4) = 12; U(fd, 0xF8) = 12; U(fd, 0x104) = 4; U(fd, 0x13C) = 0x09;
+    if (!((Create_t)VT(sc, 126))(sc, 0, fd)) { printf("fluid FAILED\n"); return 1; }
+    printf("friction %.3f static %.3f damping %.2f slope %.3f blast x %.1f\n", fric, sfric, damp, slope, bx);
+    printf("   t   r50   r90 |  v50 | in valley (|x|<0.15)  y-slope*|x| median\n");
+    for (int f = 1; f <= 300; f++) {
+        ((Sim_t)VT(sc, 140))(sc, 0, 1.f / 60); uint32_t es = 0; ((Fetch_t)VT(sc, 142))(sc, 0, 1, 1, &es);
+        if (f % 30 == 0 || f == 270) {
+            static float r[N], v[N], dy[N]; int n = nOut, nv = 0;
+            for (int i = 0; i < n; i++) { float x = op[i*3] - bx, z = op[i*3+2]; r[i] = sqrtf(x*x + z*z);
+                v[i] = sqrtf(ov[i*3]*ov[i*3] + ov[i*3+1]*ov[i*3+1] + ov[i*3+2]*ov[i*3+2]);
+                dy[i] = op[i*3+1] - slope * fabsf(op[i*3]); if (fabsf(op[i*3]) < 0.15f) nv++; }
+            auto cmp = [](const void* a, const void* b) { float d = *(float*)a - *(float*)b; return d < 0 ? -1 : d > 0; };
+            qsort(r, n, 4, cmp); qsort(v, n, 4, cmp); qsort(dy, n, 4, cmp);
+            printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f\n", f / 60.0f, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2]);
+        }
+    }
+    return 0;
+}
