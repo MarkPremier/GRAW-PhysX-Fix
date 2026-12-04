@@ -29,8 +29,9 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   `PhysXLoader.dll.v84`. The game INI still uses `Style=card`. All these commits are
   local and the owner handles gameplay testing.
 - The owner reported that v84 improved visibility, then noticed flecks dropping
-  to the bottom of a kerb in a single frame. v85 has passed the build and a
-  synthetic kerb regression. The same Guardrail 9 shots still need a gameplay check.
+  to the bottom of a kerb in a single frame. The owner reported that v85 looks
+  good after the gameplay retest. The x86 build and synthetic kerb regression
+  also passed.
 - Keep the card path based on GRAW's supplied collision. The owner explicitly
   asked to stop building barriers from ray hits. The CPU shim still uses one
   safety plane. Ground rays for v83–v85 correct the rendered height only.
@@ -65,17 +66,18 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   floor samples per burst by frame 300, with safety planes from about −0.13 m to
   −0.53 m. A copy of the shim log is in
   `%TEMP%\graw-v76-review\PhysXShim-v84-guardrail9.log`.
+- The v85 retest is `PhysXRecord-20261204-150922.bin` and its companion log.
+  It captured eight bursts, including Guardrail 9 and the colonnade. The v85
+  `PhysXShim.log` reported zero exceptions at shutdown.
 - The temporary x86 harness at `%TEMP%\graw-v76-review\guardrail-kerb-fall.cpp`
   exercised the actual ground helpers with a stubbed game raycast. It covered
   first-draw recovery of 1,800 flecks, a 10 cm step down at 60 and 120 Hz, a missing
   lower sample, a slope, cached misses, an airborne fleck and the legacy allowance.
   The 10 cm drop took about 0.14 s, within one frame of the analytic result. The
-  0.40 m patches still approximate where the particle leaves the edge. Use the
-  Guardrail 9 retest to judge whether that approximation is visible.
-- Check the same kerb at a shallow view in v85, including blasts on the pavement
-  and higher up on the wall. Look for immediate visibility followed by a visible
-  descent to the road. The colonnade opening and genuine raised kerbs are useful
-  comparison cases if the next change touches collision geometry.
+  0.40 m patches still approximate where the particle leaves the edge.
+- For future collision changes, compare against this retest. Check immediate
+  visibility and descent to the road at Guardrail 9 and whether debris still
+  crosses the colonnade opening. Include blasts higher up on the wall.
 
 ## Historical state at v75 (2026-12-04)
 
