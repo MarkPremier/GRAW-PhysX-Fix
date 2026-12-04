@@ -538,6 +538,20 @@ The plan approved by the owner has four steps:
 - 0–16 flecks per blast were knocked loose again by chunks.
 - No ray-map fallbacks.
 
+- **Bake vs level triangles** (blast 162.2, −364.5, bake 4, scene[0]):
+  - 53% of road points agree within 1 mm; the fitted offset is already the best (a
+    ±5 m search found nothing better).
+  - The large differences are real content differences, not misalignment:
+    - cars' bottom plates in the bake (z 0..0.06 over a road at −0.15);
+    - the map's pavement over the bake's road strips.
+  - Keeping both (their union) is right.
+- **Option 2 (flatten shallow slopes for the debris) was not built.** The dips are
+  5–8 cm deep; small kerbs are ~10 cm (−0.13 → −0.03 at 167.1, −373.0).
+  - Flattening by height would merge small kerbs too.
+  - Flattening each triangle level leaves 3–5 cm steps at its edges, worse than the
+    1–2 cm steps that made v66/v67 debris stop in squares and lines.
+  - v72's settling handles the dips instead.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:
