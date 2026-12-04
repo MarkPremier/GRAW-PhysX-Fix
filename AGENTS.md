@@ -10,7 +10,7 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the owner's real e-mail address in commits, files or requests.
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
   every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
-  The latest release is v86b (2026-12-04, owner-tested; zip built into dist/ from
+  The latest release is v89k (2026-12-05, owner-tested; zip built into dist/ from
   PhysXLoader.dll, PhysXShim.ini and release/*). Later work is local until asked.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
@@ -27,7 +27,7 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 ## v87: authored fluid effects (2026-12-04)
 
 - v87 (`01ed906`) is installed locally as `PhysXLoader.real.dll`. The rollback
-  is `PhysXLoader.dll.v86b`. The public release tag is still v86b.
+  is `PhysXLoader.dll.v86b`. The public release tag was still v86b then (v89k released 2026-12-05).
 - The v86b baseline `PhysXRecord-20261204-174028.bin` captured the embassy dust
   emitter at 648.074 s. Its descriptor confirmed a pool of 20,000, SPH mode,
   200 particles per second, six-second particle life and damping 1.0.
