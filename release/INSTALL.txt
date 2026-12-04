@@ -1,4 +1,4 @@
-Ghost Recon Advanced Warfighter -- PhysX fix v89k (no AGEIA PhysX card needed)
+Ghost Recon Advanced Warfighter -- PhysX fix v89q (no AGEIA PhysX card needed)
 ==============================================================================
 
 Runs GRAW's PhysX effects on a modern PC without the old AGEIA PhysX card.

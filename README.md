@@ -5,7 +5,7 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current version: **v89k**, also the latest release.
+Current version: **v89q**, also the latest release.
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
@@ -152,7 +152,7 @@ line shows the values in use.
 | `StairRise` | 0.25 | Height of one cut step in metres (0.10-0.50); each ramp's height is split evenly. |
 | `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |
 | `[Effects] DustFall` | 1 | The embassy's PhysX dust fall (Mission 3). 1 = shown, as on the AGEIA card; 0 = not shown, as without a PhysX card (the game has no plain version of it) (v89i). |
-| `[Effects] DustFallSize` | 1 | Multiplies the embassy dust fall's sprite size, to get a good look at it (0.1–50; 1 = as authored) (v89k). |
+| `[Effects] DustFallSize` | 1.5 | Multiplies the embassy dust fall's sprite size (0.1–50; 1 = as authored). Default 1.5 since v89q, a little easier to see (v89k). |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 

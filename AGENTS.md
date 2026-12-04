@@ -10,7 +10,7 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the owner's real e-mail address in commits, files or requests.
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
   every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
-  The latest release is v89k (2026-12-05, owner-tested; zip built into dist/ from
+  The latest release is v89q (2026-12-05, owner-tested; zip built into dist/ from
   PhysXLoader.dll, PhysXShim.ini and release/*). Later work is local until asked.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
@@ -171,6 +171,12 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
   the xml float reader 0x40CDA0) and on the spawn update 0x54FA80 were never called.
 - Unexplored: the pooled path (`SimplePooledUnitTypes::update(Viewers, float)` per the debug
   type info in quick.bundle) and level-baked brush data.
+
+## v89q: DustFallSize defaults to 1.5 (Claude, 2026-12-05)
+
+Owner tried 2 and 1, then chose 1.5 as the default (released as v89q). Only the default
+changed: `g_cfgDustFallSize`, PhysXShim.ini, README. v89l-v89p were the reverted
+rubble draw-distance experiments, hence the jump.
 
 ## v89k: authored effects bounce as authored; DustFallSize (Claude, 2026-12-04)
 
