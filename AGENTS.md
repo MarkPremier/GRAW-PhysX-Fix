@@ -552,6 +552,19 @@ The plan approved by the owner has four steps:
     1–2 cm steps that made v66/v67 debris stop in squares and lines.
   - v72's settling handles the dips instead.
 
+### v73: the card's speed limit (owner asked to try it)
+
+- GRAW's fluid desc has motionLimitMultiplier 3.6 at restPPM 50, in scenes stepped at
+  a fixed 1/60 s. That is 7.2 cm a step, or 4.32 m/s: the emitter's 6 m/s throw was cut
+  to that on the first step, and so were falls.
+- The shim's 2.8 scene also steps at a fixed 1/60 s, so the 2.8 motion limit (fd 0x54,
+  ×(1/restPPM) per step) is set to `SpeedCap / 60 × 20`. Ini `SpeedCap` (default 4.32;
+  0 = v72's limit of 7 ≈ 21 m/s).
+- probe19 on flat ground (with settling):
+  - r50 7.5 → 4.7 m and r90 8.9 → 5.5 m, so about 2.6× denser;
+  - everything settled by ~3.5 s instead of ~4.5 s.
+- Backup of v72: `PhysXLoader.dll.v72`.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:

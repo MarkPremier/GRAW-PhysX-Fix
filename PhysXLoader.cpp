@@ -154,6 +154,11 @@ static float    g_cfgDamping     = -1.0f;            /* v64 Damping (-1 = compil
  * driving it), stops and is drawn where it stopped. */
 static float    g_cfgSettle      = 0.3f;             /* SettleSpeed, m/s (0 = off) */
 static float    g_cfgCreep       = 1.0f;             /* CreepSpeed, m/s (0 = off) */
+/* v73: the card's speed limit. GRAW's fluid desc asks for motionLimitMultiplier 3.6 at
+ * restParticlesPerMeter 50 in scenes stepped at a fixed 1/60 s, so no fleck moved more
+ * than 3.6 x 2 cm = 7.2 cm a step: 4.32 m/s -- the emitter's 6 m/s throw was cut to that
+ * on the first step, and falls too. probe19 (flat): r50 7.5 -> 4.7 m, r90 8.9 -> 5.5 m. */
+static float    g_cfgSpeedCap    = 4.32f;            /* SpeedCap, m/s (0 = v72's ~21 m/s) */
 static int      g_cfgChunks      = 1;                /* v51 ChunkCollision: debris collides with the game's flying chunks */
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
@@ -2612,7 +2617,8 @@ static int Start28Spawn() {
     U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
     U28(fd, 0x20) = 12; U28(fd, 0x24) = 12;                               /* initialParticleData */
     U28(fd, 0x40) = N; F28(fd, 0x48) = F28_REST_PPM; F28(fd, 0x4C) = 1000.0f; F28(fd, 0x50) = 1.2f;
-    F28(fd, 0x54) = F28_MOTION_LIMIT; F28(fd, 0x58) = 0.12f; U28(fd, 0x5C) = 16;
+    F28(fd, 0x54) = g_cfgSpeedCap > 0.0f ? g_cfgSpeedCap / 60.0f * F28_REST_PPM : F28_MOTION_LIMIT;   /* v73: per 1/60 s step */
+    F28(fd, 0x58) = 0.12f; U28(fd, 0x5C) = 16;
     F28(fd, 0x60) = F28_STIFFNESS; F28(fd, 0x64) = F28_VISCOSITY;
     F28(fd, 0x6C) = g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING;   /* v64: damping (game: 0.6) */
     F28(fd, 0x84) = 1.0f;                                                 /* projection plane normal +Y */
@@ -5533,6 +5539,9 @@ static const char* k_iniTemplate =
     "; slope is pulling it -- stops too, so debris doesn't drain into the road's drainage\n"
     "; dips and lie there in lines (v72; 0 = off, debris creeps downhill)\n"
     "CreepSpeed=1.0\n"
+    "; fastest a fleck may move (m/s); 4.32 = the AGEIA card's limit for GRAW's debris, which\n"
+    "; also cut the 6 m/s throw (a tighter, denser patch); 0 = no real limit (v72)\n"
+    "SpeedCap=4.32\n"
     "; 1 = debris bounces off the game's own flying chunks and piles against them (v51)\n"
     "ChunkCollision=1\n"
     "; ball = a dense burst of debris (default); stream = debris streams out of the\n"
@@ -5582,6 +5591,8 @@ static void LoadConfig(const char* exeDir) {
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 3.0f) g_cfgSettle = x; }
     GetPrivateProfileStringA("Debris", "CreepSpeed", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 3.0f) g_cfgCreep = x; }
+    GetPrivateProfileStringA("Debris", "SpeedCap", "", v, sizeof(v), ini);              /* v73 */
+    if (v[0]) { float x = (float)atof(v); if (x == 0.0f || (x >= 1.0f && x <= 21.0f)) g_cfgSpeedCap = x; }
     g_cfgChunks  = GetPrivateProfileIntA("Debris", "ChunkCollision", 1, ini) != 0;
     GetPrivateProfileStringA("Debris", "Style", "", v, sizeof(v), ini);
     if (v[0]) { if (!_stricmp(v, "ball")) g_cfgStyle = 0; else if (!_stricmp(v, "stream")) g_cfgStyle = 1; }
@@ -5589,14 +5600,14 @@ static void LoadConfig(const char* exeDir) {
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f ChunkCollision=%d Style=%s LevelMesh=%d Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d Style=%s LevelMesh=%d Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_SLOPE_ADHESION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
-            g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgSettle, g_cfgCreep, g_cfgChunks,
+            g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
             g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgProfile, g_cfgTrace);
 }
 
@@ -5616,7 +5627,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v72 for GRAW (debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v73 for GRAW (the card's 4.3 m/s speed limit; debris collides with the triangles the game bakes for the AGEIA card, then the level triangles around them, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, flat ground and kerb ramps snapped together, full 5 s life, no bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
