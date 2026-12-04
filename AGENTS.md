@@ -22,7 +22,62 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
   has no PPU card.
 
-## Current state (v75, 2026-12-04)
+## Handover to Claude (v85, 2026-12-04)
+
+- The x86 v85 build (`7c55a7f`) is installed as `PhysXLoader.real.dll` in the game
+  folder. `PhysXLoader.dll` is the pass-through recorder. The rollback is
+  `PhysXLoader.dll.v84`. The game INI still uses `Style=card`. All these commits are
+  local and the owner handles gameplay testing.
+- The owner reported that v84 improved visibility, then noticed flecks dropping
+  to the bottom of a kerb in a single frame. v85 has passed the build and a
+  synthetic kerb regression. The same Guardrail 9 shots still need a gameplay check.
+- Keep the card path based on GRAW's supplied collision. The owner explicitly
+  asked to stop building barriers from ray hits. The CPU shim still uses one
+  safety plane. Ground rays for v83–v85 correct the rendered height only.
+
+### Changes since Claude's v75 handoff
+
+| Build | Commit | Change |
+| --- | --- | --- |
+| v76 | `1b6d0ab` | Default 120 Hz PhysX debris steps, configurable from 60 to 240. Rescaled the motion limit and ground stickiness per substep. Set moving chunk bounce and stickiness to 0.1. Updated probe19 for the new timing and contact values. |
+| v77 | `431535d` | Applied the measured 8.64 m/s at emission in card mode. An upper speed limit alone let the converted game emitter launch slower. Added a kerb case to probe19. The PPU recording provided the speed estimate. Its hardware step rate remains unverified. |
+| v78 | `02f72d1` | Restored floor coverage where the first authentic-collision pass left gaps and filtered unverified ray-built walls. The owner could see the flecks again and still reported lines of debris at seams. |
+| v79 | `32a2bdd` | Tightened the fallback wall filter and moved fixed geometry to static contact so moving chunk restitution applied to moving pieces. |
+| v80 | `e39035d` | Suppressed ray-built wall proxies overlapping the game's bake radius. Their proposed width could close an opening the bake left clear. |
+| v81 | `c95f71c` | Found two vertical faces in the captured colonnade bake at X −105.25 and −104.75. `HasWalkwayFaces28` requires the matching pair before `RemoveWalkwayCollision28` trims the faces across the open paving. Preserves the short section at the end. This level-specific repair has no dependency on the height of the impact. |
+| v82 | `179e911` | Card mode uses the applicable PPU triangle bake and exact static shapes mirrored from the owning scene. When the bake is unavailable it can use registered level triangles, mirrored shapes and its safety plane. Card mode skips the ray-built wall and cell paths and their replay cache. The legacy `stream` and `ball` paths retain them. The colonnade repair still applies. |
+| v83 | `3adde43` | Guardrail 9 flecks could settle under pavement on the lower safety plane. Extended draw-only recovery to a maximum 0.70 m above the plane and 0.08 m above the measured blast floor. It still used the old 32-ray-per-frame allowance and some flecks flickered while waiting for a sample. |
+| v84 | `e713078` | For deep card gaps, `CardGroundDraw28` samples each 0.40 m patch on its first use and shares the height and normal among the flecks. Cached misses avoid redundant rays. The deeper card correction has no per-particle quota. Raised the card startup budget from 2 to 4 ms while keeping staged setup. |
+| v85 | `7c55a7f` | `CardDrawFall28` remembers the visible height of lifted flecks by PhysX particle ID. When the target height falls, it descends at 9.8 m/s² and lands at the new target. The first ground lift and a higher target still apply immediately. The change runs after `NeedsGroundDrawCheck28` in `TickBurst28` and affects rendered Z only. |
+
+### Reference captures and verification
+
+- Original AGEIA PPU video is `C:\Users\spark\Desktop\Recording 2026-12-03 234615.mp4`.
+  Owner's local comparison is `Recording 2026-12-04 133456.mp4` and the colonnade
+  repro is `Recording 2026-12-04 140952.mp4` in the same folder.
+- v83 recorder `PhysXRecord-20261204-145506.bin` in the game folder recorded the
+  first 50 flecks 15–36 ms from emitter creation on two Guardrail 9 shots near
+  (162, −381). The shim recorded a safety plane near −0.16 m and a measured floor
+  near 0 m. Grouping the recorded flecks into 0.40 m patches gave a peak of 15 new
+  patches per frame per shot. This motivated the shared ground queries.
+- v84 recorder `PhysXRecord-20261204-150259.bin` and its companion log cover six
+  Guardrail 9 bursts. The corresponding `PhysXShim.log` showed 1,446–2,084 shared
+  floor samples per burst by frame 300, with safety planes from about −0.13 m to
+  −0.53 m. A copy of the shim log is in
+  `%TEMP%\graw-v76-review\PhysXShim-v84-guardrail9.log`.
+- The temporary x86 harness at `%TEMP%\graw-v76-review\guardrail-kerb-fall.cpp`
+  exercised the actual ground helpers with a stubbed game raycast. It covered
+  first-draw recovery of 1,800 flecks, a 10 cm step down at 60 and 120 Hz, a missing
+  lower sample, a slope, cached misses, an airborne fleck and the legacy allowance.
+  The 10 cm drop took about 0.14 s, within one frame of the analytic result. The
+  0.40 m patches still approximate where the particle leaves the edge. Use the
+  Guardrail 9 retest to judge whether that approximation is visible.
+- Check the same kerb at a shallow view in v85, including blasts on the pavement
+  and higher up on the wall. Look for immediate visibility followed by a visible
+  descent to the road. The colonnade opening and genuine raised kerbs are useful
+  comparison cases if the next change touches collision geometry.
+
+## Historical state at v75 (2026-12-04)
 
 - **Installed:**
   - `PhysXLoader.real.dll` = v75, behind the recorder.
