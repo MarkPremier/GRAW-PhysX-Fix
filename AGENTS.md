@@ -173,6 +173,16 @@ Then (owner asked) `rubble_range.py clutter 4900 5000` set `mass_object_brush_sm
 (grass, flyers, litter: 4 copies, plain + compiled, both bundles) to 49/50 m too; `clutter
 1700 1800` restores the game's own. `mass_object_brush_medium` (34/35 m) is unchanged.
 
+Owner: no change in game. Reason: data/units was compiled with the `xi:include`s already
+resolved, so each compiled units file (binary XML: `XML`, version byte, string count, strings,
+then nodes) has its own `spawn` / `in` / `1700` / `out` / `1800` / `pool` strings; the macro
+text and data/units/mass.xml in the bundles are leftover sources. `rubble_range.py baked 4900
+5000` rewrites the 1700/1800 strings in the three compiled units files that have them
+(patch.bundle 0x54130 physx rubble; quick.bundle 0xAE0170 brushes incl. grass, litter,
+b_debris; quick.bundle 0xB663FC older physx copy) and logs offsets to
+tools/rubble_range_baked.json (local, not committed); `baked restore` undoes it. Applied
+2026-12-05, untested.
+
 ## v89m: debris diagnostics every 2 s (Claude, 2026-12-04)
 
 v89l did not stop the pop-in (owner's test; the session ended 9 s after the blast, before
