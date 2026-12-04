@@ -152,6 +152,40 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89e: flat ground near a wall hit; ground from the game's rays as the last resort (Claude, 2026-12-04)
+
+- **Installed:** v89e, rollback `PhysXLoader.real.dll.v89d`. Not yet tested in game.
+- **Owner's report on v89d:** "no change when shooting the wall".
+- **Why (v89d log 19:46:11 / :26):** launcher hits 6-7 m up the wall over the flat 4.0 m
+  terrace at x = -12. The only scenes that covered the blast fit "flat" (291 vs 289 at
+  0.3 m off). The safety plane was at 4.00 (all 16 ring rays at 4.5 / 9 m found terrace),
+  and a PhysX plane pushes anything below it up onto it: flecks reaching the stairs 12 m
+  away sat on the plane above them.
+- **Offline check** (scratchpad `flatsim.py` / `flatsim2.py`, recording
+  `PhysXRecord-20261204-194541.bin`, truth = scene 0x39E93EC8 at its pinned offset
+  (-12.310, 1.948)): with a scene that has the stairs, the cells alone pin the fit
+  (margin 14-19) and 1 m far rays pin it strongly (54-92). The scene the game offered
+  (0x39DEC980) has no stairs near: cells margin 2; with far rays margin 7, and its best
+  offset moved 1.9 m. So far rays only help when the scene has the features.
+- **What v89e does:**
+  - `CardFillRaysFar28`: when a wide fit is "flat", 1 m rays from 7 to 14 m out are added
+    and the same fit is run again, needing a margin of 12 or 2% of the inliers.
+  - A known offset no longer needs the flatness test when its content is known to be
+    the one pinned: the kept copy (`LVL_KEEP`), and a slot's last offset while it holds the
+    same set (`g_cardLast28[].seq/scene`).
+  - Card mode casts a third ring of 8 rays at 13.5 m for the safety plane, so a terrace's
+    plane goes under the stairs and street beside it.
+  - `RayGround28`: card bursts (not authored effects) with bake holes and no level
+    triangles get ground from the game's own ground rays on a 1 m grid out to 14 m (about
+    700 rays; two triangles per square whose corners are within 1.2 m). With a bake it goes
+    through the v86 hole fill (`FillPrep28` / `FillTri28`); stairs ramps in it get steps. A
+    later rebuild (v88b/v89d retry) replaces it. Log `ground from the game's own rays`.
+- **What the AGEIA card did there (owner asked):** it had only the game's bake (18
+  triangles for these hits, inside the ~6 m mirror radius) and the mirrored shapes.
+  Flecks flying beyond that had nothing to land on, so they would most likely have fallen
+  through the stairs and vanished; floating is the shim's safety plane, and the level and
+  ray ground beyond the bake go further than the card did.
+
 ## v89d: wait for the blast's own chunk scenes instead of fitting stale ones (Claude, 2026-12-04)
 
 - **Installed:** v89d, rollback `PhysXLoader.real.dll.v89c`. Not yet tested in game.
