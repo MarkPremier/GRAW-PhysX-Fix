@@ -30,8 +30,14 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   is `PhysXLoader.dll.v86b`. The public release tag is still v86b.
 - The v86b baseline `PhysXRecord-20261204-174028.bin` captured the embassy dust
   emitter at 648.074 s. Its descriptor confirmed a pool of 20,000, SPH mode,
-  200 particles per second, six-second particle life and damping 1.0. The v87
-  gameplay comparison at the same trigger is pending.
+  200 particles per second, six-second particle life and damping 1.0.
+- The v87 retest `PhysXRecord-20261204-175411.bin` ran the same emitter twice at
+  the same position. Both used the authored settings and launched at 6 m/s.
+  The recorder sampled 601 and 598 live particles about three seconds in, with
+  peaks of 959 and 950. Median solver density at three seconds was 906.64 in
+  both runs. The v86b baseline wrote a constant density of 1. The v87 session
+  logged zero exceptions at shutdown. Comparison footage from the original
+  AGEIA card for this embassy effect is still unavailable.
 - `AcquireFluid` reads the 2.3.3 creation descriptor and `Hook_CreateEmitter`
   captures the emitter descriptor. `IsTunedDebrisEffect` recognizes the grenade
   and launcher signature found across the existing recordings. These still use
