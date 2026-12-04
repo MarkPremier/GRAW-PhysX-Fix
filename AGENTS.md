@@ -61,6 +61,34 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   settings when the game triggers an effect. The emitter translation follows the
   [original SDK descriptor](https://raw.githubusercontent.com/FWGS/XashXT/master/phys_shared/fluids/NxFluidEmitterDesc.h).
 
+## Every PhysX fluid effect in GRAW 1 (Claude, 2026-12-04, static reading of the bundles)
+
+`Bundles/quick.bundle` and `patch.bundle` define 12 `<fluid>` effects. Each was traced to
+the effects whose `<effect_selector>` picks it (`physx="true"`) and to the sequences and
+units that start those. Only four can play:
+
+| Fluid effect | Started by | Where | Emitter | Fluid |
+|---|---|---|---|---|
+| `GrenadeExplo_physx` | `GrenadeExplo` | every grenade | 1800, 4000/s, flow, 540 m/s | 5 s, no SPH |
+| `GrenadeLauncherExplo_physx` | `GrenadeLauncherExplo` | every launcher grenade | 1800, 4000/s, flow, 600 m/s | 5 s, no SPH |
+| `heavy_bullet_sandbag_physx` | `heavy_bullet_sandbag` via `heavy_bullet_hit` (`decal_type="bullet_hit_sandbag"`) | heavy bullets hitting sandbags, any level | 20, 100/s, **constant pressure**, rectangle 10 x 10 cm, 4 m/s | 2 s, no SPH, adhesion 0.8 |
+| `embassy_dustfall_physx` | `embassy_dustfall`, element of the `cen_us_embassy_exploded_street` sequence at 4.0 s | Mission 3 embassy explosion | 20000, 200/s, flow, 600 m/s, 13 m spread | 6 s, SPH |
+
+- Not started anywhere (definitions only): `fluid_smoke`, `water_test`, `foam`,
+  `shrapnels`, `gasoline_test`, `fire_test`, `Dust`, `heatshimmer_physx`. `water_test` is
+  commented out in the cistern sequence (`<!--<element type="Effect" name="water_test"
+  object="efx_fluid"/> FLUIDS! -->`).
+- The sandbag effect is the only one not yet seen in a recording. v87 should take it
+  down the authored path (it doesn't match the grenade signature). Its constant-pressure
+  emitter is the case to check.
+- Other `*_physx` effects (`bullet_*_physx`, `heavy_bullet_*_physx`, `efx_wall_physx0N`,
+  `efx_mainstructure_physx`, `AGEIA_cistern_horizontal` on the `ageia` effect surface)
+  are `<particle_effect>` rigid bodies (units such as `beton02_box`), not fluids. They
+  run as ordinary 2.3.3 actors on NVIDIA's CPU core and need nothing from the shim.
+- Scripts: `fluidmap2.py` / `ctx.py` in Claude's session scratchpad (not kept). Method:
+  for each `<fluid time=`, the nearest preceding `<effect name="...">`; then selectors
+  and `"name"` references.
+
 ## v86: the bake's holes filled with level ground (Claude, 2026-12-04)
 
 The owner asked: fill the holes with the level triangles, but with no seams that catch
