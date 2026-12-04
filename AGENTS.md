@@ -152,6 +152,25 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89c: the embassy dust fall lands on the street (Claude, 2026-12-04)
+
+- **Installed:** v89c, rollback `PhysXLoader.real.dll.v89b`. Not yet tested in game.
+- **Found in the v89 log (19:32:07) and the v88c one (19:19:17):** `embassy_dustfall_physx`
+  at (-48.1, 71.0, 13.2) gets no bake, no mirrored shapes, and no level triangles (the
+  chunk scenes loaded then cover the monument; every fit failed, 4 fits = 71 ms in one
+  frame; the owner did not notice a hitch). Its ground was only the safety plane at
+  -0.93 m, under the lowest ring ray, 0.7 m below the street the ground rays found at
+  -0.24 m. What the AGEIA card did there is unknown: it had no bake to collide with either.
+- **What v89c does:**
+  - An authored effect in card mode whose ground rays agree (`nHits >= 3`) gets its
+    safety plane on that floor (`planeLow28` is stored negative to mark it; log `safety
+    plane at .. , on the floor (authored effect: its ground; ...)`). Where the ring rays
+    found lower ground (2 of 16 there) the dust now rests at street height above it.
+  - `CardFillPick28` skips round 2 (the wide fits) for authored effects. They still get
+    the cheap checks (a slot's known offset, the kept copy). Log `authored effect -- no
+    wide fit`.
+  - Debris from grenades and the launcher is unchanged.
+
 ## v89b: the last level ground that lined up is kept (Claude, 2026-12-04)
 
 - **Installed:** v89b, rollback `PhysXLoader.real.dll.v89`. Not yet tested in game.

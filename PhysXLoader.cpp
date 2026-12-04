@@ -2626,6 +2626,10 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
         const bool levelFloor = g_cfgStyle == 2 && nHits >= 3 && floorZ - lowZ <= 0.01f;
         f->o28z = levelFloor ? lowZ : lowZ - F28_PLANE_BELOW;
         f->planeLow28 = nLow;
+        /* v89c: an authored effect (the embassy dust fall) usually gets no bake and no level
+         * triangles, so this plane is its ground: put it on the floor the ground rays found,
+         * not under the lowest ring ray (0.7 m under the embassy street) */
+        if (f->authored28 && g_cfgStyle == 2 && nHits >= 3) { f->o28z = floorZ; f->planeLow28 = -nLow - 1; }
     }
     f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
     if (!f->authored28 && g_cfgStyle == 2 && floorZ - f->o28z > F28_SNAP_MAX) {
@@ -2963,6 +2967,10 @@ static int Start28Spawn() {
     if (mc)
         ShimLog("  fluid[%d] burst %d: REUSED the scan of burst %d (%.2f m away): %d boxes replayed",
                 f->fidx, f->bidx, f->cacheFrom28, sqrtf(f->covX28 * f->covX28 + f->covY28 * f->covY28), f->mBoxes28);
+    if (f->planeLow28 < 0)
+        ShimLog("  fluid[%d] burst %d: safety plane at %.2f, on the floor (authored effect: its ground; %d of 16 ring rays found lower ground)",
+                f->fidx, f->bidx, f->o28z, -f->planeLow28 - 1);
+    else
     ShimLog("  fluid[%d] burst %d: safety plane at %.2f (floor %.2f; %d of 16 ring rays found lower ground)",
             f->fidx, f->bidx, f->o28z, floorZ, f->planeLow28);
     ShimLog("  fluid[%d] burst %d: map up front %.1f ms (%d rays, %d of %d cells): surface=%.2f, %d boxes so far, "
@@ -4160,6 +4168,11 @@ static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float
             ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): only %d of %d game ground rays hit -- no fill",
                     f->fidx, f->bidx, holes, cells, ns, nsAll);
             return -1;
+        }
+        if (round == 2 && f->authored28) {                     /* v89c: no wide fits for authored effects */
+            ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): authored effect -- no wide fit (the scenes loaded then were "
+                    "made for other blasts; a fit costs 10-15 ms each)", f->fidx, f->bidx, holes, cells);
+            break;
         }
         if (round == 0) {
             if (g_cardLast28[si].ok) {                        /* v88c: the slot's last good offset, if these rays agree */
@@ -6871,7 +6884,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89b for GRAW (stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89c for GRAW (stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
