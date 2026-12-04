@@ -152,6 +152,17 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89p: ClutterRange in the spawner itself (Claude, 2026-12-05)
+
+v89o logged no in/out reads at all: the mass spawn XML is never parsed in the owner's game
+(baked data). The runtime type object (layout from the 0x54A990 parser) has in/out/inner at
++8/+0xC/+0x10 (cm) and their squares at +0x14/+0x18/+0x1C. VA 0x54FA80 (`__thiscall` on the
+type, 1 arg, `ret 4`, prologue `83 EC 10 53 55`, called from 0x55236B) spawns buckets with
+distance^2 in [inner^2, in^2); 0x54FB90 despawns units past out^2 (distance from 0x53D110).
+v89p hooks 0x54FA80: logs each type once (`mass unit type ...: spawn in, out, inner`) and
+raises in/out (and squares) to ClutterRange when +0x14 == +8 squared. The xml reader hook is
+gone. Untested.
+
 ## v89o: ClutterRange at the xml float reader (Claude, 2026-12-05)
 
 v89n's hook on 0x547340 never ran (owner's test: no `mass unit type` lines). The `in` id
