@@ -100,13 +100,13 @@ int main(int argc, char** argv) {
             } else slowT[id] = 0;
         }
         if (f % 30 == 0 || f == 270) {
-            static float r[N], v[N], dy[N]; int n = nOut, nv = 0;
+            static float r[N], v[N], dy[N]; int n = nOut, nv = 0, nmov = 0;
             for (int i = 0; i < n; i++) { float x = op[i*3] - bx, z = op[i*3+2]; r[i] = sqrtf(x*x + z*z);
                 v[i] = sqrtf(ov[i*3]*ov[i*3] + ov[i*3+1]*ov[i*3+1] + ov[i*3+2]*ov[i*3+2]);
-                dy[i] = op[i*3+1] - slope * fabsf(op[i*3]); if (fabsf(op[i*3]) < 0.15f) nv++; }
+                dy[i] = op[i*3+1] - slope * fabsf(op[i*3]); if (fabsf(op[i*3]) < 0.15f) nv++; if (v[i] > 0.1f) nmov++; }
             auto cmp = [](const void* a, const void* b) { float d = *(float*)a - *(float*)b; return d < 0 ? -1 : d > 0; };
             qsort(r, n, 4, cmp); qsort(v, n, 4, cmp); qsort(dy, n, 4, cmp);
-            printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f\n", f / 60.0f, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2]);
+            printf("  %3.1f %5.2f %5.2f | %4.2f | %4d (%2.0f%%)  %+.3f | moving >0.1 m/s %3.0f%%\n", f / 60.0f, r[n/2], r[n*9/10], v[n/2], nv, 100.f * nv / n, dy[n/2], 100.f * nmov / n);
         }
     }
     return 0;

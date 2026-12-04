@@ -564,6 +564,19 @@ The plan approved by the owner has four steps:
   - r50 7.5 → 4.7 m and r90 8.9 → 5.5 m, so about 2.6× denser;
   - everything settled by ~3.5 s instead of ~4.5 s.
 - Backup of v72: `PhysXLoader.dll.v72`.
+- **How long the card's debris slides** (owner's PPU video, truck blast at ~7.6 s, camera
+  still until ~11.7 s):
+  - Measured on the road beyond the left kerb: the share of small specks that moved more
+    than ~3 px in 0.5 s.
+  - Still moving: ~68% at 1.1 s after the blast, ~47% at 1.6 s, ~27% at 2.6 s, ~16% at
+    3.6 s. So stopping is gradual: half stopped by ~1.6 s, a tail creeping to ~4 s.
+  - probe19 on flat ground (uniform ±10% throw) stops everything together instead:
+    - v72: 95% still moving at 3 s, all stopped by 4.5 s;
+    - v73 cap: 92% at 2.5 s, all stopped by 4 s;
+    - cap + game damping 0.6: 91% at 2 s, all stopped by 3 s.
+  - The card's spread of stop times probably came from its emitter's 90° cone (the
+    horizontal speed varies with angle) and the uneven ground. That would be the
+    next thing to match.
 
 ### Next
 
