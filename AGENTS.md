@@ -152,6 +152,13 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89h: the dust fall back at 6 m/s (Claude, 2026-12-04)
+
+Owner: the sandbag spray at 4 m/s "looks good", but wanted the embassy dust fall back as it
+was. Authored emitters whose given speed is above `SpeedCap` (the dust fall's 600) keep v87's
+x0.01 (6 m/s); speeds at or below it (the sandbag's 4.0) are m/s as given. The shim has no
+effect name to tell them apart; the speed does.
+
 ## v89g: authored fluid effects launch at the game's own speed (Claude, 2026-12-04)
 
 v89f's log answered v89f: the point the selector measures from is the player (it follows
