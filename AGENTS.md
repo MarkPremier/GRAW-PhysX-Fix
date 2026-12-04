@@ -169,6 +169,10 @@ or back. Grass, flyers and litter keep brush_small. Applied to the owner's insta
 2026-12-04 (game closed); untested in game yet. The DebrisRange hook (v89l/m) does nothing
 useful for this and can be dropped.
 
+Then (owner asked) `rubble_range.py clutter 4900 5000` set `mass_object_brush_small` itself
+(grass, flyers, litter: 4 copies, plain + compiled, both bundles) to 49/50 m too; `clutter
+1700 1800` restores the game's own. `mass_object_brush_medium` (34/35 m) is unchanged.
+
 ## v89m: debris diagnostics every 2 s (Claude, 2026-12-04)
 
 v89l did not stop the pop-in (owner's test; the session ended 9 s after the blast, before
