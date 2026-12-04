@@ -193,6 +193,7 @@ static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the groun
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
 static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted step height (m); the ramp's height is split evenly */
+static int      g_cfgDustFall    = 1;                /* v89i [Effects] DustFall: 0 = no embassy dust fall (as without a PhysX card) */
 static int      g_cfgHitRange    = -1;               /* v89f [Effects] PhysXHitRange: bullet hits' PhysX effects up to N m (-1 game's 30 m, 0 any distance) */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
@@ -1072,8 +1073,8 @@ static BOOL InstallEffSelHook() {
     target[5] = 0x90; target[6] = 0x90;
     VirtualProtect(target, 7, oldProtect, &oldProtect);
     FlushInstructionCache(GetCurrentProcess(), target, 7);
-    ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s)", (DWORD)target, g_cfgHitRange,
-            g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance");
+    ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s; DustFall %d)", (DWORD)target, g_cfgHitRange,
+            g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance", g_cfgDustFall);
     return TRUE;
 }
 
@@ -2678,6 +2679,13 @@ static void Start28Push() {
 static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     if (fl->nB28 >= MAX_BURSTS28) {
         ShimLog("  fluid[%d]: %d bursts already live -- this explosion is skipped", (int)(fl - g_fluids), fl->nB28);
+        return 0;
+    }
+    /* v89i: [Effects] DustFall=0 -- the embassy dust fall (embassy_dustfall_physx: 20000
+     * particles, 6 s; its selector has no plain choice, so without a PhysX card nothing showed) */
+    if (!g_cfgDustFall && emIn->authored && emIn->maxParticles >= 10000 && emIn->life >= 5.5f) {
+        ShimLog("  fluid[%d]: the embassy dust fall at (%.1f, %.1f, %.1f) -- not shown (DustFall=0)",
+                (int)(fl - g_fluids), emIn->ox, emIn->oy, emIn->oz);
         return 0;
     }
     const unsigned N = emIn->authored ? min(fl->effect.maxParticles, F28_EFFECT_CAP) : g_cfgCount;
@@ -7046,6 +7054,7 @@ static void LoadConfig(const char* exeDir) {
     g_cfgStairs = GetPrivateProfileIntA("Debris", "Stairs", 1, ini) != 0;       /* v89 */
     GetPrivateProfileStringA("Debris", "StairRise", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.10f && x <= 0.50f) g_cfgStairRise = x; }
+    g_cfgDustFall = GetPrivateProfileIntA("Effects", "DustFall", 1, ini) != 0;    /* v89i */
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
@@ -7077,7 +7086,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89h for GRAW (authored fluid effects launch at the game's own speed up to SpeedCap, the dust fall at v87's 6 m/s; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v89i for GRAW ([Effects] DustFall; authored fluid effects launch at the game's own speed up to SpeedCap, the dust fall at v87's 6 m/s; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

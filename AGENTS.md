@@ -152,6 +152,14 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - **Also reported, not investigated yet:** looking down, the screen is mostly black
   (HUD and a grass tuft drawn, no world).
 
+## v89i: [Effects] DustFall switch (Claude, 2026-12-04)
+
+The owner wanted to see the embassy explosion without the PhysX dust. The `embassy_dustfall`
+selector has only the physx choice (no plain fallback), so without a card nothing showed
+there. `DustFall=0` skips the burst for an authored emitter of >= 10000 particles and >= 5.5 s
+life (only `embassy_dustfall_physx`: 20000, 6 s); the game's fluid stays, empty. Repo ini
+default 1; the owner's game ini has 0 for the comparison.
+
 ## v89h: the dust fall back at 6 m/s (Claude, 2026-12-04)
 
 Owner: the sandbag spray at 4 m/s "looks good", but wanted the embassy dust fall back as it

@@ -151,6 +151,7 @@ line shows the values in use.
 | `Stairs` | 1 | Card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy monument). 1 = debris tumbles down steps cut from those ramps (v89; the AGEIA card had the ramp). 0 = the ramp, as the game has it. |
 | `StairRise` | 0.25 | Height of one cut step in metres (0.10-0.50); each ramp's height is split evenly. |
 | `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |
+| `[Effects] DustFall` | 1 | The embassy's PhysX dust fall (Mission 3). 1 = shown, as on the AGEIA card; 0 = not shown, as without a PhysX card (the game has no plain version of it) (v89i). |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 
