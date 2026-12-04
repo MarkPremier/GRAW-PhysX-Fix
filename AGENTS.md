@@ -24,6 +24,33 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
   has no PPU card.
 
+## v87: authored fluid effects (2026-12-04)
+
+- v87 is a local test build for item 1. The public release tag is still v86b.
+  The live gameplay comparison for `embassy_dustfall_physx` is pending.
+- `AcquireFluid` reads the 2.3.3 creation descriptor and `Hook_CreateEmitter`
+  captures the emitter descriptor. `IsTunedDebrisEffect` recognizes the grenade
+  and launcher signature found across the existing recordings. These still use
+  the tuned spray, 8.64 m/s by default, and their existing slide and draw behavior.
+- Other effects use `EffectFluidDesc28` and `MakeEffectEmitter28` to configure a
+  2.8.3 CPU fluid with a native emitter. They keep the fluid capacity and emitter
+  quota, flow or pressure mode, rate, shape, pose, spread, lifetime, damping,
+  adhesion and interaction mode. SPH keeps the descriptor's spacing, density,
+  stiffness and viscosity. Launch speed uses the converted descriptor value up
+  to `SpeedCap`. PhysX returns remaining lifespan and density to the renderer.
+  The grenade-specific settling and sprite overrides apply to debris only.
+- Authored effects use the existing 2.8.3 scene gravity and collision policy.
+  Translation of the 2.3.3 external acceleration and changes to emitter state
+  after creation other than release still need real mission data. Repeat-blast
+  pool sharing and moving-collider selection are outside this change.
+- The x86 probe at `%TEMP%\graw-v76-review\authored-effects.cpp` exercises the
+  hook path against the installed 2.8.3 DLL. It passed the recorded grenade and
+  launcher signatures, a 20,000-capacity SPH effect, capped fast spray, a 50-second
+  pressure effect, lifetime expiry, continued emission at quota zero and emitter
+  slot reuse. The `authored effect pool=...` log line identifies the translated
+  settings when the game triggers an effect. The emitter translation follows the
+  [original SDK descriptor](https://raw.githubusercontent.com/FWGS/XashXT/master/phys_shared/fluids/NxFluidEmitterDesc.h).
+
 ## v86: the bake's holes filled with level ground (Claude, 2026-12-04)
 
 The owner asked: fill the holes with the level triangles, but with no seams that catch

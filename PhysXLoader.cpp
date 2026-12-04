@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <math.h>
+#include <float.h>
 #include "LevelMesh.h"  /* v69: the game's level triangles as the debris ground (shared with tools/levelmesh-test) */
 
 /* Master switch: 1 = simulate + render fluid debris particles,
@@ -65,17 +66,31 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define SCENE_VTBL_SCAN_MAX 96
 
 /* ── NxFluidDesc offsets (SDK 2.3.3, DLL-verified) ── */
-#define FD_EXTERNAL_ACCEL     0x74
+#define FD_MAXPARTICLES       0x44
+#define FD_REST_PPM           0x48
+#define FD_REST_DENSITY       0x4C
+#define FD_KERNEL_RADIUS      0x50
+#define FD_STIFFNESS          0x5C
+#define FD_VISCOSITY          0x60
+#define FD_DAMPING            0x64
+#define FD_STATIC_ADHESION    0x78
+#define FD_DYNAMIC_ADHESION   0x80
+#define FD_SIM_METHOD         0x8C
+#define FD_LEGACY_ACCEL       0x74 /* historical ballistic fallback values */
 
 /* NxFluidEmitterDesc (relPose NxMat34: rot@0x00, translation@0x24) */
 #define ED_ROT           0x00
 #define ED_POS           0x24
+#define ED_TYPE          0x34
 #define ED_MAXPARTICLES  0x38
+#define ED_SHAPE         0x3C
+#define ED_DIMENSION     0x40
 #define ED_RANDOMPOS     0x48
 #define ED_RANDOMANGLE   0x54
 #define ED_VELMAG        0x58
 #define ED_RATE          0x5C
 #define ED_LIFETIME      0x60
+#define ED_FLAGS         0x64  /* 2.8.3 inserts repulsion before flags */
 
 /* ── Tunables ────────────────────────────────────────────────────── */
 #define BURST_PER_EMITTER   48
@@ -299,6 +314,7 @@ typedef struct {
 
 typedef struct DummyFluid DummyFluid;
 #define MAX_BURSTS28 8        /* simultaneous 2.8 bursts per game fluid (rapid rockets add emitters) */
+#define F28_EFFECT_CAP 65535u /* NxFluidDesc requires fewer than 65536 particles */
 struct Burst28;
 /* a box actor (local Y-up). v50: or a cooked convex slope piece -- then c/h/r is its
  * bounding box (spawn checks), mesh the 2.8 convex mesh (released once the actor is
@@ -308,6 +324,12 @@ typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; void* 
 typedef struct { float px, py, nx, ny, d; } WallHit28;                     /* wall at blast height (world) */
 #define F28_TWINS       256   /* v58: chunk twins per burst -- the nearest ones */
 #define F28_TWINS_KEEP  288   /* ...an existing twin stays until it drops below this rank (no churn at the edge) */
+
+struct EffectFluid233 {
+    unsigned maxParticles, method;
+    float restPpm, density, kernelRadius, stiffness, viscosity, damping;
+    float staticAdhesion, dynamicAdhesion;
+};
 
 typedef struct {
     DWORD*      vtable;   /* MUST be first -- emitter vtable */
@@ -323,6 +345,9 @@ typedef struct {
     float       ax, ay, az;   /* v58: emission axis (the emitter's local Z, world Z-up) */
     float       randAngle;    /* v58: cone half-angle (radians) around it */
     float       rpos[3];      /* v74: randomPos (emitter frame: x, y across, z along the axis), m */
+    unsigned    serial, maxParticles, type, shape, flags;
+    float       rot[9], dimensions[2], randomPos[3], randomAngle;
+    bool        authored;
 } DummyEmitter;
 
 struct DummyFluid {
@@ -339,6 +364,8 @@ struct DummyFluid {
     unsigned    cap;
     float       gameB;           /* effect's particle_life_time (curve time base) */
     float       gx, gy, gz;      /* gravity from desc (negligible) */
+    EffectFluid233 effect;
+    bool        hasDebrisEmitter;
     SimParticle* parts;
     unsigned    nParts;
     DummyEmitter emitters[MAX_EMITTERS_PER_FLUID];
@@ -368,14 +395,22 @@ struct DrawFall28 {
 typedef struct Burst28 {
     int         fidx, bidx;      /* for the log: game fluid index, burst number */
     unsigned    idBase;          /* particle IDs written to GRAW are offset by this */
+    unsigned    idBlock28;
     int         dead28;          /* all particles expired: stop stepping  */
     void*       scene28;
     void*       fluid28;
+    void*       nativeEmitter28;
+    const DummyEmitter* sourceEmitter28;
+    unsigned    sourceSerial28;
+    bool        authored28;
+    float       lifeSeconds28;
     float       o28x, o28y, o28z;  /* local frame origin = (blastX, blastY, floorZ) */
     unsigned    max28;
     unsigned    n28;             /* particle count written by 2.8 fetchResults */
     float*      pos28;           /* local Y-up positions (2.8 write buffer)    */
     float*      vel28;
+    float*      lifeOut28;       /* native per-particle remaining time and density */
+    float*      densityOut28;
     unsigned*   id28;
     float*      age28;           /* per particle ID                            */
     float*      maxLife28;
@@ -551,7 +586,7 @@ static BOOL IsOurFluid(void* p) {
 static BOOL IsOurFluidBuffer(void* buf) {
     if (!buf) return FALSE;
     for (int i = 0; i < MAX_FLUIDS; i++)
-        if (g_fluids[i].inUse && (void*)g_fluids[i].bufPos == buf) return TRUE;
+        if (g_fluids[i].inUse && g_fluids[i].hasDebrisEmitter && (void*)g_fluids[i].bufPos == buf) return TRUE;
     return FALSE;
 }
 
@@ -960,7 +995,7 @@ static float RaycastFloorZ(void* scene, float x, float y, float z,
 
 /* Acquire a fluid slot. The game leaves particlesWriteData empty in the
  * desc and registers the real render buffer AFTER creation via
- * setParticlesWriteData (fluid vtable idx 9). We only read gravity here. */
+ * setParticlesWriteData (fluid vtable idx 9). Snapshot the authored settings here. */
 static DummyFluid* AcquireFluid(const void* desc, void* scene) {
     DummyFluid* f = NULL;
     EnterCriticalSection(&g_fluidLock);
@@ -976,9 +1011,17 @@ static DummyFluid* AcquireFluid(const void* desc, void* scene) {
     f->simEnabled = 0;
 
     const BYTE* d = (const BYTE*)desc;
-    f->gx = SafeReadF(d + FD_EXTERNAL_ACCEL + 0);
-    f->gy = SafeReadF(d + FD_EXTERNAL_ACCEL + 4);
-    f->gz = SafeReadF(d + FD_EXTERNAL_ACCEL + 8);
+    if (d) {
+        f->gx = SafeReadF(d + FD_LEGACY_ACCEL + 0);
+        f->gy = SafeReadF(d + FD_LEGACY_ACCEL + 4);
+        f->gz = SafeReadF(d + FD_LEGACY_ACCEL + 8);
+        f->effect = {
+            SafeReadU(d + FD_MAXPARTICLES), SafeReadU(d + FD_SIM_METHOD),
+            SafeReadF(d + FD_REST_PPM), SafeReadF(d + FD_REST_DENSITY), SafeReadF(d + FD_KERNEL_RADIUS),
+            SafeReadF(d + FD_STIFFNESS), SafeReadF(d + FD_VISCOSITY), SafeReadF(d + FD_DAMPING),
+            SafeReadF(d + FD_STATIC_ADHESION), SafeReadF(d + FD_DYNAMIC_ADHESION)
+        };
+    }
 
     ShimLog("  fluid[%d] acquired (scene 0x%08X) grav=(%.2f,%.2f,%.2f) "
             "-- awaiting setParticlesWriteData",
@@ -1259,11 +1302,12 @@ static void Free28(Burst28* f) {
     f->fluid28 = NULL; f->scene28 = NULL;
     f->nChunk28 = 0;                                   /* v51: twins went with the scene */
     for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
-    void* bufs[] = { f->pos28, f->vel28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28,
+    void* bufs[] = { f->pos28, f->vel28, f->lifeOut28, f->densityOut28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28,
                      f->frz28, f->fp28, f->slowT28, f->vRef28, f->drawFloor28, f->drawFall28 };
     for (void* buf : bufs) if (buf) HeapFree(GetProcessHeap(), 0, buf);
     f->drawFloor28 = NULL;
     f->drawFall28 = NULL;
+    f->lifeOut28 = f->densityOut28 = NULL;
     f->pos28 = f->vel28 = f->age28 = f->maxLife28 = f->gz28 = f->gq28 = NULL;
     f->id28 = NULL; f->gok28 = NULL;
     f->frz28 = NULL; f->fp28 = f->slowT28 = f->vRef28 = NULL;          /* v72 */
@@ -2357,6 +2401,61 @@ static void* GetScene28(const void* sd, int* reused) {
 #define F28_STREAM_WALL 0.15f   /* emit point kept this far off a wall the blast touches */
 #define F28_STREAM_BATCH 512    /* most particles added per tick */
 typedef DWORD (__fastcall *PFN28_Add)(void*, void*, const void*, DWORD);
+
+static float EffectSpeedLimit28() {
+    return g_cfgSpeedCap > 0.0f ? g_cfgSpeedCap : F28_MOTION_LIMIT * 60.0f / F28_REST_PPM;
+}
+
+static float EffectNonnegative28(float value, float fallback) {
+    return _finite(value) && value >= 0.0f ? value : fallback;
+}
+
+static void EffectFluidDesc28(BYTE* fd, const EffectFluid233& effect, Burst28* f) {
+    if (effect.restPpm > 0.0f && _finite(effect.restPpm)) F28(fd, 0x48) = effect.restPpm;
+    if (effect.density > 0.0f && _finite(effect.density)) F28(fd, 0x4C) = effect.density;
+    if (effect.kernelRadius >= 1.0f && _finite(effect.kernelRadius)) F28(fd, 0x50) = effect.kernelRadius;
+    const float stepLimit = EffectSpeedLimit28() * F28(fd, 0x48) / (float)g_cfgStepRate;
+    F28(fd, 0x54) = fminf(stepLimit, U28(fd, 0x5C) * F28(fd, 0x50));
+    if (effect.stiffness > 0.0f && _finite(effect.stiffness)) F28(fd, 0x60) = effect.stiffness;
+    if (effect.viscosity > 0.0f && _finite(effect.viscosity)) F28(fd, 0x64) = effect.viscosity;
+    F28(fd, 0x6C) = EffectNonnegative28(effect.damping, F28(fd, 0x6C));
+    if (effect.staticAdhesion >= 0.0f && effect.staticAdhesion <= 1.0f)
+        F28(fd, 0x94) = GroundFriction28(effect.staticAdhesion);
+    if (effect.dynamicAdhesion >= 0.0f && effect.dynamicAdhesion <= 1.0f)
+        F28(fd, 0xA4) = GroundFriction28(effect.dynamicAdhesion);
+    U28(fd, 0xB4) = effect.method == 1 || effect.method == 4 ? effect.method : 2;
+    U28(fd, 0xE0) = (DWORD)f->lifeOut28; U28(fd, 0xE4) = (DWORD)f->densityOut28;
+    U28(fd, 0xFC) = 4; U28(fd, 0x100) = 4;
+}
+
+static void* MakeEffectEmitter28(Burst28* f, const DummyEmitter& em) {
+    BYTE ed[0x74] = {};
+    // Swap the world rows into Y-up and flip the symmetric emitter's Y axis to retain handedness.
+    for (int row = 0; row < 3; row++) {
+        const int src = row == 0 ? 0 : 3 - row;
+        F28(ed, row * 12) = em.rot[src * 3];
+        F28(ed, row * 12 + 4) = -em.rot[src * 3 + 1];
+        F28(ed, row * 12 + 8) = em.rot[src * 3 + 2];
+    }
+    F28(ed, ED_POS) = em.ox - f->o28x;
+    F28(ed, ED_POS + 4) = em.oz - f->o28z;
+    F28(ed, ED_POS + 8) = em.oy - f->o28y;
+    U28(ed, ED_TYPE) = em.type == 1 ? 1u : 2u;
+    U28(ed, ED_MAXPARTICLES) = em.maxParticles; /* zero means no emitter quota */
+    U28(ed, ED_SHAPE) = em.shape == 1 ? 1u : 2u;
+    for (int i = 0; i < 2; i++) F28(ed, ED_DIMENSION + i * 4) = EffectNonnegative28(em.dimensions[i], 0.0f);
+    for (int i = 0; i < 3; i++) F28(ed, ED_RANDOMPOS + i * 4) = EffectNonnegative28(em.randomPos[i], 0.0f);
+    F28(ed, ED_RANDOMANGLE) = fminf(3.1415927f, EffectNonnegative28(em.randomAngle, 0.0f));
+    f->emSpeed28 = fminf(EffectSpeedLimit28(), EffectNonnegative28(em.speed, 0.0f) * SPEED_SCALE);
+    F28(ed, ED_VELMAG) = f->emSpeed28;
+    F28(ed, ED_RATE) = EffectNonnegative28(em.rate, 0.0f);
+    f->lifeSeconds28 = EffectNonnegative28(em.life, PARTICLE_LIFETIME);
+    F28(ed, ED_LIFETIME) = f->lifeSeconds28;
+    F28(ed, 0x64) = 1.0f;                          /* no attached body to push */
+    U28(ed, 0x68) = em.flags & 0x10u;              /* NX_FEF_ENABLED, no game-scene pointers */
+    return ((PFN28_Make)VT28(f->fluid28, 1))(f->fluid28, NULL, ed);
+}
+
 static void StreamOne28(const Burst28* f, float* pos, float* vel) {
     const float ax = f->emAx28[0], ay = f->emAx28[1], az = f->emAx28[2];
     float ux, uy, uz;                                       /* u, w: perpendicular to the axis */
@@ -2477,6 +2576,8 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
         ShimLog("  fluid[%d]: %d bursts already live -- this explosion is skipped", (int)(fl - g_fluids), fl->nB28);
         return 0;
     }
+    const unsigned N = emIn->authored ? min(fl->effect.maxParticles, F28_EFFECT_CAP) : g_cfgCount;
+    if (!N) return 0;
     Burst28* f = (Burst28*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Burst28));
     if (!f) return 0;
     f->fidx = (int)(fl - g_fluids); f->bidx = (int)(++fl->burstSeq28);
@@ -2484,7 +2585,7 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     g_pc28.fl = fl; g_pc28.em = emIn; g_pc28.e0 = *emIn;
     const DummyEmitter* em = &g_pc28.e0;
 
-    const unsigned N = g_cfgCount;
+    f->authored28 = em->authored;
     const float sp = 1.0f / F28_REST_PPM;
     int nHits = 0;
     float floorZ = Floor28(em->ox, em->oy, em->oz, em->floorZ, &nHits);
@@ -2493,7 +2594,7 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
 
     ChunkBlast(em->ox, em->oy, em->oz);                      /* v54: for the offset calibration */
     if (g_cfgTrace) ChunkDiagBlast(em->ox, em->oy, em->oz, fl->ownerScene);   /* v53b diagnostic (PhysXTrace=1) */
-    const int stream = g_cfgStyle >= 1;                      /* v58; v74: card streams too */
+    const int stream = f->authored28 || g_cfgStyle >= 1;
     const float ballR = sp * (float)pow(3.0 * N / (4.0 * 3.14159265), 1.0 / 3.0);
     g_pc28.stream = stream; g_pc28.ballR = ballR;
     g_pc28.spawnR = stream ? 0.3f : ballR;                   /* v58: the emit point needs room, not a ball */
@@ -2520,7 +2621,7 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
         f->planeLow28 = nLow;
     }
     f->mFloor28 = floorZ; f->mBlastZ28 = em->oz; f->mSurf28 = floorZ;
-    if (g_cfgStyle == 2 && floorZ - f->o28z > F28_SNAP_MAX) {
+    if (!f->authored28 && g_cfgStyle == 2 && floorZ - f->o28z > F28_SNAP_MAX) {
         f->drawFloor28 = (DrawFloorCell28*)Alloc28(sizeof(DrawFloorCell28) * F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
         f->drawFall28 = (DrawFall28*)Alloc28(sizeof(DrawFall28) * N);
     }
@@ -2549,13 +2650,21 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
 
     f->max28 = N;
     f->pos28 = (float*)Alloc28(N * 12);  f->vel28 = (float*)Alloc28(N * 12);
-    f->id28 = (unsigned*)Alloc28(N * 4); f->age28 = (float*)Alloc28(N * 4);
-    f->maxLife28 = (float*)Alloc28(N * 4);
-    f->gz28 = (float*)Alloc28(N * 4); f->gq28 = (float*)Alloc28(N * 8); f->gok28 = (BYTE*)Alloc28(N);
-    f->frz28 = (BYTE*)Alloc28(N); f->fp28 = (float*)Alloc28(N * 12);                     /* v72 settle */
-    f->slowT28 = (float*)Alloc28(N * 4); f->vRef28 = (float*)Alloc28(N * 4);
-    if (!f->pos28 || !f->vel28 || !f->id28 || !f->age28 || !f->maxLife28 ||
-        !f->gz28 || !f->gq28 || !f->gok28 || !f->frz28 || !f->fp28 || !f->slowT28 || !f->vRef28) {
+    f->id28 = (unsigned*)Alloc28(N * 4);
+    bool hasEffectBuffers;
+    if (f->authored28) {
+        f->lifeOut28 = (float*)Alloc28(N * sizeof(float));
+        f->densityOut28 = (float*)Alloc28(N * sizeof(float));
+        hasEffectBuffers = f->lifeOut28 && f->densityOut28;
+    } else {
+        f->age28 = (float*)Alloc28(N * 4); f->maxLife28 = (float*)Alloc28(N * 4);
+        f->gz28 = (float*)Alloc28(N * 4); f->gq28 = (float*)Alloc28(N * 8); f->gok28 = (BYTE*)Alloc28(N);
+        f->frz28 = (BYTE*)Alloc28(N); f->fp28 = (float*)Alloc28(N * 12);                 /* v72 settle */
+        f->slowT28 = (float*)Alloc28(N * 4); f->vRef28 = (float*)Alloc28(N * 4);
+        hasEffectBuffers = f->age28 && f->maxLife28 && f->gz28 && f->gq28 && f->gok28 &&
+                           f->frz28 && f->fp28 && f->slowT28 && f->vRef28;
+    }
+    if (!f->pos28 || !f->vel28 || !f->id28 || !hasEffectBuffers) {
         Free28(f); HeapFree(GetProcessHeap(), 0, f); ZeroMemory(&g_pc28, sizeof(g_pc28)); return 0;
     }
 
@@ -2660,16 +2769,16 @@ static int Start28Cells(LARGE_INTEGER t0, LARGE_INTEGER fq) {
 static int Start28Spawn() {
     Burst28* f = g_pc28.f; DummyFluid* fl = g_pc28.fl;
     const DummyEmitter* em = &g_pc28.e0;
-    const unsigned N = g_cfgCount;
+    const unsigned N = f->max28;
     const float sp = 1.0f / F28_REST_PPM;
     const int stream = g_pc28.stream;
     const float ballR = g_pc28.ballR, spawnR = g_pc28.spawnR, speed = g_pc28.speed, life = g_pc28.life;
     const float floorZ = g_pc28.floorZ, sx = g_pc28.sx, sz = g_pc28.sz, bcx = g_pc28.bcx, bcy = g_pc28.bcy;
     const int nHits = g_pc28.nHits, floorMaskUsed = g_pc28.floorMask, mc = g_pc28.usedCache;
     (void)spawnR;
-    float* ipos = (float*)Alloc28(N * 12);
-    float* ivel = (float*)Alloc28(N * 12);
-    if (!ipos || !ivel) {
+    float* ipos = f->authored28 ? NULL : (float*)Alloc28(N * 12);
+    float* ivel = f->authored28 ? NULL : (float*)Alloc28(N * 12);
+    if (!f->authored28 && (!ipos || !ivel)) {
         if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
         if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
         Start28Abort("out of memory");
@@ -2710,7 +2819,7 @@ static int Start28Spawn() {
     unsigned k = 0, skipped = 0, blockK[4] = { 0, 0, 0, 0 };
     int lastBlock = -1;
     f->srcLY28 = cy;
-    if (stream) {   /* v58: the effect's own emitter -- a point streaming into a cone */
+    if (stream && !f->authored28) {   /* v58: tuned grenade and launcher spray */
         float pt[3] = { sx, cy, sz };
         for (int up = 0; up < 15 && InSBox28(pt, 0.02f); up++) pt[1] += 0.1f;   /* never inside a box */
         memcpy(f->emPos28, pt, 12); f->srcLY28 = pt[1];
@@ -2763,15 +2872,17 @@ static int Start28Spawn() {
             k++;
         }
     }
-    for (unsigned i = 0; i < N; i++) {
+    for (unsigned i = 0; !f->authored28 && i < N; i++) {
         f->age28[i] = 0.0f;
         f->maxLife28[i] = life * (F28_LIFE_MIN + (1.0f - F28_LIFE_MIN) * FastRand()) + LIFETIME_BONUS;
     }
 
     DWORD nIn = k;
     BYTE fd[0x160]; ZeroMemory(fd, sizeof(fd));
-    U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
-    U28(fd, 0x20) = 12; U28(fd, 0x24) = 12;                               /* initialParticleData */
+    if (!f->authored28) {
+        U28(fd, 0x00) = (DWORD)&nIn; U28(fd, 0x04) = (DWORD)ipos; U28(fd, 0x08) = (DWORD)ivel;
+        U28(fd, 0x20) = 12; U28(fd, 0x24) = 12;                           /* initialParticleData */
+    }
     U28(fd, 0x40) = N; F28(fd, 0x48) = F28_REST_PPM; F28(fd, 0x4C) = 1000.0f; F28(fd, 0x50) = 1.2f;
     F28(fd, 0x54) = g_cfgSpeedCap > 0.0f ? g_cfgSpeedCap / (float)g_cfgStepRate * F28_REST_PPM   /* v73: per step; */
                                          : F28_MOTION_LIMIT * 60.0f / (float)g_cfgStepRate;      /* v76: StepRate */
@@ -2788,27 +2899,29 @@ static int Start28Spawn() {
     U28(fd, 0xDC) = (DWORD)f->vel28; U28(fd, 0xE8) = (DWORD)f->id28;
     U28(fd, 0xF4) = 12; U28(fd, 0xF8) = 12; U28(fd, 0x104) = 4;
     U28(fd, 0x13C) = 0x09;                    /* ENABLED|VISUALIZATION -- NOT hardware (0x10) */
+    if (f->authored28) EffectFluidDesc28(fd, fl->effect, f);
 
     __try {
         f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
+        if (f->authored28 && f->fluid28) f->nativeEmitter28 = MakeEffectEmitter28(f, *em);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  PhysX 2.8.3: exception creating fluid");
-        f->fluid28 = NULL;
+        ShimLog("  PhysX 2.8.3: exception creating fluid or emitter");
     }
-    HeapFree(GetProcessHeap(), 0, ipos);
-    HeapFree(GetProcessHeap(), 0, ivel);
-    if (!f->scene28 || !f->fluid28) {
-        ShimLog("  fluid[%d]: 2.8.3 %s creation FAILED", f->fidx, f->scene28 ? "fluid" : "scene");
-        Start28Abort("no fluid");
+    if (ipos) HeapFree(GetProcessHeap(), 0, ipos);
+    if (ivel) HeapFree(GetProcessHeap(), 0, ivel);
+    if (!f->fluid28 || (f->authored28 && !f->nativeEmitter28)) {
+        Start28Abort(f->fluid28 ? "native emitter creation failed" : "fluid creation failed");
         return 0;
     }
-    f->idBase = (unsigned)fl->nB28 * N;  /* placeholder, fixed below */
     {   /* lowest free ID block among the live bursts */
         unsigned used = 0;
-        for (int i = 0; i < fl->nB28; i++) used |= 1u << (fl->b28[i]->idBase / N);
+        for (int i = 0; i < fl->nB28; i++) used |= 1u << fl->b28[i]->idBlock28;
         unsigned blk = 0; while (used & (1u << blk)) blk++;
-        f->idBase = blk * N;
+        f->idBlock28 = blk;
+        f->idBase = f->authored28 ? (MAX_BURSTS28 + blk) * (F28_EFFECT_CAP + 1u) : blk * N;
     }
+    f->sourceEmitter28 = g_pc28.em;
+    f->sourceSerial28 = em->serial;
     fl->b28[fl->nB28++] = f;
     char g_pc28fr[128]; memcpy(g_pc28fr, g_pc28.floorRays, sizeof(g_pc28fr));
     DummyEmitter emLog = g_pc28.e0; em = &emLog;             /* the logs below outlive g_pc28 */
@@ -2823,7 +2936,12 @@ static int Start28Spawn() {
                 f->fidx, f->bidx, blockK[0], blockK[1], blockK[2], blockK[3], lb->kind,
                 lb->c[0], lb->c[1], lb->c[2], lb->h[0], lb->h[1], lb->h[2], sx, cy, sz);
     }
-    if (stream)
+    if (f->authored28)
+        ShimLog("  fluid[%d] burst %d: authored effect pool=%u emitter=%u type=%u method=%u rate=%.1f/s "
+                "life=%.2f s launch=%.3f m/s damping=%.4f adhesion=(%.3f, %.3f)",
+                f->fidx, f->bidx, N, em->maxParticles, em->type, U28(fd, 0xB4), em->rate, f->lifeSeconds28,
+                f->emSpeed28, F28(fd, 0x6C), fl->effect.staticAdhesion, fl->effect.dynamicAdhesion);
+    else if (stream)
         ShimLog("  fluid[%d] burst %d (%d live): REAL 2.8.3 fluid, STREAM of %u particles at %.0f/s from the impact point "
                 "(raised %.2f m), axis (%.2f,%.2f,%.2f) cone %.0f deg, blast=(%.1f,%.1f,%.1f) floor=%.2f (%d/5 %s rays: %s) %s launch speed=%.2f m/s",
                 f->fidx, f->bidx, fl->nB28, N, f->emRate28, f->emPos28[1] - cy, em->ax, em->ay, em->az, em->randAngle * 57.29578f,
@@ -2852,7 +2970,7 @@ static int Create28(DummyFluid* fl, DummyEmitter* em) {
     fl->tried28 = 1;
     if (!Init28()) return 0;
     if (g_pc28.f && (g_pc28.fl != fl || g_pc28.em != em)) return 2;     /* another blast is starting */
-    if (g_pc28.f && em->inUse && memcmp(&g_pc28.e0.ox, &em->ox, 12))
+    if (g_pc28.f && em->inUse && g_pc28.e0.serial != em->serial)
         Start28Abort("its emitter was reused");                         /* then start this one */
     LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
     double used = 0.0;
@@ -4969,7 +5087,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     if (f->frames28 == 300 && g_cfgStyle == 2 && f->snapN28)
         ShimLog("  fluid[%d] burst %d: visible ground recovery: %u draws, %u shared floor samples, peak lift %.3f m",
                 f->fidx, f->bidx, f->snapN28, f->snapRayN28, f->snapMax28);
-    if (f->frames28 == 300 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
+    if (f->frames28 == 300 && !f->authored28 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f))   /* v72 */
         ShimLog("  fluid[%d] burst %d: settle: %d flecks stopped in its first %.1f s (%d slower than %.2f m/s, %d creeping downhill below %.2f m/s), %d knocked loose again",
                 f->fidx, f->bidx, f->settleSlow28 + f->settleCreep28, f->t28, f->settleSlow28, g_cfgSettle, f->settleCreep28, g_cfgCreep, f->settleKick28);
     int snapBudget = F28_SNAP_BUDGET;
@@ -4977,15 +5095,18 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     unsigned live = *liveIo, mine = 0, n = f->n28 < f->max28 ? f->n28 : f->max28;
     f->t28 += dt;
     float ramp = f->t28 / F28_SRC_RAMP;                 /* v48e: 0 -> 1 over the first 0.15 s */
-    if (ramp > 1.0f || f->stream28) ramp = 1.0f;        /* v58: streamed debris is born at the impact point */
+    if (ramp > 1.0f || f->stream28 || f->authored28) ramp = 1.0f;
     ramp = 1.0f - (1.0f - ramp) * (1.0f - ramp);       /* ease-out */
     __try {
         for (unsigned i = 0; i < n; i++) {
             unsigned id = f->id28[i];
             if (id >= f->max28) continue;
-            f->age28[id] += dt;
-            float ml = f->maxLife28[id];
-            if (f->age28[id] >= ml) continue;           /* expired */
+            float ml = 0.0f;
+            if (!f->authored28) {
+                f->age28[id] += dt;
+                ml = f->maxLife28[id];
+                if (f->age28[id] >= ml) continue;       /* expired */
+            }
             mine++;
             if (live >= fl->cap) continue;              /* clamp to GRAW's current buffer */
             const float* lp = &f->pos28[i * 3];
@@ -5000,7 +5121,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 wz = f->srcZ28 + (wz - f->srcZ28) * ramp;
             }
             int still = 0;                              /* v72: settled -> drawn where it stopped */
-            if (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f) {
+            if (!f->authored28 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f)) {
                 const float sp = sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
                 float* fp = &f->fp28[id * 3];
                 if (f->frz28[id]) {
@@ -5021,7 +5142,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 } else f->slowT28[id] = 0.0f;
             }
             const float simZ = wz;
-            if (NeedsGroundDrawCheck28(f, wz, lv[1], still != 0)) {
+            if (!f->authored28 && NeedsGroundDrawCheck28(f, wz, lv[1], still != 0)) {
                 const float ground = deepCardGap ? CardGroundDraw28(f, wx, wy) : Ground28(f, id, wx, wy, &snapBudget);
                 if (ground > wz && ground > f->o28z) {
                     const float lift = ground + F28_SNAP_LIFT - wz;
@@ -5042,12 +5163,14 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
                 else { ((float*)v)[0] = lv[0]; ((float*)v)[1] = lv[2]; ((float*)v)[2] = lv[1]; }
             }
             if (fl->bufLife && fl->lifeStride >= 4) {
-                float frac = ml > 0.0f ? f->age28[id] / ml : 1.0f;
-                if (frac > 1.0f) frac = 1.0f;
+                float frac = 0.0f;
+                if (!f->authored28) frac = fminf(1.0f, f->age28[id] / ml);
+                else if (f->lifeSeconds28 > 0.0f)
+                    frac = 1.0f - fminf(1.0f, fmaxf(0.0f, f->lifeOut28[i] / f->lifeSeconds28));
                 *(float*)(fl->bufLife + (size_t)live * fl->lifeStride) = LIFE_VALUE(fl->gameB, frac);
             }
             if (fl->bufDensity && fl->densStride >= 4)
-                *(float*)(fl->bufDensity + (size_t)live * fl->densStride) = 1.0f;
+                *(float*)(fl->bufDensity + (size_t)live * fl->densStride) = f->authored28 ? f->densityOut28[i] : 1.0f;
             if (fl->bufId && fl->idStride >= 4)
                 *(unsigned*)(fl->bufId + (size_t)live * fl->idStride) = id + f->idBase;
             live++;
@@ -5059,7 +5182,15 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
         return;
     }
     if (late) { f->late28++; return; }                  /* v60: its scene is busy -- no stream/map/chunks/kick */
-    if (mine == 0 && n > 0) { f->dead28 = 1; return; }  /* everything faded out */
+    if (f->nativeEmitter28 && (!f->sourceEmitter28->inUse || f->sourceEmitter28->serial != f->sourceSerial28)) {
+        __try { ((PFN28_Release)VT28(f->fluid28, 2))(f->fluid28, NULL, f->nativeEmitter28); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { f->dead28 = 1; return; }
+        f->nativeEmitter28 = NULL;
+    }
+    if (f->authored28 ? !f->nativeEmitter28 && n == 0 : mine == 0 && n > 0) {
+        f->dead28 = 1;
+        return;
+    }
     if (f->stream28) StreamEmit28(f, dt);               /* v58: this tick's share of the stream */
     if (f->mPolyCur28 < f->mNPoly28 || (f->mNShp28 && !f->mShpAdded28 && !f->mShpFail28))
         MeshStep28(f, F28_MESH_MS, 1e30f);
@@ -5150,7 +5281,10 @@ static void TickFluid(DummyFluid* f, float dt) {
     unsigned aliveNow = 0;
     for (unsigned i = 0; i < f->nParts; i++) if (f->parts[i].alive) aliveNow++;
 #if ENABLE_PHYSX28_FLUID
-    if (g_pc28.f && g_pc28.fl == f && !g_pc28.em->inUse) Create28(f, g_pc28.em);   /* v59: emitter gone -- finish starting anyway */
+    if (g_pc28.f && g_pc28.fl == f && !g_pc28.em->inUse) {
+        if (g_pc28.f->authored28) Start28Abort("its effect stopped emitting");
+        else Create28(f, g_pc28.em);   /* v59: finish starting a grenade after emitter release */
+    }
 #endif
     for (int e = 0; e < MAX_EMITTERS_PER_FLUID; e++) {
         DummyEmitter* em = &f->emitters[e];
@@ -5158,13 +5292,18 @@ static void TickFluid(DummyFluid* f, float dt) {
 #if ENABLE_PHYSX28_FLUID
         /* v45: try a REAL 2.8.3 fluid first; fall back to the v44 sim below */
         /* v47j: every emitter (rapid rockets reuse the live fluid) gets its own burst */
-        if (f->use28 || !f->tried28) {
+        if (f->use28 || !f->tried28 || em->authored) {
             int ok = Create28(f, em);
             if (ok) f->use28 = 1;                       /* v59: 2 = still starting over the next frames */
             if (ok == 2) continue;
             if (f->use28) { em->emitted = 1; continue; }
         }
 #endif
+        if (em->authored) {
+            ShimLog("  fluid[%d]: authored effect could not start on PhysX 2.8.3", (int)(f - g_fluids));
+            em->emitted = 1;
+            continue;
+        }
         int n = (int)target - (int)aliveNow;
         if (n <= 0) continue;
         int sp = EmitBurst(f, em->ox, em->oy, em->oz, em->floorZ, n,
@@ -5503,6 +5642,14 @@ static int __fastcall Hook_SetParticlesWriteData(void* thisPtr, void* edx, const
     return 1;
 }
 
+static bool IsTunedDebrisEffect(const EffectFluid233& fluid, const DummyEmitter& em) {
+    /* The grenade and launcher descriptors recorded in GRAW share this signature. */
+    return fluid.maxParticles == 2000 && fluid.method == 2 && em.maxParticles == 1800 &&
+           em.type == 2 && em.shape == 2 && em.rate == 4000.0f && em.life == 5.0f &&
+           em.randomAngle > 1.55f && em.randomAngle < 1.59f &&
+           (em.speed == 540.0f || em.speed == 600.0f);
+}
+
 static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void* desc) {
     (void)edx;
     DummyFluid* f = (DummyFluid*)thisPtr;
@@ -5544,6 +5691,20 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
         e->speed = speed; e->life = life; e->rate = rate;
         e->ax = ax; e->ay = ay; e->az = az; e->randAngle = ra;
         e->rpos[0] = rp[0]; e->rpos[1] = rp[1]; e->rpos[2] = rp[2];      /* v74 */
+        e->serial++;
+        if (desc) {
+            const BYTE* d = (const BYTE*)desc;
+            e->type = SafeReadU(d + ED_TYPE);
+            e->maxParticles = SafeReadU(d + ED_MAXPARTICLES);
+            e->shape = SafeReadU(d + ED_SHAPE);
+            e->flags = SafeReadU(d + ED_FLAGS);
+            e->randomAngle = SafeReadF(d + ED_RANDOMANGLE);
+            for (int i = 0; i < 2; i++) e->dimensions[i] = SafeReadF(d + ED_DIMENSION + i * 4);
+            for (int i = 0; i < 3; i++) e->randomPos[i] = SafeReadF(d + ED_RANDOMPOS + i * 4);
+            for (int i = 0; i < 9; i++) e->rot[i] = SafeReadF(d + ED_ROT + i * 4);
+        }
+        e->authored = desc && !IsTunedDebrisEffect(f->effect, *e);
+        if (!e->authored) f->hasDebrisEmitter = true;
         e->accum   = 0.0f;
         e->emitted = 0;
         /* Find the real floor under the blast so debris falls to the ground
@@ -5558,8 +5719,10 @@ static void* __fastcall Hook_CreateEmitter(void* thisPtr, void* edx, const void*
     }
     LeaveCriticalSection(&g_fluidLock);
 
-    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f axis=(%.2f,%.2f,%.2f) cone=%.0f deg floorZ=%.2f -> 0x%08X",
-            ox, oy, oz, rate, speed, life, ax, ay, az, ra * 57.29578f, e ? e->floorZ : 0.0f, (DWORD)e);
+    ShimLog("createEmitter @ (%.1f,%.1f,%.1f) rate=%.1f speed=%.1f life=%.2f axis=(%.2f,%.2f,%.2f) cone=%.0f deg floorZ=%.2f -> 0x%08X (%s)",
+            ox, oy, oz, rate, speed, life, ax, ay, az, (e && e->authored ? e->randomAngle : ra) * 57.29578f,
+            e ? e->floorZ : 0.0f, (DWORD)e,
+            e && e->authored ? "authored" : "debris");
     return e;
 }
 
@@ -6176,6 +6339,7 @@ __declspec(dllexport) void  __cdecl NpReleasePhysicsSDK(void* s) { NxReleasePhys
 static const char* k_iniTemplate =
     "; PhysX Shim settings for GRAW. Delete this file to get the defaults back.\n"
     "; Changes take effect the next time the game starts.\n"
+    "; Other fluid effects use their own emitter and fluid settings, with SpeedCap applied.\n"
     "[Debris]\n"
     "; particles per explosion (100-3000). More = denser but costs more CPU.\n"
     "DebrisCount=1800\n"
@@ -6307,7 +6471,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v86b for GRAW (debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v87 for GRAW (authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
