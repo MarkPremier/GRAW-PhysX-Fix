@@ -608,6 +608,21 @@ The plan approved by the owner has four steps:
 - The game ini was set to `Style=card`. Backups: `PhysXLoader.dll.v73`,
   `PhysXShim.ini.v73`.
 
+### v74b (owner on v74: "the particles definitely need to flow out further, they clump too close")
+
+- The default `SpeedCap` is now 6 (the owner's 6 m/s throw); 4.32 remains the card's
+  exact value.
+- probe19 mode 2 on flat ground:
+
+  | | r50 | r90 | still moving at 3.5 s |
+  |---|---|---|---|
+  | card at 6 m/s | 7.2 m | 8.8 m | 76% |
+  | v72 ball (approved spread) | 7.5 m | 8.9 m | 89% |
+  | card at 4.32 m/s | 4.3 m | 5.6 m | — |
+
+  - Damping 0.15 at 4.32 only reached r50 5.1 m.
+- Backup of v74: `PhysXLoader.dll.v74`.
+
 ### Next
 
 - The owner tests v71 near cars and posts and on road. In the log, check:
