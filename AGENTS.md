@@ -49,6 +49,24 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   is cancelled. Look for `ground fit on worker` and `deferred ground setup` when
   testing in the game.
 
+## Possible follow-ups
+
+- **Optional shared debris pool.** The v89q Guardrail 9 recording
+  `PhysXRecord-20261207-235524.bin` recorded 3,600 live flecks in one GRAW fluid
+  with a 2,000-particle descriptor. Consider an opt-in cap on emission across
+  that fluid's live bursts. Keep the single-blast behavior and test repeated
+  blasts at short intervals. The original card's handling of emissions that
+  hit the cap still needs a live comparison.
+- **Join flat collision seams.** The x86 `seam-contact.cpp` probe in
+  `%TEMP%\graw-v90-review` drove 256 slow flecks at a join using the installed
+  PhysX 2.8.3 runtime and the shim's convex prism path. All crossed the level
+  join, including with an exact duplicate collider. A 3 mm lip stopped 91,
+  an 8 mm lip stopped all 256, and a 20 mm gap dropped 65 under the floor. The
+  100 mm kerb stopped all 256 as expected. Earlier Guardrail 9 exports show
+  3.3–5.4 mm steps inside fill on otherwise flat ground (see v86). Prioritize
+  matching the vertices along bake-to-fill and fill-to-fill boundaries where
+  the game's ground confirms a continuous surface. Keep real risers and gutters.
+
 ## v87: authored fluid effects (2026-12-04)
 
 - v87 (`01ed906`) is installed locally as `PhysXLoader.real.dll`. The rollback
