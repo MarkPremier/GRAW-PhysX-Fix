@@ -4738,6 +4738,186 @@ static int RayGround28(const Burst28* f, const float* hz, float* out, int cap) {
     return n;
 }
 
+
+/* After clipping, a corner on one patch can meet the middle of another
+ * patch's edge. A millimetre lip there can stop a slow fleck. Only move fill
+ * vertices toward an existing edge and only when the game sees one surface. */
+#define F28_SEAM_XY 0.002f
+#define F28_SEAM_MAX 0.008f
+#define F28_SEAM_TOL 0.0015f
+#define F28_SEAM_PROBE 0.04f
+#define F28_SEAM_CHECKS 12
+#define F28_SEAM_MS 2.0
+
+struct GroundSeam28 {
+    int face;
+    float x, y, z, nx, ny;
+};
+
+static bool GroundSeamEdge28(const float* v, const float center[2], const float* a, const float* b,
+                             GroundSeam28* seam) {
+    const float dx = b[0] - a[0], dy = b[1] - a[1], length2 = dx * dx + dy * dy;
+    if (length2 < F28_SEAM_PROBE * F28_SEAM_PROBE) return false;
+    const float t = ((v[0] - a[0]) * dx + (v[1] - a[1]) * dy) / length2;
+    if (t < 0.0f || t > 1.0f) return false;
+    const float x = a[0] + t * dx, y = a[1] + t * dy, z = a[2] + t * (b[2] - a[2]);
+    const float vx = v[0] - x, vy = v[1] - y, dz = fabsf(v[2] - z);
+    if (vx * vx + vy * vy > F28_SEAM_XY * F28_SEAM_XY || dz < 0.001f || dz > F28_SEAM_MAX)
+        return false;
+    const float invLength = 1.0f / sqrtf(length2);
+    const float nx = -dy * invLength, ny = dx * invLength;
+    if ((center[0] - x) * nx + (center[1] - y) * ny >= -F28_SEAM_XY) return false;
+    seam->x = x; seam->y = y; seam->z = z; seam->nx = nx; seam->ny = ny;
+    return true;
+}
+
+/* The clipped fill can also overlap a different triangle. Its corner then
+ * sits inside the supporting face, where there is no opposing edge to match. */
+static bool GroundSeamOverlap28(const float* p, const float* along, const float* face, const float* normal,
+                                GroundSeam28* seam) {
+    const float dx = along[0] - p[0], dy = along[1] - p[1], length2 = dx * dx + dy * dy;
+    if (length2 < F28_SEAM_PROBE * F28_SEAM_PROBE) return false;
+    const float z = face[2] - (normal[0] * (p[0] - face[0]) + normal[1] * (p[1] - face[1])) / normal[2];
+    const float dz = fabsf(p[2] - z);
+    if (dz < 0.001f || dz > F28_SEAM_MAX) return false;
+    const float scale = 1.0f / sqrtf(length2), nx = -dy * scale, ny = dx * scale;
+    float lo = 1e30f, hi = -1e30f;
+    for (int e = 0; e < 3; e++) {
+        const float* a = face + e * 3, *b = face + ((e + 1) % 3) * 3;
+        if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) < 0.0f) return false;
+        const float side = (a[0] - p[0]) * nx + (a[1] - p[1]) * ny;
+        lo = fminf(lo, side); hi = fmaxf(hi, side);
+    }
+    if (lo >= -F28_SEAM_XY || hi <= F28_SEAM_XY) return false;
+    seam->x = p[0]; seam->y = p[1]; seam->z = z; seam->nx = nx; seam->ny = ny;
+    return true;
+}
+
+static bool GroundSeamConfirmed28(const GroundSeam28& seam, const float* faceNormal) {
+    float edgeZ[2];
+    const unsigned __int64 savedMask = g_slotMask;
+    g_slotMask = F28_GROUND_SLOT;
+    for (int side = 0; side < 2; side++) {
+        const float distance = side == 0 ? F28_SEAM_PROBE : -F28_SEAM_PROBE;
+        const float dx = seam.nx * distance, dy = seam.ny * distance;
+        const float x = seam.x + dx, y = seam.y + dy;
+        float p[3], n[3];
+        if (!GrawRaySeg(x, y, seam.z + 0.05f, x, y, seam.z - 0.05f, p, n) ||
+            n[2] < 0.95f || n[0] * faceNormal[0] + n[1] * faceNormal[1] + n[2] * faceNormal[2] < 0.9995f) {
+            g_slotMask = savedMask;
+            return false;
+        }
+        edgeZ[side] = p[2] + (n[0] * dx + n[1] * dy) / n[2];
+    }
+    g_slotMask = savedMask;
+    return fabsf(edgeZ[0] - edgeZ[1]) <= F28_SEAM_TOL &&
+           fabsf(seam.z - edgeZ[0]) <= F28_SEAM_TOL && fabsf(seam.z - edgeZ[1]) <= F28_SEAM_TOL;
+}
+
+/* Keep all copies of an already-shared vertex together. Only Z changes, so
+ * the grid stays valid. Fixed vertices also keep an accepted anchor edge
+ * from being moved by a later repair. */
+static void GroundSeamCopies28(const LmGrid& grid, float* tri, int nSoup, BYTE* fixed,
+                                const float p[3], float z, bool move) {
+    int i, j, i1, j1;
+    if (!LmGridRange(&grid, p[0], p[1], p[0], p[1], &i, &j, &i1, &j1)) return;
+    const int cell = j * grid.w + i;
+    for (int entry = grid.start[cell]; entry < grid.start[cell + 1]; entry++) {
+        const int t = grid.idx[entry];
+        for (int k = 0; k < 3; k++) {
+            const int id = t * 3 + k;
+            float* v = tri + id * 3;
+            if (v[0] == p[0] && v[1] == p[1] && v[2] == p[2]) {
+                if (move && !fixed[id] && t >= nSoup) v[2] = z;
+                fixed[id] = 1;
+            }
+        }
+    }
+}
+
+static int StitchGround28(Burst28* f, float* tri, int nSoup, int count) {
+    const int nFill = count - nSoup;
+    if (nFill <= 0) return 0;
+    LARGE_INTEGER start, now, freq;
+    QueryPerformanceCounter(&start); QueryPerformanceFrequency(&freq);
+    const LONGLONG end = start.QuadPart + (LONGLONG)(F28_SEAM_MS * freq.QuadPart / 1000.0);
+    LmGrid grid = {};
+    const float r = F28_MESH_R + 3.0f;
+    if (!LmGridBuild(&grid, tri, count, f->o28x - r, f->o28y - r, f->o28x + r, f->o28y + r, 0.5f)) return 0;
+    BYTE* fixed = (BYTE*)calloc(count * 3, 1);
+    MeshKey28* order = (MeshKey28*)malloc(nFill * sizeof(*order));
+    if (!fixed || !order) {
+        free(fixed); free(order); LmGridFree(&grid);
+        return 0;
+    }
+    for (int i = 0; i < nFill; i++) {
+        const float* a = tri + (nSoup + i) * 9;
+        const float dx = (a[0] + a[3] + a[6]) / 3.0f - f->o28x, dy = (a[1] + a[4] + a[7]) / 3.0f - f->o28y;
+        order[i] = {dx * dx + dy * dy, nSoup + i};
+    }
+    qsort(order, nFill, sizeof(*order), MeshKeyCmp);
+    int checks = 0, stitched = 0;
+    for (int k = 0; k < nFill && checks < F28_SEAM_CHECKS; k++) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= end) break;
+        const int t = order[k].i;
+        float* a = tri + t * 9;
+        float normal[3]; LmNormal(a, normal);
+        if (normal[2] < 0.95f) continue;
+        const float center[2] = {(a[0] + a[3] + a[6]) / 3.0f, (a[1] + a[4] + a[7]) / 3.0f};
+        for (int v = 0; v < 3 && checks < F28_SEAM_CHECKS; v++) {
+            const float p[3] = {a[v * 3], a[v * 3 + 1], a[v * 3 + 2]};
+            if (fixed[t * 3 + v]) continue;
+            int i0, j0, i1, j1;
+            if (!LmGridRange(&grid, p[0] - F28_SEAM_XY, p[1] - F28_SEAM_XY,
+                             p[0] + F28_SEAM_XY, p[1] + F28_SEAM_XY, &i0, &j0, &i1, &j1)) continue;
+            GroundSeam28 best = {-1};
+            bool bakedCorner = false;
+            for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) {
+                const int cell = j * grid.w + i;
+                for (int ix = grid.start[cell]; ix < grid.start[cell + 1]; ix++) {
+                    const int u = grid.idx[ix];
+                    if (u == t) continue;
+                    const float* b = tri + u * 9;
+                    for (int e = 0; e < 3; e++)
+                        if (u < nSoup && b[e * 3] == p[0] && b[e * 3 + 1] == p[1] && b[e * 3 + 2] == p[2])
+                            bakedCorner = true;
+                    if (best.face >= 0 && u >= best.face) continue;  /* bake first, stable choice among fill faces */
+                    float n[3]; LmNormal(b, n);
+                    if (n[2] < 0.95f || normal[0] * n[0] + normal[1] * n[1] + normal[2] * n[2] < 0.9995f) continue;
+                    GroundSeam28 hit;
+                    bool found = false;
+                    for (int e = 0; e < 3 && !found; e++)
+                        found = GroundSeamEdge28(p, center, b + e * 3, b + ((e + 1) % 3) * 3, &hit);
+                    if (found || GroundSeamOverlap28(p, a + ((v + 1) % 3) * 3, b, n, &hit) ||
+                                 GroundSeamOverlap28(p, a + ((v + 2) % 3) * 3, b, n, &hit)) {
+                        best = hit; best.face = u;
+                    }
+                }
+            }
+            if (bakedCorner || best.face < 0) continue;
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart >= end) break;
+            const float* b = tri + best.face * 9;
+            float n[3]; LmNormal(b, n);
+            checks++;
+            if (!GroundSeamConfirmed28(best, n)) continue;
+            for (int e = 0; e < 3; e++) GroundSeamCopies28(grid, tri, nSoup, fixed, b + e * 3, 0.0f, false);
+            const float z = best.z - (n[0] * (p[0] - best.x) + n[1] * (p[1] - best.y)) / n[2];
+            GroundSeamCopies28(grid, tri, nSoup, fixed, p, z, true);
+            stitched++;
+        }
+    }
+    free(fixed); free(order); LmGridFree(&grid);
+    if (checks) {
+        QueryPerformanceCounter(&now);
+        ShimLog("  fluid[%d] burst %d: ground seams: %d of %d checked corners stitched (%.2f ms)",
+                f->fidx, f->bidx, stitched, checks, (now.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart);
+    }
+    return stitched;
+}
+
+
 static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     if (!g_cfgMesh || !g28Cook) return 0;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
@@ -4899,6 +5079,7 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
         ShimLog("  fluid[%d] burst %d: opened the colonnade paving to debris (%d collision triangles trimmed)",
                 f->fidx, f->bidx, walkwayFaces);
     }
+    if (cardFill && n > nSoup) StitchGround28(f, sel, nSoup, n);
     if (StairSteps28(f, sel, &n, F28_MESH_MAX_TRIS, &nSoup)) f->mSoup28 = nSoup;   /* v89 */
     MeshKey28* ks = NULL;
     if (!n || !LmMerge(sel, n, &f->mMerged28)
@@ -7192,6 +7373,7 @@ static const char* k_iniTemplate =
     "; rays and snapped onto the bake at the edges (v86); 0 = bake only, as v85\n"
     "CardFill=1\n"
     "; extra ground is prepared across ticks while the burst runs\n"
+    "; tiny seams are stitched where both sides match the game ground\n"
     "; card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy\n"
     "; monument). 1 = debris collides with steps cut from those ramps instead (not how the\n"
     "; AGEIA card did it, which had the ramp too; v89); 0 = the ramp, as the game has it\n"
@@ -7284,7 +7466,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v90 for GRAW (time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v91 for GRAW (stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

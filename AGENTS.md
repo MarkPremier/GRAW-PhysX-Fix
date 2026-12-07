@@ -49,6 +49,27 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   is cancelled. Look for `ground fit on worker` and `deferred ground setup` when
   testing in the game.
 
+## v91: stitch verified ground seams (2026-12-08)
+
+- Installed locally as `PhysXLoader.real.dll`. Rollback is
+  `PhysXLoader.real.dll.v90`.
+- `StitchGround28` checks the join after hole clipping and before stair
+  conversion and prism cooking. A fill corner may move vertically by up to
+  8 mm to meet an adjoining or overlapping ground face. Two game rays on
+  opposite sides must agree with that face to within 1.5 mm, accounting for
+  slope. Shared fill vertex copies move together. The baked triangles are
+  kept as supplied, and the pass leaves gaps where the rays find no ground.
+  It starts near the impact and uses a 12-check limit and a 2 ms target.
+- The x86 runtime probe in `%TEMP%\graw-v91-review\seam-stitch.cpp` sent 256
+  flecks at an artificial 8 mm lip. Before the pass 0 crossed. With the pass
+  all crossed in bake/fill, fill/fill and overlapping-triangle fixtures. A
+  genuine 8 mm lip and a 100 mm kerb still stopped them.
+- A replay of the kept Guardrail 9 mesh for bake 3, with ground rays simulated
+  from the captured geometry, stitched 12 corners and retained the same
+  sampled coverage. The earlier 2 cm neighbour scan included ordinary slopes.
+  With slope removed from that measurement, the steepest fill-to-fill change
+  in the bake 3 sample fell from 2.2 to 1.7 mm. Gameplay testing is pending.
+
 ## Possible follow-ups
 
 - **Optional shared debris pool.** The v89q Guardrail 9 recording
@@ -57,15 +78,6 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   that fluid's live bursts. Keep the single-blast behavior and test repeated
   blasts at short intervals. The original card's handling of emissions that
   hit the cap still needs a live comparison.
-- **Join flat collision seams.** The x86 `seam-contact.cpp` probe in
-  `%TEMP%\graw-v90-review` drove 256 slow flecks at a join using the installed
-  PhysX 2.8.3 runtime and the shim's convex prism path. All crossed the level
-  join, including with an exact duplicate collider. A 3 mm lip stopped 91,
-  an 8 mm lip stopped all 256, and a 20 mm gap dropped 65 under the floor. The
-  100 mm kerb stopped all 256 as expected. Earlier Guardrail 9 exports show
-  3.3–5.4 mm steps inside fill on otherwise flat ground (see v86). Prioritize
-  matching the vertices along bake-to-fill and fill-to-fill boundaries where
-  the game's ground confirms a continuous surface. Keep real risers and gutters.
 
 ## v87: authored fluid effects (2026-12-04)
 
