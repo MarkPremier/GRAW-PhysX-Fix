@@ -324,6 +324,7 @@ typedef struct DummyFluid DummyFluid;
 #define MAX_BURSTS28 8        /* simultaneous 2.8 bursts per game fluid (rapid rockets add emitters) */
 #define F28_EFFECT_CAP 65535u /* NxFluidDesc requires fewer than 65536 particles */
 struct Burst28;
+struct CardGroundWork28;
 /* a box actor (local Y-up). v50: or a cooked convex slope piece -- then c/h/r is its
  * bounding box (spawn checks), mesh the 2.8 convex mesh (released once the actor is
  * gone) and cv/thick its top corners and thickness (to replay it from the scan cache). */
@@ -523,9 +524,9 @@ typedef struct Burst28 {
     /* v86: level ground in the bake's holes (card mode) */
     int         mFill28, mFillConf28, mFillOn28, mFillSnap28, mFillWeld28, mFillHoles28, mFillCells28;
     /* v88: no bake at all here -- the level's own triangles, tried again for a few ticks */
-    int         mNoBake28, mMeshRetry28, mFillFinal28, mQuiet28;
-    int         mFillWait28; void* mOwner28;                  /* v88b: waiting for this blast's level triangles */
-    int         mFillNewer28;                                 /* v89d: every scene refused: wait for one read after harvest no. N */
+    int         mNoBake28;
+    void*       mOwner28;                                     /* source scene for late ground */
+    CardGroundWork28* mGroundWork28;
     int         mRayGround28;                                 /* v89e: triangles built from the game's ground rays */
     float       mSoupOrigin28[3];
     int         mSoupWallSkip28;
@@ -534,7 +535,9 @@ typedef struct Burst28 {
 
 static DummyFluid g_fluids[MAX_FLUIDS];
 static int ChunkHit28(float wx, float wy, float wz, float* bottomZ);   /* v51 */
-static int  MeshBegin28(Burst28* f, int retry = 0);                    /* v69; v88 retry */
+static int  MeshBegin28(Burst28* f, const CardGroundWork28* result = NULL);
+static void CardGroundFree28(CardGroundWork28* work);
+static void CardGroundStep28(Burst28* f);
 static void CaptureCardShapes28(Burst28* f, void* owner);
 static void StairProbe28(Burst28* f);                                 /* v88c */
 static int  MeshCellCovered28(Burst28* f, float dx, float dy, int idx, int hit, float hz);
@@ -1409,6 +1412,8 @@ static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHit
 }
 
 static void Free28(Burst28* f) {
+    CardGroundFree28(f->mGroundWork28);
+    f->mGroundWork28 = NULL;
     if (f->fluid28 || f->scene28) EnterCriticalSection(&g28SdkLock);
     __try {
         if (f->fluid28 && f->scene28)
@@ -2824,8 +2829,6 @@ static int Start28Setup(DummyFluid* fl, DummyEmitter* emIn) {
     if (g_cfgStyle == 2) CaptureCardShapes28(f, fl->ownerScene);
     const int mirrored = f->mNShp28;
     f->mesh28 = MeshBegin28(f);
-    if (g_cfgStyle == 2 && f->mFillWait28 && (!f->mFillFinal28 || f->mFillNewer28))
-        f->mMeshRetry28 = F28_NOBAKE_RETRY;                                                        /* v88/v88b/v89d */
     if (g_cfgStyle == 2 && f->mesh28) StairProbe28(f);                                             /* v88c */
     if (g_cfgStyle == 2) {
         Start28Push();
@@ -4184,48 +4187,6 @@ static int CardFillCands28(const Burst28* f, int cand[4], int newer = 0) {
     }
     return nc;
 }
-/* The scene and offset whose level ground fills this burst's bake holes, or -1. sg: the
- * bake's grid (soup = sel[0, nSoup)). Fits a scene to the game's ground rays (once per
- * scene content); logs why not. */
-/* v89b: the game's ground rays under the card's cells (hits facing up), once per burst. */
-static int CardFillRays28(Burst28* f, float* smp, int* nsAll) {
-    int ns = 0;
-    f->mFillFinal28 = 1;                                      /* v88: an answer, no more retries */
-    const unsigned __int64 savedMask = g_slotMask;
-    g_slotMask = F28_GROUND_SLOT;
-    for (int i = 0; i < g_nCells28 && ns < 1024; i++) {
-        const float x = f->o28x + g_cells28[i].dx, y = f->o28y + g_cells28[i].dy;
-        float p[3], nn[3];
-        (*nsAll)++;
-        if (GrawRaySeg(x, y, f->mTop28, x, y, f->rayBot28, p, nn) && nn[2] > 0.5f) {
-            smp[ns * 3] = p[0]; smp[ns * 3 + 1] = p[1]; smp[ns * 3 + 2] = p[2]; ns++;
-        }
-    }
-    g_slotMask = savedMask;
-    return ns;
-}
-/* v89e: on flat ground every offset fits the cells' rays. Add rays every 1 m from 7 to 14 m
- * out (the cells there are 2 m), where stairs and terrace edges pin the fit. */
-static int CardFillRaysFar28(Burst28* f, float* smp, int ns, int* nsAll) {
-    const unsigned __int64 savedMask = g_slotMask;
-    g_slotMask = F28_GROUND_SLOT;
-    const int n0 = ns;
-    for (int j = -14; j < 14 && ns < 1024; j++)
-        for (int i = -14; i < 14 && ns < 1024; i++) {
-            const float dx = i + 0.5f, dy = j + 0.5f, r2 = dx * dx + dy * dy;
-            if (r2 <= 49.0f || r2 > 196.0f) continue;
-            const float x = f->o28x + dx, y = f->o28y + dy;
-            float p[3], nn[3];
-            (*nsAll)++;
-            if (GrawRaySeg(x, y, f->mTop28, x, y, f->rayBot28, p, nn) && nn[2] > 0.5f) {
-                smp[ns * 3] = p[0]; smp[ns * 3 + 1] = p[1]; smp[ns * 3 + 2] = p[2]; ns++;
-            }
-        }
-    g_slotMask = savedMask;
-    ShimLog("  fluid[%d] burst %d: flat ground here: %d more game ground rays every 1 m from 7 to 14 m out, fitting again",
-            f->fidx, f->bidx, ns - n0);
-    return ns;
-}
 /* v88c/v89b: rays on a scene's triangles at a known offset (1 cm), and the most at 0.3 m off. */
 static int CardFillCheck28(const LevelScene28* L, const float* smp, int ns, float top, const float lo[2], int* best03) {
     int cov = 0;
@@ -4270,138 +4231,258 @@ static void CardKeep28(int si, const float off[2]) {
     K->harvestAt = L->harvestAt; K->nStatic = L->nStatic;
     g_lvlKeepScene = L->scene; g_lvlKeepHarv = L->harvestAt;
 }
-static int CardFillPick28(Burst28* f, const LmGrid* sg, const float* soup, float off[2], int* how) {
-    int holes = 0, cells = 0;
-    for (int i = 0; i < g_nCells28; i++) {                    /* cells with no bake surface at all */
+
+/* Rays go through the game and must run on its thread. The wide fit needs only a
+ * snapshot of those samples and the level's triangles, so its worker never touches
+ * a scene, a burst, or the game's ray query. */
+enum { CARD_GROUND_H = 14, CARD_GROUND_W = 2 * CARD_GROUND_H + 1,
+       CARD_GROUND_POINTS = CARD_GROUND_W * CARD_GROUND_W, CARD_MAX_SAMPLES = 1024 };
+enum CardGroundStage28 { CardSampleNear, CardCheckOffsets, CardFitWide, CardSampleFar, CardSampleGrid, CardWaitScene, CardApply };
+
+struct CardFitJob28 {
+    volatile LONG refs, done;
+    int scene, harvest, nTri, ns, ok;
+    float* tri;
+    LmGrid grid;
+    float samples[CARD_MAX_SAMPLES * 3], top, cx, cy;
+    LmFit fit;
+    double ms;
+};
+
+struct CardGroundWork28 {
+    CardGroundStage28 stage;
+    int cursor, ns, rays, gridRays, nc, candidate, pass, ticks;
+    int candidates[4], harvests[4];
+    int chosen, how, lastHarvest;
+    int chosenHarvest;
+    DWORD keptAt;
+    bool hasFarSamples, retried;
+    float off[2];
+    float samples[CARD_MAX_SAMPLES * 3];
+    float heights[CARD_GROUND_POINTS];
+    BYTE sampled[CARD_GROUND_POINTS];
+    CardFitJob28* job;
+    double maxSliceMs;
+};
+
+static volatile LONG g_cardFitJobs28 = 0;
+static LONGLONG g_cardGroundDeadline28 = 0;
+
+static void CardFitRelease28(CardFitJob28* job) {
+    if (job && InterlockedDecrement(&job->refs) == 0) free(job);
+}
+
+static void CardGroundFree28(CardGroundWork28* work) {
+    if (!work) return;
+    CardFitRelease28(work->job);
+    free(work);
+}
+
+static DWORD WINAPI CardFitWorker28(void* arg) {
+    CardFitJob28* job = (CardFitJob28*)arg;
+    LARGE_INTEGER start, end, fq;
+    QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&start);
+    job->ok = LmRegisterWide(job->tri, job->nTri, &job->grid, job->samples, job->ns,
+                             job->top, job->cx, job->cy, F28_FILL_HALFW, &job->fit);
+    QueryPerformanceCounter(&end);
+    job->ms = (end.QuadPart - start.QuadPart) * 1000.0 / fq.QuadPart;
+    InterlockedExchange(&job->done, 1);
+    InterlockedDecrement(&g_cardFitJobs28);
+    CardFitRelease28(job);
+    return 0;
+}
+
+static CardFitJob28* CardQueueFit28(int si, const CardGroundWork28* w, float top, float cx, float cy) {
+    const LevelScene28* L = &g_lvl[si];
+    const int cells = L->grid.w * L->grid.h;
+    if (!L->grid.start) return NULL;
+    const size_t triBytes = (size_t)L->nTri * 36;
+    const size_t startBytes = (cells + 1) * sizeof(int);
+    const size_t idxBytes = (size_t)L->grid.start[cells] * sizeof(int);
+    CardFitJob28* job = (CardFitJob28*)calloc(1, sizeof(*job) + triBytes + startBytes + idxBytes);
+    if (!job) return NULL;
+    job->refs = 2;
+    job->scene = si; job->harvest = L->harvN; job->nTri = L->nTri;
+    job->ns = w->ns; job->top = top; job->cx = cx; job->cy = cy;
+    job->tri = (float*)(job + 1);
+    job->grid = L->grid;
+    job->grid.start = (int*)((BYTE*)job->tri + triBytes);
+    job->grid.idx = (int*)((BYTE*)job->grid.start + startBytes);
+    memcpy(job->tri, L->tri, triBytes);
+    memcpy(job->grid.start, L->grid.start, startBytes);
+    if (idxBytes) memcpy(job->grid.idx, L->grid.idx, idxBytes);
+    memcpy(job->samples, w->samples, w->ns * 12);
+    InterlockedIncrement(&g_cardFitJobs28);
+    if (!QueueUserWorkItem(CardFitWorker28, job, WT_EXECUTELONGFUNCTION)) {
+        InterlockedDecrement(&g_cardFitJobs28);
+        free(job);
+        return NULL;
+    }
+    return job;
+}
+
+static bool CardSceneCurrent28(int si, int harvest) {
+    const LevelScene28* L = &g_lvl[si];
+    const int set = SetOf(si);
+    return L->tri && L->harvN == harvest && (set == NOSET || L->harvSeq == g_os[set].seq);
+}
+
+static int CardFillStart28(Burst28* f, const LmGrid* sg, const float* soup, float off[2], int* how) {
+    int holes = 0;
+    for (int i = 0; i < g_nCells28; i++) {
         const float x = f->o28x + g_cells28[i].dx, y = f->o28y + g_cells28[i].dy;
         const float p0[3] = { x, y, f->mTop28 }, p1[3] = { x, y, f->rayBot28 };
         float t;
-        cells++;
-        if (!sg || LmRaySeg(sg, soup, p0, p1, 0.0f, &t) < 0) holes++;      /* v88: sg NULL = no bake */
+        if (!sg || LmRaySeg(sg, soup, p0, p1, 0.0f, &t) < 0) holes++;
     }
-    f->mFillHoles28 = holes; f->mFillCells28 = cells;
+    f->mFillHoles28 = holes; f->mFillCells28 = g_nCells28;
     if (holes < F28_FILL_MIN_HOLE) return -1;
-    int cand[4];
-    const int nc = CardFillCands28(f, cand);
-    f->mFillWait28 = !nc;                                     /* v88b: this blast's scenes may come next tick */
-    f->mFillNewer28 = 0;
-    static float smp[1024 * 3];
-    int ns = -1, nsAll = 0, farDone = 0;
-    LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq);
-    /* v89b: three rounds, cheapest first -- each candidate's known offset (its state or its
-     * slot's last good one), then the copy kept from the last scene that lined up, then the
-     * wide fits. The game sometimes still holds the chunk scenes of a blast elsewhere (the
-     * embassy dust fall, 70 m away) and reads this blast's a second later. */
-    for (int round = 0; round < 3; round++) {
-    if (round == 1) {
-        LevelScene28* K = &g_lvl[LVL_KEEP];
-        const float lx = f->o28x - g_lvlKeepOff[0], ly = f->o28y - g_lvlKeepOff[1];
-        if (!K->tri || lx < K->lo[0] || lx > K->hi[0] || ly < K->lo[1] || ly > K->hi[1]) continue;
-        if (ns < 0) ns = CardFillRays28(f, smp, &nsAll);
-        if (ns < F28_FILL_MIN_INL) continue;
-        int best03 = 0;
-        const int inl = CardFillCheck28(K, smp, ns, f->mTop28, g_lvlKeepOff, &best03);
-        const int mg = F28_FILL_MARGIN > inl / 25 ? F28_FILL_MARGIN : inl / 25;
-        /* v89e: it was pinned when kept, so it is right wherever it covers: on flat ground the
-         * 0.3 m test can't tell, and need not */
-        const int ok = inl >= F28_FILL_MIN_INL && inl * 10 >= ns * 3;
-        ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): the level ground kept from an earlier blast at (%.3f, %.3f): %d of %d game ground rays "
-                "on its triangles within 1 cm, 0.3 m off at most %d%s -- %s", f->fidx, f->bidx, holes, cells, g_lvlKeepOff[0], g_lvlKeepOff[1],
-                inl, ns, best03, inl - best03 < mg ? " (flat here; pinned when kept)" : "", ok ? "USED" : "not used");
-        if (ok) { off[0] = g_lvlKeepOff[0]; off[1] = g_lvlKeepOff[1]; *how = 5; f->mFillWait28 = 0; return LVL_KEEP; }
-        if (!nc) f->mFillFinal28 = 0;                         /* still wait for this blast's own scenes */
-        continue;
-    }
+    int candidates[4];
+    const int nc = CardFillCands28(f, candidates);
     for (int c = 0; c < nc; c++) {
-        const int si = cand[c];
-        LevelScene28* L = &g_lvl[si];
-        if (L->cardHarv != L->harvestAt) { L->cardState = 0; L->cardHarv = L->harvestAt; }
-        if (L->cardState == 1) {
+        const int si = candidates[c];
+        const LevelScene28* L = &g_lvl[si];
+        if (L->cardHarv == L->harvestAt && L->cardState == 1) {
             off[0] = L->cardOff[0]; off[1] = L->cardOff[1]; *how = 4;
             return si;
         }
-        if (L->cardState == 2) {                              /* v88b: a "no" holds near where it was said */
-            const float dx = f->o28x - L->cardRef[0], dy = f->o28y - L->cardRef[1];
-            if (dx * dx + dy * dy < 16.0f) continue;
-            if (round == 2) L->cardState = 0;
-        }
-        if (ns < 0) ns = CardFillRays28(f, smp, &nsAll);
-        if (ns < F28_FILL_MIN_INL) {
-            ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): only %d of %d game ground rays hit -- no fill",
-                    f->fidx, f->bidx, holes, cells, ns, nsAll);
-            return -1;
-        }
-        if (round == 2 && f->authored28) {                     /* v89c: no wide fits for authored effects */
-            ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): authored effect -- no wide fit (the scenes loaded then were "
-                    "made for other blasts; a fit costs 10-15 ms each)", f->fidx, f->bidx, holes, cells);
-            break;
-        }
-        if (round == 0) {
-            if (g_cardLast28[si].ok) {                        /* v88c: the slot's last good offset, if these rays agree */
-                const float* lo = g_cardLast28[si].off;
-                int best03 = 0;
-                const int inl = CardFillCheck28(L, smp, ns, f->mTop28, lo, &best03);
-                const int mg = F28_FILL_MARGIN > inl / 25 ? F28_FILL_MARGIN : inl / 25;
-                const int sameSet = g_cardLast28[si].seq && g_cardLast28[si].seq == L->harvSeq && g_cardLast28[si].scene == L->scene;
-                if (inl >= F28_FILL_MIN_INL && inl * 10 >= ns * 3 && (inl - best03 >= mg || sameSet)) {   /* v89e */
-                    L->cardState = 1; L->cardOff[0] = lo[0]; L->cardOff[1] = lo[1];
-                    ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): scene[%d] at its last offset (%.3f, %.3f): %d of %d game ground rays "
-                            "on its triangles within 1 cm, 0.3 m off at most %d%s -- USED", f->fidx, f->bidx, holes, cells, si, lo[0], lo[1], inl, ns, best03,
-                            inl - best03 < mg ? " (flat here; same set as when pinned)" : "");
-                    CardKeep28(si, lo);
-                    off[0] = lo[0]; off[1] = lo[1]; *how = 4;
-                    return si;
-                }
-            }
-            continue;
-        }
-        const float* so = SceneOffset(si);
-        /* v88d: around the set's seed first, then around the blast itself. The seed can belong
-         * to another blast (a set made for the dust fall 60 m away, or not yet re-estimated);
-         * the offset that lines up has always been within a few metres of the blast. */
-        for (int pass = 0; pass < 2; pass++) {
-        const float cx = pass || !so ? f->o28x : so[0], cy = pass || !so ? f->o28y : so[1];
-        if (pass && (!so || (so[0] - cx) * (so[0] - cx) + (so[1] - cy) * (so[1] - cy) < 4.0f)) break;
-        LmFit fit;
-        QueryPerformanceCounter(&t0);
-        const int ok = LmRegisterWide(L->tri, L->nTri, &L->grid, smp, ns, f->mTop28, cx, cy, F28_FILL_HALFW, &fit);
-        QueryPerformanceCounter(&t1);
-        /* v89e: with the far rays the flat majority would raise the margin past any edge; use
-     * 12 or 2% instead (offline, a scene without the stairs passed 7 vs 6 and moved 1.9 m) */
-        const int margin = farDone ? (2 * F28_FILL_MARGIN > fit.inl / 50 ? 2 * F28_FILL_MARGIN : fit.inl / 50)
-                         : F28_FILL_MARGIN > fit.inl / 25 ? F28_FILL_MARGIN : fit.inl / 25;
-        const int good = ok && fit.inl >= F28_FILL_MIN_INL && fit.inl * 10 >= ns * 3;
-        const int pinned = fit.inl - fit.inl03 >= margin, unique = fit.inl - fit.rival >= margin;
-        L->cardState = good && pinned && unique ? 1 : 2;
-        L->cardOff[0] = fit.ox; L->cardOff[1] = fit.oy;
-        L->cardRef[0] = f->o28x; L->cardRef[1] = f->o28y;
-        ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): scene[%d] fitted to %d game ground rays around (%.2f, %.2f)%s: "
-                "offset (%.3f, %.3f), %d on its triangles within 1 cm (%d over any), 0.3 m off %d, best other minimum %d at (%.2f, %.2f) "
-                "(%d compared), mean error %.1f mm, %.1f ms -- %s",
-                f->fidx, f->bidx, holes, cells, si, ns, cx, cy, so && !pass ? " (its set's seed)" : " (the blast)",
-                fit.ox, fit.oy, fit.inl, fit.cov, fit.inl03, fit.rival, fit.rox, fit.roy, fit.nMin, fit.cost * 1000.0f,
-                (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
-                L->cardState == 1 ? "USED" : !ok ? "failed (out of memory / too wide)" : !good ? "not used (too few rays on the triangles)"
-                : !pinned ? "not used (flat: 0.3 m off fits as well)" : "not used (another offset fits as well)");
-        if (good && !pinned && !farDone && ns < 1024) {         /* v89e: flat -- look further out, same pass again */
-            ns = CardFillRaysFar28(f, smp, ns, &nsAll); farDone = 1;
-            pass--; continue;
-        }
-        if (L->cardState == 1) {
-            g_cardLast28[si].ok = 1; g_cardLast28[si].off[0] = fit.ox; g_cardLast28[si].off[1] = fit.oy;
-            g_cardLast28[si].seq = L->harvSeq; g_cardLast28[si].scene = L->scene;
-            const float fo[2] = { fit.ox, fit.oy };
-            CardKeep28(si, fo);
-            off[0] = fit.ox; off[1] = fit.oy; *how = 4; return si;
-        }
-        }                                                     /* v88d: seed, then blast */
     }
-    }                                                         /* v89b: rounds */
-    if (!nc && !f->mQuiet28) ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells), but no scene's level triangles reach here yet -- waiting a few ticks",
-                     f->fidx, f->bidx, holes, cells);
-    if (nc && !f->mFillFinal28) f->mFillFinal28 = 1;          /* every candidate already refused */
-    if (nc) { f->mFillWait28 = 1; f->mFillNewer28 = g_lvlHarvN; }   /* v89d: this blast's own set may be read next */
+    f->mGroundWork28 = (CardGroundWork28*)calloc(1, sizeof(CardGroundWork28));
+    if (f->mGroundWork28) {
+        f->mGroundWork28->chosen = -1;
+        ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): ground setup deferred",
+                f->fidx, f->bidx, holes, g_nCells28);
+    }
     return -1;
+}
+
+static float CardGroundRay28(Burst28* f, float dx, float dy) {
+    const float x = f->o28x + dx, y = f->o28y + dy;
+    float p[3], normal[3];
+    const unsigned __int64 saved = g_slotMask;
+    g_slotMask = F28_GROUND_SLOT;
+    const int hit = GrawRaySeg(x, y, f->mTop28, x, y, f->rayBot28, p, normal);
+    g_slotMask = saved;
+    return hit && normal[2] > 0.5f ? p[2] : -1e30f;
+}
+
+static void CardAddSample28(CardGroundWork28* w, const Burst28* f, float dx, float dy, float z) {
+    if (z < -1e29f || w->ns >= CARD_MAX_SAMPLES) return;
+    float* p = w->samples + w->ns++ * 3;
+    p[0] = f->o28x + dx; p[1] = f->o28y + dy; p[2] = z;
+}
+
+static void CardCandidates28(Burst28* f, CardGroundWork28* w, int newer) {
+    w->nc = CardFillCands28(f, w->candidates, newer);
+    for (int c = 0; c < w->nc; c++) w->harvests[c] = g_lvl[w->candidates[c]].harvN;
+    w->lastHarvest = g_lvlHarvN;
+    w->candidate = w->pass = 0;
+}
+
+static void CardUseOffset28(CardGroundWork28* w, int si, const float off[2]) {
+    if (si != LVL_KEEP) {
+        LevelScene28* L = &g_lvl[si];
+        L->cardState = 1; L->cardHarv = L->harvestAt;
+        L->cardOff[0] = off[0]; L->cardOff[1] = off[1];
+        g_cardLast28[si] = {1, {off[0], off[1]}, L->harvSeq, L->scene};
+        CardKeep28(si, off);
+    }
+    w->chosen = si; w->how = si == LVL_KEEP ? 5 : 4;
+    w->chosenHarvest = g_lvl[si].harvN;
+    w->keptAt = g_lvl[si].harvestAt;
+    w->off[0] = off[0]; w->off[1] = off[1];
+    w->stage = CardApply;
+}
+
+static void CardCheckOffset28(Burst28* f, CardGroundWork28* w) {
+    if (w->candidate < w->nc) {
+        const int c = w->candidate++, si = w->candidates[c];
+        if (!CardSceneCurrent28(si, w->harvests[c]) || !g_cardLast28[si].ok) return;
+        const LevelScene28* L = &g_lvl[si];
+        const float* off = g_cardLast28[si].off;
+        int best03 = 0;
+        const int inl = CardFillCheck28(L, w->samples, w->ns, f->mTop28, off, &best03);
+        const bool sameSet = g_cardLast28[si].seq && g_cardLast28[si].seq == L->harvSeq && g_cardLast28[si].scene == L->scene;
+        if (inl >= F28_FILL_MIN_INL && inl * 10 >= w->ns * 3 &&
+            (inl - best03 >= max(F28_FILL_MARGIN, inl / 25) || sameSet))
+            CardUseOffset28(w, si, off);
+        return;
+    }
+    const LevelScene28* K = &g_lvl[LVL_KEEP];
+    const float lx = f->o28x - g_lvlKeepOff[0], ly = f->o28y - g_lvlKeepOff[1];
+    if (K->tri && lx >= K->lo[0] && lx <= K->hi[0] && ly >= K->lo[1] && ly <= K->hi[1]) {
+        const int inl = LmRegInliers(K->tri, &K->grid, w->samples, w->ns, f->mTop28,
+                                     g_lvlKeepOff[0], g_lvlKeepOff[1], 0.01f, NULL);
+        if (inl >= F28_FILL_MIN_INL && inl * 10 >= w->ns * 3) {
+            CardUseOffset28(w, LVL_KEEP, g_lvlKeepOff);
+            return;
+        }
+    }
+    w->candidate = 0;
+    w->stage = f->authored28 ? CardWaitScene : CardFitWide;
+}
+
+/* Returns false while waiting for a worker slot or for a result. */
+static bool CardWideStep28(Burst28* f, CardGroundWork28* w) {
+    if (w->candidate >= w->nc) {
+        w->stage = CardSampleGrid; w->cursor = 0;
+        return true;
+    }
+
+    const int c = w->candidate, si = w->candidates[c];
+    LevelScene28* L = &g_lvl[si];
+    if (w->job) {
+        CardFitJob28* job = w->job;
+        if (!InterlockedCompareExchange(&job->done, 0, 0)) return false;
+        w->job = NULL;
+        if (CardSceneCurrent28(si, job->harvest)) {
+            const LmFit& fit = job->fit;
+            const int margin = w->hasFarSamples ? max(2 * F28_FILL_MARGIN, fit.inl / 50) : max(F28_FILL_MARGIN, fit.inl / 25);
+            const bool good = job->ok && fit.inl >= F28_FILL_MIN_INL && fit.inl * 10 >= w->ns * 3;
+            const bool pinned = fit.inl - fit.inl03 >= margin, unique = fit.inl - fit.rival >= margin;
+            ShimLog("  fluid[%d] burst %d: ground fit on worker: scene[%d] near (%.2f, %.2f), %d/%d inliers, "
+                    "0.3 m off %d, rival %d, %.1f ms -- %s",
+                    f->fidx, f->bidx, si, job->cx, job->cy, fit.inl, w->ns, fit.inl03, fit.rival, job->ms,
+                    good && pinned && unique ? "USED" : !good ? "too few matches" : !pinned ? "flat" : "ambiguous");
+            if (good && pinned && unique) {
+                const float off[2] = {fit.ox, fit.oy};
+                CardUseOffset28(w, si, off);
+            } else if (good && !pinned && !w->hasFarSamples) {
+                w->stage = CardSampleFar; w->cursor = 0;
+            } else {
+                w->pass++;
+            }
+        } else {
+            w->candidate++; w->pass = 0;
+        }
+        CardFitRelease28(job);
+        return true;
+    }
+
+    if (!CardSceneCurrent28(si, w->harvests[c])) {
+        w->candidate++; w->pass = 0;
+        return true;
+    }
+    const float dx = f->o28x - L->cardRef[0], dy = f->o28y - L->cardRef[1];
+    if (L->cardHarv == L->harvestAt && L->cardState == 2 && dx * dx + dy * dy < 16.0f) {
+        w->candidate++; w->pass = 0;
+        return true;
+    }
+    const float* seed = SceneOffset(si);
+    const float sx = seed ? seed[0] - f->o28x : 0.0f, sy = seed ? seed[1] - f->o28y : 0.0f;
+    if (w->pass >= 2 || (w->pass == 1 && sx * sx + sy * sy < 4.0f)) {
+        L->cardState = 2; L->cardHarv = L->harvestAt;
+        L->cardRef[0] = f->o28x; L->cardRef[1] = f->o28y;
+        w->candidate++; w->pass = 0;
+        return true;
+    }
+    if (InterlockedCompareExchange(&g_cardFitJobs28, 0, 0) >= 2) return false;
+    w->job = CardQueueFit28(si, w, f->mTop28, f->o28x + (w->pass ? 0.0f : sx),
+                           f->o28y + (w->pass ? 0.0f : sy));
+    if (w->job) return false;
+    w->candidate++; w->pass = 0;
+    return true;
 }
 
 /* v89: GRAW's physics triangles have smooth ramps where stairs are drawn (the embassy
@@ -4638,28 +4719,11 @@ static void MeshFree28(Burst28* f) {
     f->mSoupSwap28 = 0; f->mDup28 = 0; f->mFill28 = 0; f->mFillConf28 = 0; f->mFillOn28 = 0;
     f->mFillSnap28 = 0; f->mFillWeld28 = 0; f->mesh28 = 0; f->mRayGround28 = 0;
 }
-/* v89e: when no level triangles line up (the chunk scenes loaded then don't cover here, or
- * the ground is too flat to pin them), the game's own ground rays on a 1 m grid out to 14 m
- * become the ground: two triangles per square whose four corners hit ground facing up within
- * 1.2 m of each other. Holes stay holes (the safety plane is under the lowest ground). */
-static int RayGround28(Burst28* f, float* out, int cap, int* nRays, double* ms) {
-    LARGE_INTEGER q0, q1, qf; QueryPerformanceCounter(&q0); QueryPerformanceFrequency(&qf);
-    enum { H = 14, W = 2 * H + 1 };
-    static float hz[W * W];
-    const unsigned __int64 savedMask = g_slotMask;
-    g_slotMask = F28_GROUND_SLOT;
-    *nRays = 0;
-    for (int j = 0; j < W; j++)
-        for (int i = 0; i < W; i++) {
-            const float dx = (float)(i - H), dy = (float)(j - H);
-            hz[j * W + i] = -1e30f;
-            if (dx * dx + dy * dy > (H + 1.5f) * (H + 1.5f)) continue;
-            const float x = f->o28x + dx, y = f->o28y + dy;
-            float p[3], nn[3];
-            (*nRays)++;
-            if (GrawRaySeg(x, y, f->mTop28, x, y, f->rayBot28, p, nn) && nn[2] > 0.5f) hz[j * W + i] = p[2];
-        }
-    g_slotMask = savedMask;
+
+/* Fill the same 1 m ground grid as v89e. The heights were sampled across game
+ * ticks, with integer cell samples reused when they land on the same vertex. */
+static int RayGround28(const Burst28* f, const float* hz, float* out, int cap) {
+    const int H = CARD_GROUND_H, W = CARD_GROUND_W;
     int n = 0;
     for (int j = 0; j + 1 < W; j++)
         for (int i = 0; i + 1 < W; i++) {
@@ -4669,15 +4733,13 @@ static int RayGround28(Burst28* f, float* out, int cap, int* nRays, double* ms) 
             if (hi - lo > 1.2f || n + 2 > cap) continue;
             const float x0 = f->o28x + (i - H), y0 = f->o28y + (j - H), x1 = x0 + 1.0f, y1 = y0 + 1.0f;
             const float t[2][9] = { { x0, y0, h00, x1, y0, h10, x1, y1, h11 }, { x0, y0, h00, x1, y1, h11, x0, y1, h01 } };
-            memcpy(out + n * 9, t[0], 36); memcpy(out + (n + 1) * 9, t[1], 36); n += 2;   /* counter-clockwise: up */
+            memcpy(out + n * 9, t[0], 36); memcpy(out + (n + 1) * 9, t[1], 36); n += 2;
         }
-    QueryPerformanceCounter(&q1);
-    *ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
     return n;
 }
-static int MeshBegin28(Burst28* f, int retry) {
+
+static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     if (!g_cfgMesh || !g28Cook) return 0;
-    f->mQuiet28 = retry && f->mMeshRetry28 > 0;               /* v88: only the last retry logs a failure */
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
     float off[2] = { 0.0f, 0.0f }; int how = 0;
     int si = -1;
@@ -4686,8 +4748,8 @@ static int MeshBegin28(Burst28* f, int retry) {
     float* sel = (float*)malloc(F28_MESH_MAX_TRIS * 36);
     int n = 0, cut = 0, i0, j0, i1, j1;
     /* v71: first the triangles the game baked for the card (this fluid's scene) */
-    void* owner = retry ? f->mOwner28 : g_pc28.fl ? g_pc28.fl->ownerScene : NULL;   /* v88b: kept for a rebuild */
-    if (!retry) f->mOwner28 = owner;
+    void* owner = result ? f->mOwner28 : g_pc28.fl ? g_pc28.fl->ownerScene : NULL;
+    if (!result) f->mOwner28 = owner;
     AcquireSRWLockExclusive(&g_bakeLock28);
     for (int k = 0; k < BAKE28_MAX && sel && owner; k++) {
         Bake28* B = &g_bake28[k];
@@ -4742,25 +4804,25 @@ static int MeshBegin28(Burst28* f, int retry) {
     /* v88: the game baked nothing for this blast (the embassy's raised terrace): the level's
      * own triangles and static shapes, lined up with the game's ground rays as for v86's holes */
     const int noBake = f->mNoBake28 = g_cfgStyle == 2 && !nSoup && g_cfgCardFill;
-    if (noBake) si = CardFillPick28(f, NULL, NULL, off, &how);
+    if (result) {
+        si = result->chosen; how = result->how;
+        off[0] = result->off[0]; off[1] = result->off[1];
+    } else if (noBake) si = CardFillStart28(f, NULL, NULL, off, &how);
     else if (g_cfgStyle != 2 || !nSoup) si = LvlPick(f->o28x, f->o28y, off, &how);
-    else if (cardFill) si = CardFillPick28(f, &sg, sel, off, &how);
+    else if (cardFill) si = CardFillStart28(f, &sg, sel, off, &how);
     /* v89e: nothing lined up where the bake has holes (or no bake): ground from the game's rays */
-    const int rayGround = si < 0 && sel && g_cfgStyle == 2 && !f->authored28 && (noBake || cardFill)
-                       && f->mFillHoles28 >= F28_FILL_MIN_HOLE;   /* a later rebuild replaces it */
+    const bool rayGround = result && si < 0 && result->cursor == CARD_GROUND_POINTS && sel;
     if (si < 0 && !nSoup && !rayGround) {
         free(sel); LmGridFree(&sg);
         int any = 0;
         for (int s = 0; s < 32; s++) if (g_lvl[s].tri) any++;
-        if (!f->mQuiet28 || f->mFillFinal28)
         ShimLog("  fluid[%d] burst %d: using %s: no PPU bake for this fluid's scene, and %s%s", f->fidx, f->bidx,
                 g_cfgStyle == 2 ? "mirrored shapes and safety floor" : "ray map",
-                noBake && f->mFillFinal28 ? "the level triangles couldn't be lined up here (see above)"
-                : !any ? "no level triangles read yet (the game builds its chunk scenes at the first blast)"
+                !any ? "no level triangles read yet (the game builds its chunk scenes at the first blast)"
                 : noBake ? "no scene with level triangles covers this spot yet"
                 : !g_lvlPn ? "the level triangles' offset isn't pinned yet (fitted to a burst's ground rays once its map is done)"
                 : "no scene with level triangles covers this spot",
-                noBake && !f->mFillFinal28 && !retry ? " -- trying again for a few ticks" : "");
+                f->mGroundWork28 && !result ? " -- ground setup deferred" : "");
         return 0;
     }
     /* then the level triangles (v69) around it -- not the ones the bake already has */
@@ -4812,11 +4874,10 @@ static int MeshBegin28(Burst28* f, int retry) {
     }
     free(seen);
     if (rayGround) {                                          /* v89e */
-        int nr = 0; double rms = 0.0;
-        const int add = RayGround28(f, sel + n * 9, F28_MESH_MAX_TRIS - n, &nr, &rms);
+        const int add = RayGround28(f, result->heights, sel + n * 9, F28_MESH_MAX_TRIS - n);
         n += add; f->mRayGround28 = add;
-        ShimLog("  fluid[%d] burst %d: ground from the game's own rays: %d rays on a 1 m grid out to 14 m -> %d triangles (%.1f ms)",
-                f->fidx, f->bidx, nr, add, rms);
+        ShimLog("  fluid[%d] burst %d: ground from the game's own rays: %d new grid rays -> %d triangles",
+                f->fidx, f->bidx, result->gridRays, add);
     }
     if (noBake) f->mFill28 = n;                               /* v88: draw flecks where they are, as on filled ground */
     if (cardFill && n > nSoup) {                           /* v86: corners onto the bake and welded, then the hole parts */
@@ -4917,6 +4978,130 @@ static int MeshBegin28(Burst28* f, int retry) {
                 f->fidx, f->bidx, f->mFillHoles28, f->mFillCells28, f->mFill28, f->mFillOn28, f->mFillConf28, f->mFillSnap28, f->mFillWeld28);
     return 1;
 }
+
+
+static LONGLONG CardGroundNow28() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static void CardGroundStep28(Burst28* f) {
+    CardGroundWork28* w = f->mGroundWork28;
+    if (!w) return;
+    ++w->ticks;
+    LARGE_INTEGER fq;
+    QueryPerformanceFrequency(&fq);
+    const LONGLONG start = CardGroundNow28();
+    if (!g_cardGroundDeadline28) g_cardGroundDeadline28 = start + fq.QuadPart / 400;   /* 2.5 ms per scene fetch */
+    if (start >= g_cardGroundDeadline28) return;
+    const int H = CARD_GROUND_H, W = CARD_GROUND_W;
+    bool keepGoing = true;
+    while (keepGoing && w->stage != CardApply && CardGroundNow28() < g_cardGroundDeadline28) {
+        switch (w->stage) {
+        case CardSampleNear: {
+            if (w->cursor >= g_nCells28) {
+                CardCandidates28(f, w, 0);
+                w->stage = w->ns >= F28_FILL_MIN_INL ? CardCheckOffsets : f->authored28 ? CardApply : CardSampleGrid;
+                w->cursor = 0;
+                break;
+            }
+            const Cell28& cell = g_cells28[w->cursor++];
+            const float z = CardGroundRay28(f, cell.dx, cell.dy);
+            w->rays++;
+            CardAddSample28(w, f, cell.dx, cell.dy, z);
+            const int x = (int)cell.dx, y = (int)cell.dy;
+            if (x == cell.dx && y == cell.dy && abs(x) <= H && abs(y) <= H) {
+                const int i = (y + H) * W + x + H;
+                w->sampled[i] = 1; w->heights[i] = z;
+            }
+            break;
+        }
+        case CardCheckOffsets:
+            CardCheckOffset28(f, w);
+            break;
+        case CardFitWide:
+            keepGoing = CardWideStep28(f, w);
+            break;
+        case CardSampleFar: {
+            const int width = 2 * H;
+            if (w->cursor >= width * width || w->ns >= CARD_MAX_SAMPLES) {
+                w->hasFarSamples = true; w->stage = CardFitWide;
+                break;
+            }
+            const int i = w->cursor++;
+            const float dx = i % width - H + 0.5f, dy = i / width - H + 0.5f, r2 = dx * dx + dy * dy;
+            if (r2 > 49.0f && r2 <= 196.0f) {
+                CardAddSample28(w, f, dx, dy, CardGroundRay28(f, dx, dy));
+                w->rays++;
+            }
+            break;
+        }
+        case CardSampleGrid: {
+            if (!w->retried && w->ns >= F28_FILL_MIN_INL && g_lvlHarvN > w->lastHarvest) {
+                CardCandidates28(f, w, w->lastHarvest);
+                if (w->nc) {
+                    w->retried = true; w->stage = CardCheckOffsets;
+                    break;
+                }
+            }
+            if (w->cursor >= CARD_GROUND_POINTS) {
+                w->stage = CardApply;
+                break;
+            }
+            const int i = w->cursor++;
+            if (w->sampled[i]) break;
+            const float dx = (float)(i % W - H), dy = (float)(i / W - H);
+            w->heights[i] = -1e30f;
+            if (dx * dx + dy * dy <= (H + 1.5f) * (H + 1.5f)) {
+                w->heights[i] = CardGroundRay28(f, dx, dy);
+                w->rays++; w->gridRays++;
+            }
+            w->sampled[i] = 1;
+            break;
+        }
+        case CardWaitScene:
+            if (w->retried || w->ticks > F28_NOBAKE_RETRY) w->stage = CardApply;
+            else if (g_lvlHarvN > w->lastHarvest) {
+                CardCandidates28(f, w, w->lastHarvest);
+                if (w->nc) { w->retried = true; w->stage = CardCheckOffsets; }
+            }
+            keepGoing = false;
+            break;
+        default: break;
+        }
+    }
+
+    const LONGLONG afterWork = CardGroundNow28();
+    const double slice = (afterWork - start) * 1000.0 / fq.QuadPart;
+    w->maxSliceMs = fmax(w->maxSliceMs, slice);
+    if (w->stage != CardApply || afterWork >= g_cardGroundDeadline28) return;
+
+    const bool useFit = w->chosen == LVL_KEEP
+        ? g_lvl[LVL_KEEP].tri && g_lvl[LVL_KEEP].harvestAt == w->keptAt &&
+          g_lvlKeepOff[0] == w->off[0] && g_lvlKeepOff[1] == w->off[1]
+        : w->chosen >= 0 && CardSceneCurrent28(w->chosen, w->chosenHarvest);
+    if (w->chosen >= 0 && !useFit && !f->authored28) {
+        w->chosen = -1; w->cursor = 0; w->stage = CardSampleGrid;
+        return;
+    }
+    const bool useGrid = w->chosen < 0 && !f->authored28 && w->cursor == CARD_GROUND_POINTS;
+    if (useFit || useGrid) {
+        if (f->mesh28) MeshFree28(f);
+        f->mesh28 = MeshBegin28(f, w);
+        if (f->mesh28 && f->frz28) {
+            memset(f->frz28, 0, f->max28);
+            memset(f->slowT28, 0, f->max28 * sizeof(float));
+        }
+    }
+    const double applyMs = (CardGroundNow28() - afterWork) * 1000.0 / fq.QuadPart;
+    ShimLog("  fluid[%d] burst %d: deferred ground setup over %d ticks, %d game rays, "
+            "largest work slice %.2f ms, mesh build %.2f ms",
+            f->fidx, f->bidx, w->ticks, w->rays, w->maxSliceMs, applyMs);
+    f->mGroundWork28 = NULL;
+    CardGroundFree28(w);
+}
+
 
 /* First triangle under (wx, wy) along the cells' own ray (mTop28 down to rayBot28). */
 static int MeshDownZ28(Burst28* f, float wx, float wy, float* z) {
@@ -5802,21 +5987,7 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
         f->dead28 = 1;
         return;
     }
-    if (f->mMeshRetry28 > 0) {                          /* v88/v88b: this blast's level triangles, once read */
-        f->mMeshRetry28--;
-        int cand[4];
-        if (CardFillCands28(f, cand, f->mFillNewer28)) {
-            const int ticks = F28_NOBAKE_RETRY - f->mMeshRetry28, had = f->mesh28;
-            f->mMeshRetry28 = 0; f->mFillWait28 = 0; f->mFillNewer28 = 0;
-            if (had) MeshFree28(f);                         /* the bake-only ground, rebuilt with the fill */
-            f->mesh28 = MeshBegin28(f, 1);
-            ShimLog("  fluid[%d] burst %d: level triangles reach here %d tick(s) after the start -- %s", f->fidx, f->bidx, ticks,
-                    f->mesh28 ? (had ? "ground rebuilt with them" : "ground built from them") : "still no ground from them (see above)");
-            if (f->mesh28) { StairProbe28(f); MeshStep28(f, StartBudget28(), 4.0f); }   /* v88c probe; the nearest at once */
-        } else if (!f->mMeshRetry28)
-            ShimLog("  fluid[%d] burst %d: no %slevel triangles reached here within %d ticks", f->fidx, f->bidx,
-                    f->mFillNewer28 ? "newly read " : "", F28_NOBAKE_RETRY);
-    }
+    CardGroundStep28(f);
     if (f->stream28) StreamEmit28(f, dt);               /* v58: this tick's share of the stream */
     if (f->mPolyCur28 < f->mNPoly28 || (f->mNShp28 && !f->mShpAdded28 && !f->mShpFail28))
         MeshStep28(f, F28_MESH_MS, 1e30f);
@@ -6081,6 +6252,7 @@ static void TickFluidsForScene(void* scene, float dt) {
     EnterCriticalSection(&g_fluidLock);
 #if ENABLE_PHYSX28_FLUID
     if (g28State > 0) { Collect28All(0); DrainMeshes28(); }  /* v60: finished steps; a late one is drawn from its last */
+    g_cardGroundDeadline28 = 0;
     ChunkSnapshot28();                                        /* v51: the game's dynamic actors */
     TraceActors();
 #endif
@@ -7019,6 +7191,7 @@ static const char* k_iniTemplate =
     "; kerb), the level's own ground triangles fill the hole, fitted to the game's ground\n"
     "; rays and snapped onto the bake at the edges (v86); 0 = bake only, as v85\n"
     "CardFill=1\n"
+    "; extra ground is prepared across ticks while the burst runs\n"
     "; card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy\n"
     "; monument). 1 = debris collides with steps cut from those ramps instead (not how the\n"
     "; AGEIA card did it, which had the ramp too; v89); 0 = the ramp, as the game has it\n"
@@ -7111,7 +7284,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v89q for GRAW (the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v90 for GRAW (time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

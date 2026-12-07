@@ -24,6 +24,31 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   against kerbs and objects, no bounce, no swarming or square/strip artifacts. The owner
   has no PPU card.
 
+## v90: budget the extra ground setup (2026-12-08)
+
+- Installed locally as `PhysXLoader.real.dll`. Rollback is
+  `PhysXLoader.real.dll.v89q`. The release remains v89q.
+- The Guardrail 9 shot at (110.63, −384.60) in the 23:55:24 v89q session took
+  210.1 ms in setup. Several wide registrations ran on the same fetch, then the
+  721-ray fallback added 52.7 ms on that fetch.
+- v90 starts the burst using the bake and a cached level fit where available.
+  Missing ground is prepared while the burst runs. Supplementary raycasts stay
+  on the game thread with a 2.5 ms work allowance shared by bursts on that scene
+  fetch. Integer fit samples can be reused by the 1 m fallback grid. Wide fits
+  run on worker-owned copies, with at most two queued at once. The game thread
+  polls the results and rejects any fit whose level scene has changed.
+- The final triangle assembly and prism cooking still run on the game thread.
+  Prism cooking keeps its existing per-tick budget. Cold areas get supplemental
+  collision later than v89q. Game-based testing of the first flecks in the
+  affected spot is pending.
+- The x86 harness (`%TEMP%\graw-v90-review\ground-budget.cpp`) reproduced a flat
+  registration failure at the same coordinates with simulated 73 μs game rays.
+  It used 1,502 game rays and produced the same 1,310 fallback triangles as the
+  synchronous builder. The largest work slice was 2.56 ms, and final mesh build
+  was 1.12 ms. It also tested scene replacement and worker cleanup after a burst
+  is cancelled. Look for `ground fit on worker` and `deferred ground setup` when
+  testing in the game.
+
 ## v87: authored fluid effects (2026-12-04)
 
 - v87 (`01ed906`) is installed locally as `PhysXLoader.real.dll`. The rollback
