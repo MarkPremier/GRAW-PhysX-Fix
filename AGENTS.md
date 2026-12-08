@@ -112,6 +112,34 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v95: recover walls omitted from the bake (2026-12-08)
+
+- With `Style=card` and `CardFill=1`, the shim looks for missing wall faces
+  in the same registered level mesh used for ground fill. This also runs
+  when the baked ground has no holes. Wall candidates come from GRAW's
+  triangles and must match the live game's horizontal collision queries
+  at multiple points. Baked faces are kept, and the colonnade clipping
+  applies to copied walls. Wall checks and cooking share the existing
+  per-frame mesh budget. If the shim cannot register the level mesh or
+  confirm a face, it leaves that face out.
+- In the Guardrail 9 video `Recording 2026-12-08 163410.mp4` and capture
+  `PhysXRecord-20261208-163301.bin`, both bakes omit the pillar opposite
+  the metal container. The captured level mesh has the face near
+  Y = -369.99 m. About one second into the second shot, 80 flecks were
+  recorded inside a conservative rectangle in the pillar.
+- The x86 replay at `%TEMP%\graw-v95-review\missing-wall.cpp` uses both
+  recorded bakes and the captured level triangles to simulate the wall
+  rays. The two 1,800-fleck replays dropped from 26 and 33 peak flecks
+  inside the test rectangle to zero. The replay also passed with no
+  ground holes. A synthetic doorway remained open when stale level
+  triangles spanned it, and the colonnade clip removed candidate faces
+  across the opening. With simulated 73 us horizontal rays, the largest
+  mesh work slice in these replays was 2.37 ms. The existing seam and
+  deferred ground regression probes also passed.
+- Installed locally as `PhysXLoader.real.dll` with `PhysXLoader.real.dll.v94`
+  for rollback. The installed INI still has `SharedParticleCap=0`. In-game
+  testing of the live wall queries is pending.
+
 ## v94: move with GRAW's selected debris colliders (2026-12-08)
 
 - Installed locally as `PhysXLoader.real.dll` with `PhysXLoader.real.dll.v93`
