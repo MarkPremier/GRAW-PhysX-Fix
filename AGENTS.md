@@ -113,6 +113,27 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v105: build native debris ground from the live level (2026-12-08)
+
+- A live level scene aligned by GRAW's mirrored shapes can supply native
+  triangle ground without a preload file. The shim checks near and far
+  ground rays on each burst. Sparse coverage or mismatched heights keep the
+  existing fallback. Authored effects and the special colonnade opening use
+  their existing paths.
+- Bake faces and fixed boxes in the aligned level go through the existing
+  live face checks. A deferred build retires the provisional bake after
+  the replacement is ready and keeps GRAW's mirrored shapes in the scene.
+- The x86 replay in `%TEMP%\graw-v105-review` loaded no preload file.
+  Three re-emissions at the old street seam used 348, 420 and 348 native
+  ground triangles. At 4.5 s, respectively 0, 0 and 1 of 1,800 flecks
+  occupied the old line. The far wall still stopped flecks. A raised edge
+  from `PhysXRecord-20261208-214021.bin` stopped a test fleck within 8 mm
+  of the game surface from either side. The 10 cm kerb, wall, no-bake,
+  deferred replacement, stale doorway and colonnade fixtures passed.
+- Installed locally as `PhysXLoader.real.dll`, with `.v104` as the rollback.
+  In-game verification is pending. The new path logs `live level ground
+  verified` followed by `native triangle mesh`.
+
 ## v104: recognise the level on a cold start with an unlisted bake (2026-12-08)
 
 - The loader can identify the preloaded collision from the static triangles
