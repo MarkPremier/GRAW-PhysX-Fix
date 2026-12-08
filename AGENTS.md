@@ -112,6 +112,41 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v101: use native triangles for verified ground (2026-12-08)
+
+- The v100 retest `PhysXRecord-20261208-185228.bin` used the preloaded level
+  on the first shot, then switched from the 315-triangle bake to a
+  327-triangle bake. Those later two shots fell back to the old prism
+  path and showed the street line again. After an exact match, a preload
+  now stays eligible across bake changes while a verified level scene
+  is still loaded. Each burst must still pass the live ground checks.
+  Releasing the level scene clears its match.
+- The 2.8.3 SDK triangle mesh descriptor defaults to `NX_NOT_HEIGHTFIELD`
+  (`0xff` at offset `0x24`). Leaving it at zero selected an X-up legacy
+  heightfield and caused the failures recorded by probe18. With the
+  correct descriptor, 2.8.3 CPU fluids landed on a direct triangle mesh
+  at positive X and stopped at a real 10 cm kerb.
+- The verified preload path now attaches the level floor directly as a
+  triangle mesh, with the winding corrected for the axis swap. Existing
+  verified walls and mirrored objects still supply their collision.
+  A failed native cook falls back to convex prisms. The actor and its
+  triangle mesh retire through the normal per-burst release path.
+- `PhysXBake-N.bin` stores the geometry passed to the hardware cooking
+  call. It is not the serialized PPU packet output. A bake-only direct
+  mesh still left hundreds of flecks below nearby surfaces in the offline
+  capture replays. The verified level ground held the flecks.
+- The x86 production-path replay in `%TEMP%\graw-direct-bake` used the game
+  scene flags. All three shots used native ground, including both after
+  the bake switch. At the end of the full-life replay, 1 of 1,265
+  flecks over supported ground ended up more than 3.5 cm below it in the
+  first shot, and zero of 1,405 and 1,413 in the next two. The isolated
+  all-triangle kerb can still leak in the original stress probe. The
+  installed path keeps the verified wall and kerb faces. The doorway,
+  pillar and previous fallback probes passed.
+- Installed locally as `PhysXLoader.real.dll` with rollback
+  `PhysXLoader.real.dll.v100` and the existing level export. In-game
+  verification is pending.
+
 ## v100: preload verified GRAW collision (2026-12-08)
 
 - The v99 retest `PhysXRecord-20261208-181829.bin` still had the X=70
@@ -1243,7 +1278,8 @@ The plan approved by the owner has four steps:
    backed up as `PhysXLoader.dll.rec1`.
 2. **Done:** the 2.3.3 triangle-mesh accessors are mapped (see Binary facts).
 3. **Done:** `probe18`, a 2.8.3 fluid on a cooked ground. Results:
-   - **A plain static triangle mesh is not usable.**
+   - **Historical result, superseded by v101.** This test accidentally selected
+     an X-up legacy heightfield, so the following results apply to that descriptor.
      - 2.8.3 software fluids only collide with a static triangle mesh in fluid packets
        whose x index ≤ 0, i.e. world x < packet size (16 × kernel radius = 0.96 m at
        `restPPM` 20).

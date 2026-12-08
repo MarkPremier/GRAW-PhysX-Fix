@@ -332,7 +332,7 @@ struct CardWallWork28;
 /* a box actor (local Y-up). v50: or a cooked convex slope piece -- then c/h/r is its
  * bounding box (spawn checks), mesh the 2.8 convex mesh (released once the actor is
  * gone) and cv/thick its top corners and thickness (to replay it from the scan cache). */
-typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; void* mesh; int cvx; float cv[12], thick; } SBox28;
+typedef struct { float c[3], h[3], r[9]; int kind; void* actor; int cell; void* mesh; int cvx; float cv[12], thick; bool triangleMesh; } SBox28;
 #define WHIT28_MAX 64
 typedef struct { float px, py, nx, ny, d; } WallHit28;                     /* wall at blast height (world) */
 #define F28_TWINS       256   /* v58: chunk twins per burst -- the nearest ones */
@@ -523,6 +523,7 @@ typedef struct Burst28 {
     LmMerged    mMerged28;                          /* ...merged into convex polygons */
     int*        mOrd28; float* mPolyD28;            /* polygons nearest first, and their distance */
     int         mNPoly28, mPolyCur28, mPrisms28, mPrismFail28, mPrismFrames28, mPrismDone28;
+    bool        mDirectGround28;
     int         mReplacePrismEnd28, mReplacePrismCur28, mReplacePrismFailures28;
     double      mPrismMs28, mMeshSetupMs28;
     int         mMeshCells28, mMeshMiss28, mMeshWalls28, mMeshWallMiss28;
@@ -1254,9 +1255,11 @@ static int  AnyFly28();
  * worker). Meshes of released pieces wait in g28MeshQ for the next tick. */
 typedef bool (__cdecl *PFN28_CookInit)(void*, void*);
 typedef bool (__cdecl *PFN28_CookCvx)(const void*, void*);
-static PFN28_CookCvx g28Cook = NULL;
+static PFN28_CookCvx g28Cook = NULL, g28CookTriangles = NULL;
 #define F28_MESHQ 8192   /* v69: 4096 -> 8192 (a level-triangle burst frees 300-400 prisms) */
-static void* g28MeshQ[F28_MESHQ]; static int g28nMeshQ = 0; static LONG g28MeshLost = 0;
+struct ReleasedMesh28 { void* mesh; bool triangle; };
+static ReleasedMesh28 g28MeshQ[F28_MESHQ];
+static int g28nMeshQ = 0; static LONG g28MeshLost = 0;
 static CRITICAL_SECTION g28MeshLock;
 class Mem28Stream {                 /* NxStream (2.8): dtor, read x6, store x6 */
 public:
@@ -1284,10 +1287,11 @@ public:
         memcpy(d + n, b, k); n += k; return *this;
     }
 };
-static void QueueMesh28(void* m) {
+static void QueueMesh28(void* m, bool triangle = false) {
     if (!m) return;
     EnterCriticalSection(&g28MeshLock);
-    if (g28nMeshQ < F28_MESHQ) g28MeshQ[g28nMeshQ++] = m; else InterlockedIncrement(&g28MeshLost);
+    if (g28nMeshQ < F28_MESHQ) g28MeshQ[g28nMeshQ++] = {m, triangle};
+    else InterlockedIncrement(&g28MeshLost);
     LeaveCriticalSection(&g28MeshLock);
 }
 /* Game thread, no burst mid-step: release the meshes of released pieces. */
@@ -1295,14 +1299,17 @@ static void DrainMeshes28() {
     if (!g28Cook || !g28nMeshQ) return;
     if (AnyFly28() && g28nMeshQ < F28_MESHQ / 2) return;    /* v60: a step is still running -- next tick */
     Sdk28Ready();
-    void* list[F28_MESHQ]; int n;
+    ReleasedMesh28 list[F28_MESHQ]; int n;
     EnterCriticalSection(&g28MeshLock);
-    n = g28nMeshQ; memcpy(list, g28MeshQ, n * sizeof(void*)); g28nMeshQ = 0;
+    n = g28nMeshQ; memcpy(list, g28MeshQ, n * sizeof(list[0])); g28nMeshQ = 0;
     LeaveCriticalSection(&g28MeshLock);
     EnterCriticalSection(&g28SdkLock);
     __try {
-        for (int i = 0; i < n; i++) ((PFN28_Release)VT28(g28Sdk, 19))(g28Sdk, NULL, list[i]);   /* releaseConvexMesh */
-    } __except(EXCEPTION_EXECUTE_HANDLER) { ShimLog("  PhysX 2.8.3: exception releasing convex meshes"); }
+        for (int i = 0; i < n; i++) {
+            const int slot = list[i].triangle ? 9 : 19;  /* releaseTriangleMesh / releaseConvexMesh */
+            ((PFN28_Release)VT28(g28Sdk, slot))(g28Sdk, NULL, list[i].mesh);
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { ShimLog("  PhysX 2.8.3: exception releasing collision meshes"); }
     LeaveCriticalSection(&g28SdkLock);
 }
 static void Scene28Desc(BYTE* sd) {           /* every burst scene is identical (so they pool) */
@@ -1358,7 +1365,10 @@ static BOOL Init28() {
         PFN28_CookCvx cc = hc ? (PFN28_CookCvx)GetProcAddress(hc, "NxCookConvexMesh") : NULL;
         BOOL ok = FALSE;
         __try { ok = ci && cc && ci(NULL, &g28Stream); } __except(EXCEPTION_EXECUTE_HANDLER) { ok = FALSE; }
-        if (ok) g28Cook = cc;
+        if (ok) {
+            g28Cook = cc;
+            g28CookTriangles = (PFN28_CookCvx)GetProcAddress(hc, "NxCookTriangleMesh");
+        }
         ShimLog("PhysX 2.8.3 cooking %s: %s", ck, ok ? "ready -- slopes become cooked convex pieces" : "UNAVAILABLE -- slopes stay tilted boxes");
     }
 #endif
@@ -1445,7 +1455,7 @@ static void Free28(Burst28* f) {
     if (f->fluid28 || f->scene28) LeaveCriticalSection(&g28SdkLock);
     f->fluid28 = NULL; f->scene28 = NULL;
     f->nChunk28 = 0;                                   /* v51: twins went with the scene */
-    for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL; }   /* v50 */
+    for (int i = 0; i < f->nRec28 && f->rec28; i++) { QueueMesh28(f->rec28[i].mesh, f->rec28[i].triangleMesh); f->rec28[i].mesh = NULL; }   /* v50 */
     void* bufs[] = { f->pos28, f->vel28, f->lifeOut28, f->densityOut28, f->id28, f->age28, f->maxLife28, f->gz28, f->gq28, f->gok28,
                      f->frz28, f->fp28, f->slowT28, f->vRef28, f->settledMotion28, f->drawFloor28, f->drawFall28 };
     for (void* buf : bufs) if (buf) HeapFree(GetProcessHeap(), 0, buf);
@@ -1716,7 +1726,7 @@ static void InitBody28() {
  * filled-in shape desc; c/h/rot are recorded (for a convex piece: its bounding box). */
 static int g_noSBox28 = 0;   /* v69: a level-triangle prism no spawn point can be in (flat ground at/below the floor) */
 static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3], const float* rot,
-                      void* mesh, const float* cvTop, float thick) {
+                      void* mesh, const float* cvTop, float thick, bool triangleMesh = false) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
     BYTE ad[0x70];
     void* shapes[1] = { shape };
@@ -1727,12 +1737,12 @@ static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3
     void* a = NULL;
     __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
     __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
-    if (!a) { f->mFail28++; QueueMesh28(mesh); return 0; }
+    if (!a) { f->mFail28++; QueueMesh28(mesh, triangleMesh); return 0; }
     f->mBoxes28++;
     SBox28 r;
     memcpy(r.c, c, 12); memcpy(r.h, h, 12); memcpy(r.r, rot ? rot : I, 36);
     r.kind = g_kind28; r.actor = a; r.cell = g_cell28;
-    r.mesh = mesh; r.cvx = cvTop != NULL; r.thick = thick;
+    r.mesh = mesh; r.cvx = cvTop != NULL; r.thick = thick; r.triangleMesh = triangleMesh;
     if (cvTop) memcpy(r.cv, cvTop, sizeof(r.cv)); else ZeroMemory(r.cv, sizeof(r.cv));
     if (f->nRec28 >= f->capRec28) {                  /* every box: scan cache + staged release */
         int nc = f->capRec28 ? f->capRec28 * 2 : 512;
@@ -1741,7 +1751,7 @@ static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3
         if (nr) { f->rec28 = nr; f->capRec28 = nc; }
     }
     if (f->nRec28 < f->capRec28) f->rec28[f->nRec28++] = r;
-    else QueueMesh28(mesh);                           /* can't track it: never leak the mesh */
+    else QueueMesh28(mesh, triangleMesh);             /* can't track it: never leak the mesh */
     if (g_recSBox28 && !g_noSBox28 && g_nSBox28 < SBOX28_MAX) {
         float hm = h[0] > h[1] ? h[0] : h[1]; if (h[2] > hm) hm = h[2];
         if (sqrtf(c[0] * c[0] + c[2] * c[2]) - hm < 3.5f) g_sbox28[g_nSBox28++] = r;   /* near the blast */
@@ -2369,7 +2379,7 @@ static void RecheckStep28(Burst28* f, int budget) {
                 __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
                 __except(EXCEPTION_EXECUTE_HANDLER) {}
                 b->actor = NULL; b->cell = -2;                      /* dropped from the map */
-                QueueMesh28(b->mesh); b->mesh = NULL;               /* v50: its convex mesh */
+                QueueMesh28(b->mesh, b->triangleMesh); b->mesh = NULL;               /* v50: its convex mesh */
             }
         }
         int rr = MapCell28(f, c->dx, c->dy, c->size, i);
@@ -2398,7 +2408,7 @@ static void RecheckStep28(Burst28* f, int budget) {
                     __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, bx->actor); f->mBoxes28--; }
                     __except(EXCEPTION_EXECUTE_HANDLER) {}
                     bx->actor = NULL; bx->cell = -2;
-                    QueueMesh28(bx->mesh); bx->mesh = NULL;
+                    QueueMesh28(bx->mesh, bx->triangleMesh); bx->mesh = NULL;
                 }
             }
             for (int b = 0; b < 8; b++) f->wallD28[k][b] = 0.0f;
@@ -2445,7 +2455,7 @@ static int StepRelease28(Burst28* f) {
         while (budget > 0 && f->relCur28 < f->nRec28) {
             SBox28* rb = &f->rec28[f->relCur28++];
             if (rb->actor && f->scene28) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, rb->actor); budget--; }
-            rb->actor = NULL; QueueMesh28(rb->mesh); rb->mesh = NULL;   /* v50 */
+            rb->actor = NULL; QueueMesh28(rb->mesh, rb->triangleMesh); rb->mesh = NULL;   /* v50 */
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  fluid[%d] burst %d: exception during staged release -- releasing the scene", f->fidx, f->bidx);
@@ -2486,7 +2496,7 @@ static DWORD WINAPI Release28Worker(void*) {
                     void* a = f->rec28[i].actor;
                     if (a) { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, a); nAct++; }
                     f->rec28[i].actor = NULL;
-                    QueueMesh28(f->rec28[i].mesh); f->rec28[i].mesh = NULL;   /* v50: released on the game thread */
+                    QueueMesh28(f->rec28[i].mesh, f->rec28[i].triangleMesh); f->rec28[i].mesh = NULL;   /* v50: released on the game thread */
                 }
             } __except(EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
             LeaveCriticalSection(&g28SdkLock);
@@ -3032,7 +3042,7 @@ static int Start28Spawn() {
             __try { ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, b->actor); f->mBoxes28--; }
             __except(EXCEPTION_EXECUTE_HANDLER) {}
             for (int r = 0; r < f->nRec28; r++)
-                if (f->rec28[r].actor == b->actor) { f->rec28[r].actor = NULL; QueueMesh28(f->rec28[r].mesh); f->rec28[r].mesh = NULL; }
+                if (f->rec28[r].actor == b->actor) { f->rec28[r].actor = NULL; QueueMesh28(f->rec28[r].mesh, f->rec28[r].triangleMesh); f->rec28[r].mesh = NULL; }
             removedK[b->kind & 3]++; removed++;
             g_sbox28[i] = g_sbox28[--g_nSBox28];
         } else i++;
@@ -3669,6 +3679,7 @@ struct LevelPreloadHeader28 {
 };
 static_assert(sizeof(LevelPreloadHeader28) == 24, "level preload file header");
 static LevelPreloadHeader28 g_levelPreload28;
+static bool g_levelPreloadVerified28[LVL_KEEP];
 
 static void LoadLevelPreload28() {
     static bool read = false;
@@ -3721,6 +3732,7 @@ static int    g_lvlHarvN = 0;            /* v89d: harvests so far */
 
 static void LvlFree(int si) {
     if (si < 0 || si >= 32) return;
+    g_levelPreloadVerified28[si] = false;
     free(g_lvl[si].tri); LmGridFree(&g_lvl[si].grid);
     free(g_lvl[si].shp); free(g_lvl[si].shpV);
     memset(&g_lvl[si], 0, sizeof(g_lvl[si]));
@@ -4675,7 +4687,12 @@ static void CardRememberOffset28(int si, const float off[2], int how) {
 }
 
 static bool CheckLevelPreload28(Burst28* f) {
-    if (!f->mSoupTerrainKey28 || f->mSoupTerrainKey28 != g_levelPreload28.bakeKey || f->authored28) return false;
+    if (f->authored28 || !g_levelPreload28.bakeKey) return false;
+    const bool matchingBake = f->mSoupTerrainKey28 == g_levelPreload28.bakeKey;
+    bool sameLevel = false;
+    for (int i = 0; i < LVL_KEEP && !sameLevel; i++)
+        sameLevel = g_levelPreloadVerified28[i] && g_lvl[i].tri;
+    if (!matchingBake && !sameLevel) return false;
     const LevelScene28& level = g_lvl[LVL_PRELOAD];
     const float sample[][2] = {{0.5f,0}, {2,0}, {0,2}, {0,-2}, {4,2}, {4,-2}, {6,0},
                                {-2,3}, {3,5}, {3,-5}, {-3,-3}, {8,-3}, {8,3}};
@@ -4699,8 +4716,11 @@ static bool CheckLevelPreload28(Burst28* f) {
         lo = fminf(lo, planned); hi = fmaxf(hi, planned);
     }
     if (agree < 6 || hi - lo < 0.035f) return false;
-    ShimLog("  fluid[%d] burst %d: level preload verified against live ground (%d samples, %d mismatches)",
-            f->fidx, f->bidx, agree, disagree);
+    if (matchingBake)
+        for (int i = 0; i < LVL_KEEP; i++)
+            g_levelPreloadVerified28[i] = g_lvl[i].tri != NULL;
+    ShimLog("  fluid[%d] burst %d: level preload verified against live ground (%d samples, %d mismatches, %s)",
+            f->fidx, f->bidx, agree, disagree, matchingBake ? "matching bake" : "same loaded level");
     return true;
 }
 
@@ -5114,7 +5134,7 @@ static void MeshFree28(Burst28* f) {
     free(f->mTri28); f->mTri28 = NULL; f->mNTri28 = 0;
     LmGridFree(&f->mGrid28); LmMergedFree(&f->mMerged28);
     free(f->mOrd28); free(f->mPolyD28); f->mOrd28 = NULL; f->mPolyD28 = NULL;
-    f->mNPoly28 = 0; f->mPolyCur28 = 0; f->mPrismDone28 = 0;
+    f->mNPoly28 = 0; f->mPolyCur28 = 0; f->mPrismDone28 = 0; f->mDirectGround28 = false;
     f->mSoupSwap28 = 0; f->mDup28 = 0; f->mFill28 = 0; f->mFillConf28 = 0; f->mFillOn28 = 0;
     f->mFillSnap28 = 0; f->mFillWeld28 = 0; f->mesh28 = 0; f->mRayGround28 = 0;
 }
@@ -5772,6 +5792,55 @@ static int KeepBakeOutsideLevelFloor28(const Burst28* f, const LevelScene28& lev
     return kept;
 }
 
+static bool AddDirectGround28(Burst28* f, const float* tris, int count) {
+    if (!g28CookTriangles || !count) return false;
+    const int vertices = count * 3;
+    float* points = (float*)malloc((size_t)vertices * 12);
+    DWORD* indices = (DWORD*)malloc(vertices * sizeof(*indices));
+    if (!points || !indices) { free(points); free(indices); return false; }
+    for (int i = 0; i < vertices; i++) {
+        const float* p = tris + i * 3;
+        points[i * 3] = p[0] - f->o28x;
+        points[i * 3 + 1] = p[2] - f->o28z;
+        points[i * 3 + 2] = p[1] - f->o28y;
+    }
+    for (int i = 0; i < vertices; i += 3) {
+        indices[i] = i;
+        indices[i + 1] = i + 2;   /* The axis swap reflects space, so reverse winding. */
+        indices[i + 2] = i + 1;
+    }
+    BYTE desc[0x34] = {};
+    U28(desc, 0x00) = vertices; U28(desc, 0x04) = count;
+    U28(desc, 0x08) = U28(desc, 0x0C) = 12;
+    U28(desc, 0x10) = (DWORD)points; U28(desc, 0x14) = (DWORD)indices;
+    U28(desc, 0x24) = 0xff;       /* NX_NOT_HEIGHTFIELD: arbitrary triangle mesh. */
+    F28(desc, 0x30) = 0.001f;     /* NxTriangleMeshDesc default convex-edge threshold. */
+    void* mesh = NULL;
+    Mem28Stream stream;
+    Sdk28Ready();
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        if (g28CookTriangles(desc, &stream))
+            mesh = ((PFN28_Make)VT28(g28Sdk, 8))(g28Sdk, NULL, &stream);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { mesh = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    free(points); free(indices);
+    if (!mesh) return false;
+
+    Box28Desc shape = {};
+    shape.type = 6;
+    shape.localPose[0] = shape.localPose[4] = shape.localPose[8] = 1.0f;
+    shape.shapeFlags = 8;
+    shape.density = 1.0f; shape.mass = shape.skinWidth = -1.0f;
+    *(void**)&shape.dims[0] = mesh;
+    const float zero[3] = {};
+    const int prev = g_noSBox28;
+    g_noSBox28 = 1;   /* The mesh is a surface, with no volume for spawn clearance. */
+    const bool ok = AddActor28(f, &shape, zero, zero, NULL, mesh, NULL, 0.0f, true) != 0;
+    g_noSBox28 = prev;
+    return ok;
+}
+
 static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     if (!g_cfgMesh || !g28Cook) return 0;
     LoadLevelPreload28();
@@ -6045,7 +6114,9 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
         f->mNShp28 = ns;
     }
     f->mTri28 = sel; f->mNTri28 = n; f->mTriCut28 = cut;
-    f->mNPoly28 = np; f->mPolyCur28 = 0;
+    f->mDirectGround28 = levelFloor && AddDirectGround28(f, sel, n);
+    f->mNPoly28 = f->mDirectGround28 ? 0 : np;
+    f->mPolyCur28 = 0;
     if (replaced && result) {
         // A cold start can already have the provisional bake in the PhysX scene.
         f->mReplacePrismEnd28 = f->nRec28;
@@ -6064,10 +6135,11 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     ShimLog("  fluid[%d] burst %d: ground = the card's own triangles: %d of the game's PPU bake %d (of %d; %d turned from Y-up) + %s, "
             "%d more (%d already in the bake); %d triangles within %.0f m%s -> %d convex prisms to cook; + %d static shapes (%d box, %d sphere, %d capsule, %d convex) (%.1f ms)",
             f->fidx, f->bidx, nSoup, f->mSoupBake28, f->mSoupAll28, f->mSoupSwap28, lvl, n - nSoup, f->mDup28,
-            n, R, cut ? " (more cut)" : "", np,
+            n, R, cut ? " (more cut)" : "", f->mNPoly28,
             f->mNShp28, f->mShpCount28[2], f->mShpCount28[1], f->mShpCount28[3], f->mShpCount28[5], f->mMeshSetupMs28);
     if (levelFloor)
-        ShimLog("  fluid[%d] burst %d: single level ground surface from %d original triangles", f->fidx, f->bidx, f->mFill28);
+        ShimLog("  fluid[%d] burst %d: single level ground surface from %d original triangles (%s)",
+                f->fidx, f->bidx, f->mFill28, f->mDirectGround28 ? "native triangle mesh" : "convex fallback");
     else if (cardFill && si >= 0)
         ShimLog("  fluid[%d] burst %d: bake holes filled: %d of %d cells had no bake surface; %d level ground triangles (split where mixed) added, "
                 "%d parts left to the bake (same ground), %d dropped (the bake has ground at another height); %d corners put onto the bake, %d welded",
@@ -6506,7 +6578,7 @@ static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
             __try {
                 ((PFN28_Release)VT28(f->scene28, 8))(f->scene28, NULL, old.actor);
                 f->mBoxes28--;
-                QueueMesh28(old.mesh);
+                QueueMesh28(old.mesh, old.triangleMesh);
                 old.actor = old.mesh = NULL;
                 old.cell = -2;
             } __except(EXCEPTION_EXECUTE_HANDLER) {}
@@ -8584,7 +8656,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v100 for GRAW (can use preloaded GRAW collision as the primary ground surface; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v101 for GRAW (uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

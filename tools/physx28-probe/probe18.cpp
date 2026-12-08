@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
     uint8_t md[0x34]; memset(md, 0, sizeof md);
     U(md, 0x00) = (uint32_t)V.size() / 3; U(md, 0x04) = (uint32_t)T.size() / 3; U(md, 0x08) = 12; U(md, 0x0C) = 12;
     U(md, 0x10) = (uint32_t)V.data(); U(md, 0x14) = (uint32_t)T.data(); U(md, 0x18) = 0;
+    U(md, 0x24) = 0xff;                                      // NX_NOT_HEIGHTFIELD
     F(md, 0x30) = 0.001f;                                    // convexEdgeThreshold (default)
     MemStream ms;
     LARGE_INTEGER f0, f1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&f0);
