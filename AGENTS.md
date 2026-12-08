@@ -132,14 +132,14 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - On this installation, the tool added ground contact to 106 emitters in
   42 effects across ten loose XML files. Parsing the patched and stock trees
   with the additions removed matched each other. GRAW opened and read all
-  ten loose files at startup. Actual landings and settling in a mission
-  still need a visual check.
-- The loose files are in `Local/english/effects`. To generate them for
-  another installation, run `python tools/explosion-ground.py <GRAW folder>
-  <GRAW folder>/Local/english/effects` with the paths individually quoted.
-  The generator refuses to overwrite a different existing override. Move
-  the ten generated effects files out of that folder to restore the stock
-  effects. No changes are required to the bundles or PhysXLoader.dll.
+  ten loose files at startup. No visible floor pass-through was confirmed
+  in the stock effects, and the owner had not observed any.
+- The trial is disabled to preserve stock behavior. Its ten verified XML
+  files were moved from `Local/english/effects` to
+  `ExplosionGroundOverride.disabled` in the game directory. The generator
+  is still available for local testing. It reads the existing bundles and
+  refuses to overwrite a different loose override. The v111 PhysX DLL
+  remains installed.
 
 ## v111: raise the hand grenade fleck arc (2026-12-08)
 
