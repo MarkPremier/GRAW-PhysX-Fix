@@ -112,6 +112,32 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v99: complete floor checks and clear enclosed emitters (2026-12-08)
+
+- The v98 retest `PhysXRecord-20261208-180611.bin` contained three blasts.
+  The first put roughly 1,170 flecks along the west face of the baked wall at
+  X=65.128. The emitter was inside the 25 cm wall slab and the old vertical
+  clearance reached its 1.50 m limit. Card emitters now clear nearby opposing
+  baked wall faces in their authored launch direction when the spawn is
+  enclosed and the exit is clear. The wall stays in the simulation.
+- The later two blasts verified only 27 bake faces each before the live
+  ray budget ran out. Removing a partial batch moved some catches to
+  adjoining bake edges. The validation now resumes across scene fetches and
+  applies the complete result in one rebuild. It tests both raised patches
+  and depressions missed by the game floor. Genuine lower surfaces beneath
+  kerbs and other objects are retained. Checked results are tied to the
+  level harvest and the original bake triangles.
+- The x86 replay in `%TEMP%\graw-v99-review` rechecked the retest capture
+  with a simulated game ray cost. The two later blasts had 104 and 103
+  flecks on the main street line at the end of the baseline replay, then
+  3 and 1 with the fix. The first launch fixture had 29 on its line before
+  the clearance change and zero afterward. The wall, doorway, 10 cm kerb,
+  false depression and cold replacement probes passed. The Guardrail 9
+  strip still blocked hundreds when deliberately enabled and stopped
+  far fewer with normal filtering.
+- Installed locally as `PhysXLoader.real.dll` with rollback
+  `PhysXLoader.real.dll.v98`. Game verification is pending.
+
 ## v98: reconcile raised bake floor patches (2026-12-08)
 
 - In the last-mission capture `PhysXRecord-20261208-174912.bin`, repeated blasts
