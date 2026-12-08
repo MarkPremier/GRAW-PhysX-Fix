@@ -112,6 +112,28 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v98: reconcile raised bake floor patches (2026-12-08)
+
+- In the last-mission capture `PhysXRecord-20261208-174912.bin`, repeated blasts
+  stopped along the ends of flat bake patches at world X=70 m and X=75 m.
+  Aligned level collision extended smoothly across those boundaries. The
+  exposed sides of the bake prisms caught debris on the lower approach.
+- Card mode checks nearby upward-facing bake faces around the floor. It looks
+  for coverage and a height discrepancy in aligned level triangles, then
+  confirms the replacement surface against live game rays. The existing hole
+  fill uses the remaining bake and the original level triangles. The check
+  is geometry-driven and uses a 3 ms target per build. Walls and props keep
+  their own collision and an unverified patch stays in the bake.
+- A deferred fit may already have spawned provisional bake prisms. They
+  remain until the new prisms cook successfully, then are retired using the
+  normal mesh work budget. A failed cook keeps the provisional actors.
+- Offline PhysX 2.8.3 replays in `%TEMP%\graw-v98-review` cut the two peaks from
+  113 to 13 and 78 to 14. A third line of flecks travelling alongside a baked
+  column changed little (144 to 140). The Guardrail 9 strip, genuine 10 cm
+  kerb, missing pillar, doorway and deferred replacement probes passed.
+- Installed locally as `PhysXLoader.real.dll` with rollback
+  `PhysXLoader.real.dll.v97`. Gameplay verification is pending.
+
 ## v97: align level collision from static mirrors (2026-12-08)
 
 - In card mode, the live shim can register GRAW's level triangles using
