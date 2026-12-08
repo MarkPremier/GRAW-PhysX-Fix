@@ -112,6 +112,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v109: shorten the hand grenade's fleck spread (2026-12-08)
+
+- GRAW's `GrenadeExplo_physx` gives its fluid emitter a launch velocity of
+  54,000 cm/s versus 60,000 for `GrenadeLauncherExplo_physx`. Both reach
+  the same 8.64 m/s shim cap. These velocities do not establish a half-range
+  difference on original hardware.
+- In card mode the hand grenade's horizontal launch velocity and horizontal
+  spawn jitter use 45% of their old values. Vertical launch, count, lifetime
+  and collision parameters use their existing values. The launcher and other
+  effects use their existing launch settings.
+- In the flat-floor x86 PhysX test at 4.5 s, the hand grenade radius containing
+  95% of flecks fell from 13.4–13.5 m to 5.9–6.0 m for vertical and oblique
+  emitters. Launcher radii matched to five decimals, and both grenade types
+  still emitted 1,800 flecks with the same lifetime. Fixture and logs are in
+  `%TEMP%\graw-v109-review`.
+- The stock hand grenade effect runs `WhiteSmokeAddVerti`, `SmallDust` and
+  `SmallDustBlack` as separate sprite emitters outside fluid simulation.
+  `WhiteSmokeAddVerti` has a vertical launch component up to 20 m/s and its
+  velocity multiplier reaches zero around the first third of the effect. The
+  shim does not control these dust sprites. Their stock settings were retained.
+- Installed locally as `PhysXLoader.real.dll`, with `.v108` as the rollback.
+  In-game verification is pending.
+
 ## v108: use GRAW's fleck lifetime for the fade (2026-12-08)
 
 - In the owner's plaza reference `Recording 2026-12-08 230628.mp4`, the
