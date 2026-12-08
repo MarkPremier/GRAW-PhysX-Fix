@@ -10,8 +10,7 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the owner's real e-mail address in commits, files or requests.
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks.
   The repo is `MarkPremier/GRAW-PhysX-Fix`. The latest stable release is
-  v89q (2026-12-05, owner-tested). v104 is marked as a prerelease for the
-  cold-start fix while a fresh in-game run is pending. The zip is built from
+  v89q (2026-12-05, owner-tested). v106 is a prerelease. The zip is built from
   PhysXLoader.dll, PhysXShim.ini and release/*.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
@@ -138,7 +137,11 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   pushes that dislodge a settled fleck passed. The v105 street, kerb and
   wall replays also passed.
 - Installed locally as `PhysXLoader.real.dll`, with `.v105` as the rollback.
-  An in-game v106 run is pending.
+  All seven blasts in the `PhysXRecord-20261208-223204.bin` run emitted
+  flecks. Four used native ground and shutdown recorded zero VEH exceptions.
+  Several fallback blasts still used visible ground recovery. One logged
+  151,621 corrected draws with a maximum lift of 27.5 cm. Safety-plane
+  omission was exercised in replay testing.
 
 ## v105: build native debris ground from the live level (2026-12-08)
 

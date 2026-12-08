@@ -144,7 +144,7 @@ the selected shot, capture another blast near static objects in that area.
 
 Copy the resulting `PhysXLevelCollision.bin` next to `graw.exe` and restart
 the game. The export covers the geometry present in the selected scene.
-With the v104 shim, the first blast can use the export when the loaded level
+With v104 and later, the first blast can use the export when the loaded level
 triangles identify the level and live ground checks pass. Look for
 `level preload verified against live ground` and `native triangle mesh` in
 `PhysXShim.log`. Standard installation works without this file.

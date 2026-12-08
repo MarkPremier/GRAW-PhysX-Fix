@@ -5,16 +5,17 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current build: **v104** (prerelease). Latest stable release: **v89q**.
+Current build: **v106** (prerelease). Latest stable release: **v89q**.
 
 **Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
 [Releases page](https://github.com/MarkPremier/GRAW-PhysX-Fix/releases).
 No Visual Studio needed.
 
-v104 can use a local level collision export for the first blast, even when
-GRAW starts with a new bake. The standard install uses collision supplied at
-runtime. See the [recorder guide](tools/ppu-recorder/README.md#optional-level-collision-preload)
+The shim can build native triangle ground from collision GRAW loads at
+runtime. A local collision export can also provide native triangle ground on
+the first blast when GRAW starts with a new bake. See the
+[recorder guide](tools/ppu-recorder/README.md#optional-level-collision-preload)
 to prepare an optional export from your own GRAW session.
 
 ## Why this is needed
