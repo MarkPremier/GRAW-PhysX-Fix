@@ -158,6 +158,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 /* ── v49: user settings (PhysXShim.ini next to graw.exe; written with defaults if missing) ──
  * Defaults are the compiled values above; LoadConfig() logs what is in effect. */
 static unsigned g_cfgCount     = BURST_COUNT;        /* DebrisCount       */
+static bool     g_cfgSharedParticleCap = false;      /* SharedParticleCap in card mode */
 static float    g_cfgSize      = PARTICLE_SIZE_SCALE;/* SizeScale         */
 static float    g_cfgThrow     = 1.0f;               /* ThrowScale (x SPEED_SCALE) */
 static int      g_cfgColorMode = DIAG_TINT_RED ? 2 : 0; /* Color: 0 game, 1 fixed RRGGBB, 2 red */
@@ -506,6 +507,7 @@ typedef struct Burst28 {
      * emRate28 particles/s into a cone around the emitter axis, no particle interaction */
     int         stream28;
     unsigned    emLeft28, emAdded28;
+    unsigned    poolLive28, emPoolSkipped28;
     float       emRate28, emAcc28, emSpeed28, emCos28, emT28;
     float       emPos28[3];             /* local Y-up */
     float       emAx28[3];              /* world Z-up, unit */
@@ -2631,8 +2633,21 @@ static void StreamOne28(const Burst28* f, float* pos, float* vel) {
     }
     vel[0] = vx; vel[1] = vz; vel[2] = vy;                  /* Z-up -> local Y-up */
 }
+/* Called under g_fluidLock. Each burst has its own solver; the game's
+ * descriptor supplies one emission budget across the debris in this fluid. */
+static unsigned DebrisPoolSlots28(const DummyFluid* fl, unsigned requested) {
+    const unsigned cap = fl->effect.maxParticles;
+    if (!g_cfgSharedParticleCap || g_cfgStyle != 2 || !cap) return requested;
+    unsigned used = 0;
+    for (int i = 0; i < fl->nB28; i++) {
+        const Burst28* burst = fl->b28[i];
+        if (!burst->dead28 && !burst->authored28) used += burst->poolLive28;
+    }
+    return min(requested, cap - min(used, cap));
+}
+
 /* Each tick (scene collected, before the next step starts): add this tick's share. */
-static void StreamEmit28(Burst28* f, float dt) {
+static void StreamEmit28(DummyFluid* fl, Burst28* f, float dt) {
     if (!f->emLeft28 || !f->fluid28) return;
     f->emT28 += dt;
     f->emAcc28 += f->emRate28 * dt;
@@ -2641,19 +2656,28 @@ static void StreamEmit28(Burst28* f, float dt) {
     if (cnt > F28_STREAM_BATCH) cnt = F28_STREAM_BATCH;
     if (!cnt) return;
     f->emAcc28 -= (float)cnt;
-    static float p[F28_STREAM_BATCH * 3], v[F28_STREAM_BATCH * 3];
-    for (DWORD i = 0; i < cnt; i++) StreamOne28(f, &p[i * 3], &v[i * 3]);
-    BYTE pd[0x40]; ZeroMemory(pd, sizeof(pd));
-    DWORD n = cnt;
-    U28(pd, 0x00) = (DWORD)&n; U28(pd, 0x04) = (DWORD)p; U28(pd, 0x08) = (DWORD)v;
-    U28(pd, 0x20) = 12; U28(pd, 0x24) = 12;
-    DWORD added = 0;
-    __try { added = ((PFN28_Add)VT28(f->fluid28, 5))(f->fluid28, NULL, pd, 0); }    /* addParticles(pd, appendIds=false) */
-    __except(EXCEPTION_EXECUTE_HANDLER) {
-        ShimLog("  fluid[%d] burst %d: exception adding streamed particles -- stream stopped", f->fidx, f->bidx);
-        f->emLeft28 = 0; return;
+    const DWORD admitted = DebrisPoolSlots28(fl, cnt);
+    f->emPoolSkipped28 += cnt - admitted;
+    if (admitted) {
+        static float p[F28_STREAM_BATCH * 3], v[F28_STREAM_BATCH * 3];
+        for (DWORD i = 0; i < admitted; i++) StreamOne28(f, &p[i * 3], &v[i * 3]);
+        BYTE pd[0x40]; ZeroMemory(pd, sizeof(pd));
+        DWORD n = admitted;
+        U28(pd, 0x00) = (DWORD)&n; U28(pd, 0x04) = (DWORD)p; U28(pd, 0x08) = (DWORD)v;
+        U28(pd, 0x20) = 12; U28(pd, 0x24) = 12;
+        DWORD added = 0;
+        __try { added = ((PFN28_Add)VT28(f->fluid28, 5))(f->fluid28, NULL, pd, 0); }    /* addParticles(pd, appendIds=false) */
+        __except(EXCEPTION_EXECUTE_HANDLER) {
+            ShimLog("  fluid[%d] burst %d: exception adding streamed particles -- stream stopped", f->fidx, f->bidx);
+            f->emLeft28 = 0; return;
+        }
+        f->emAdded28 += added;
+        f->poolLive28 += added;
     }
-    f->emLeft28 -= cnt; f->emAdded28 += added;
+    f->emLeft28 -= cnt;  /* Dropped emission slots expire on schedule. */
+    if (!f->emLeft28 && f->emPoolSkipped28)
+        ShimLog("  fluid[%d] burst %d: shared particle cap %u skipped %u emission slots",
+                f->fidx, f->bidx, fl->effect.maxParticles, f->emPoolSkipped28);
     if (!f->emLeft28)
         ShimLog("  fluid[%d] burst %d: stream done: %u particles in %.2f s along (%.2f, %.2f, %.2f), cone %.0f deg",
                 f->fidx, f->bidx, f->emAdded28, f->emT28, f->emAx28[0], f->emAx28[1], f->emAx28[2],
@@ -2989,9 +3013,12 @@ static int Start28Spawn() {
         memcpy(f->emRP28, em->rpos, 12);
         f->emRate28 = em->rate >= 100.0f && em->rate <= 100000.0f ? em->rate : 4000.0f;
         f->nAim28 = nAim; memcpy(f->aim28, aimN, nAim * sizeof(aimN[0]));
-        unsigned k0 = (unsigned)(f->emRate28 / 60.0f) + 1; if (k0 > N) k0 = N;
-        for (unsigned i = 0; i < k0; i++) StreamOne28(f, &ipos[i * 3], &ivel[i * 3]);
-        k = k0; f->emLeft28 = N - k0; f->emAdded28 = k0;
+        const unsigned k0 = min((unsigned)(f->emRate28 / 60.0f) + 1, N);
+        k = DebrisPoolSlots28(fl, k0);
+        for (unsigned i = 0; i < k; i++) StreamOne28(f, &ipos[i * 3], &ivel[i * 3]);
+        f->emLeft28 = N - k0;
+        f->emAdded28 = f->poolLive28 = k;
+        f->emPoolSkipped28 = k0 - k;
     }
     for (float rr = ballR; !stream && k < N && rr < ballR * 3.0f; rr += sp * 0.5f) {
         k = 0; skipped = 0; blockK[0] = blockK[1] = blockK[2] = blockK[3] = 0;
@@ -6189,17 +6216,21 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
         return;
     }
     if (late) { f->late28++; return; }                  /* v60: its scene is busy -- no stream/map/chunks/kick */
+    /* Before the first fetch, the initial batch is already counted at creation.
+     * A fresh fetch and draw let expired flecks give up their slots. */
+    if (f->stream28 && f->frames28 > 1) f->poolLive28 = mine;
     if (f->nativeEmitter28 && (!f->sourceEmitter28->inUse || f->sourceEmitter28->serial != f->sourceSerial28)) {
         __try { ((PFN28_Release)VT28(f->fluid28, 2))(f->fluid28, NULL, f->nativeEmitter28); }
         __except(EXCEPTION_EXECUTE_HANDLER) { f->dead28 = 1; return; }
         f->nativeEmitter28 = NULL;
     }
-    if (f->authored28 ? !f->nativeEmitter28 && n == 0 : mine == 0 && n > 0) {
+    if (f->authored28 ? !f->nativeEmitter28 && n == 0
+                     : mine == 0 && !f->emLeft28 && (n > 0 || f->stream28)) {
         f->dead28 = 1;
         return;
     }
     CardGroundStep28(f);
-    if (f->stream28) StreamEmit28(f, dt);               /* v58: this tick's share of the stream */
+    if (f->stream28) StreamEmit28(fl, f, dt);           /* v58: this tick's share of the stream */
     if (f->mPolyCur28 < f->mNPoly28 || (f->mNShp28 && !f->mShpAdded28 && !f->mShpFail28))
         MeshStep28(f, F28_MESH_MS, 1e30f);
     if (g_cfgStyle != 2) {
@@ -6281,6 +6312,8 @@ static void TickFluid(DummyFluid* f, float dt) {
     if (dt <= 0.0f || dt > 0.25f) dt = DEFAULT_DT;
 
     unsigned target = g_cfgCount;
+    if (g_cfgSharedParticleCap && g_cfgStyle == 2 && f->effect.maxParticles)
+        target = min(target, f->effect.maxParticles);
 
     /* Emission pass: ONE burst per emitter (a single debris shower, not a
      * sustained fountain). We still integrate + write every frame, so the
@@ -7353,6 +7386,9 @@ static const char* k_iniTemplate =
     "[Debris]\n"
     "; particles per explosion (100-3000). More = denser but costs more CPU.\n"
     "DebrisCount=1800\n"
+    "; card mode: 1 = grenade and launcher flecks share GRAW's live-particle limit\n"
+    "; (normally 2000 per fluid); 0 = each blast emits its full DebrisCount.\n"
+    "SharedParticleCap=0\n"
     "; sprite size, 1.0 = the game's own 9 cm flecks\n"
     "SizeScale=1.0\n"
     "; launch speed multiplier (card mode scales SpeedCap, up to the cap)\n"
@@ -7427,6 +7463,7 @@ static void LoadConfig(const char* exeDir) {
     }
     GetPrivateProfileStringA("Debris", "DebrisCount", "", v, sizeof(v), ini);
     if (v[0]) { int n = atoi(v); if (n < 100) n = 100; if (n > 3000) n = 3000; g_cfgCount = (unsigned)n; }
+    g_cfgSharedParticleCap = GetPrivateProfileIntA("Debris", "SharedParticleCap", 0, ini) != 0;
     GetPrivateProfileStringA("Debris", "SizeScale", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 5.0f) g_cfgSize = x; }
     GetPrivateProfileStringA("Debris", "ThrowScale", "", v, sizeof(v), ini);
@@ -7469,9 +7506,9 @@ static void LoadConfig(const char* exeDir) {
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
-    ShimLog("settings: DebrisCount=%u SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
+    ShimLog("settings: DebrisCount=%u SharedParticleCap=%d SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
             "Bounce=%.2f Damping=%.2f SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
-            g_cfgCount, g_cfgSize, g_cfgThrow,
+            g_cfgCount, g_cfgSharedParticleCap, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
             g_cfgGroundStick >= 0.0f ? g_cfgGroundStick : F28_FRICTION,
@@ -7497,7 +7534,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v92 for GRAW (settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v93 for GRAW (optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

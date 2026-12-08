@@ -42,6 +42,9 @@ SETTINGS
 PhysXShim.ini has every setting explained. Changes take effect the next
 time the game starts. Useful ones:
 * DebrisCount: particles per explosion (default 1800, up to 3000).
+* SharedParticleCap: set to 1 to share GRAW's live-particle limit (normally
+  2000 per fluid) across overlapping grenade and launcher blasts in card mode.
+  Default 0 gives each blast its full DebrisCount.
 * SizeScale and ThrowScale: fleck size and launch speed.
 * Color: game, or a fixed colour such as 201810.
 * ChunkCollision=0 turns off debris bouncing off the game's chunks.

@@ -89,14 +89,40 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the old nearby release also passed. Gradual drift and a later distant hit
   stayed held. Gameplay testing is pending.
 
+## v93: optional shared debris pool (2026-12-08)
+
+- Installed locally as `PhysXLoader.real.dll`, with `[Debris] SharedParticleCap=1`
+  in the game INI for testing. The shipped INI and the built-in default leave it
+  off. Both installed files have a `.v92` rollback copy.
+- In card mode, grenade and launcher bursts share the live fleck limit from
+  their original GRAW fluid descriptor (2,000 for the recorded debris fluid).
+  Both the initial batch and each streamed batch check the same limit. Active
+  particles keep their slots until expiry, including those outside the draw
+  buffer or awaiting a late physics step. Emissions due while the pool is full
+  are dropped. Emissions from another fluid get their own budget.
+- The x86 PhysX 2.8.3 harness at `%TEMP%\graw-v93-review\shared-pool.cpp` ran
+  three overlapping blasts in one fluid. With the cap enabled it admitted
+  1,800, 200 and zero while a separate fluid emitted 1,800. It verified the
+  2,000 peak in both simulation and render counts, cleanup of the empty
+  third burst, and a full 1,800 from a later shot after expiry. With the cap
+  disabled all three emitted 1,800. The card's eviction or drop policy still
+  needs a repeat-blast comparison on original hardware.
+- The v89q Guardrail 9 recording `PhysXRecord-20261207-235524.bin` is a useful
+  replay reference. It reached 3,600 live flecks in one GRAW fluid before this
+  change. For a v93 retest, use the launcher for two quick shots and look for
+  `shared particle cap 2000 skipped ... emission slots` in the shim log.
+
 ## Possible follow-ups
 
-- **Optional shared debris pool.** The v89q Guardrail 9 recording
-  `PhysXRecord-20261207-235524.bin` recorded 3,600 live flecks in one GRAW fluid
-  with a 2,000-particle descriptor. Consider an opt-in cap on emission across
-  that fluid's live bursts. Keep the single-blast behavior and test repeated
-  blasts at short intervals. The original card's handling of emissions that
-  hit the cap still needs a live comparison.
+- **Moving collider selection.** Card-effects scripts query within 6 m and use
+  a slot mask and minimum area. `ChunkSync28` chooses nearby moving bodies
+  within 12 m horizontally. Compare candidate shapes to the game's recorded
+  mirrors first, particularly cars and moving pieces that enter the area
+  after the blast.
+- **Debris lifetime at the end of a blast.** The recorded game emitter asks
+  for 5 s per fleck. The shim varies lifetime from 4.75 to 5 s. Compare the
+  disappearance timing against the original card footage and use the result
+  to check how slots free up during overlapping shots.
 
 ## v87: authored fluid effects (2026-12-04)
 
