@@ -112,6 +112,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v97: align level collision from static mirrors (2026-12-08)
+
+- In card mode, the live shim can register GRAW's level triangles using
+  stationary shapes that appear both in the level scene and the debris fluid
+  scene. A local box and its world-space convex copy match when their eight
+  posed corners agree. At least three separate anchors must support the
+  same horizontal translation, cover at least a metre in plan and win
+  against repeated arrangements. Three ground rays must also agree.
+- The shim tries the match at startup and when a new level scene finishes
+  its first harvest. It uses the existing ground-ray fit if the matching
+  shapes are sparse, disagree, or run out of time. Accepted offsets are
+  cached for the scene harvest. The shim log says `level shape alignment`
+  and includes the source scene, world offset and number of mirrors.
+- The x86 harness in `%TEMP%\graw-v97-align-review` uses the Guardrail 9
+  capture's native triangle and shape data with simulated game rays.
+  It found `(148.34564, -373.53662)` m from six mirrors at startup and
+  after a late harvest, matching the offline export. Repeated props with
+  tied votes, mismatched ground and sparse anchors all used the fallback.
+  A replay of the street shot peaked at 17 flecks on the old bake edge.
+  The existing deferred-ground and seam harnesses also passed.
+- Installed locally as `PhysXLoader.real.dll`. Rollback is
+  `PhysXLoader.real.dll.v96`. Live gameplay verification is pending.
+
 ## World-space collision export (2026-12-08)
 
 - `tools/ppu-recorder/collision_export.py` combines the R_TRIMESH level mesh,

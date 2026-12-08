@@ -3619,7 +3619,7 @@ typedef struct {
     float  ph[2]; int phN, phOk;         /* the mesh actors' 5 m grid phase */
     float  regOff[2], regCost, regDist; int reg;   /* fitted to rays */
     LvlShape28* shp; int nShp; float* shpV; int nShpV;   /* v70: static non-mesh shapes, scene-local */
-    float  cardOff[2]; DWORD cardHarv; int cardState;    /* v86: fitted for the card's holes (1 ok, 2 no) */
+    float  cardOff[2]; DWORD cardHarv; int cardState, cardHow;  /* fitted collision offset for this harvest */
     float  cardRef[2];                                   /* v88b: where a "no" was decided (it holds within 4 m) */
     int    harvN, harvSeq;                               /* v89d: harvest number; its set's seq when read */
 } LevelScene28;
@@ -3903,7 +3903,8 @@ static int LvlOffset(int si, float off[2], int* how) {
 static const char* LvlHow(int how) {
     return how == 1 ? "its set's estimate on the 5 m tile grid" : how == 2 ? "fitted to rays, on the 5 m tile grid"
          : how == 3 ? "fitted to rays" : how == 4 ? "fitted to the game's ground rays for the card's holes"
-         : how == 5 ? "kept from an earlier blast, checked against the game's ground rays" : "?";
+         : how == 5 ? "kept from an earlier blast, checked against the game's ground rays"
+         : how == 6 ? "aligned using GRAW's mirrored shapes and checked against ground rays" : "?";
 }
 /* The scene whose triangles cover (wx, wy), preferring a fitted offset, then the newest. */
 /* v71: triangles of a scene within r (horizontally, by their bounds) of local (lx, ly). */
@@ -4302,7 +4303,7 @@ struct CardGroundWork28 {
     int cursor, ns, rays, gridRays, nc, candidate, pass, ticks;
     int candidates[4], harvests[4];
     int chosen, how, lastHarvest;
-    int chosenHarvest;
+    int chosenHarvest, shapeHarvest;
     DWORD keptAt;
     bool hasFarSamples, retried;
     float off[2];
@@ -4376,6 +4377,193 @@ static bool CardSceneCurrent28(int si, int harvest) {
     return L->tri && L->harvN == harvest && (set == NOSET || L->harvSeq == g_os[set].seq);
 }
 
+/* The card's owner scene has stationary mirrors in world metres. The same
+ * objects in a level scene can reveal its exact translation before any fit.
+ * A box mirrored as a convex hull still has the same eight posed corners. */
+#define F28_ALIGN_MAX_ANCHORS 64
+#define F28_ALIGN_MAX_VOTES   192
+#define F28_ALIGN_CORNER_TOL  0.004f
+#define F28_ALIGN_OFFSET_TOL  0.003f
+
+struct CardAnchor28 {
+    float center[3], corners[8][3], span[3];
+};
+
+struct CardAnchorVote28 {
+    unsigned __int64 anchors;
+    float shift[3], sum[3], lo[2], hi[2];
+    int count;
+};
+
+static bool CardAnchorCorners28(const LvlShape28& shape, const float* points, CardAnchor28* a) {
+    if (shape.kind == 5 && shape.nv == 8 && points) {
+        memcpy(a->corners, points + shape.v0 * 3, sizeof(a->corners));
+    } else if (shape.kind == 2) {
+        const float* M = shape.M;
+        for (int v = 0; v < 8; v++) {
+            const float x = (v & 1) ? shape.d[0] : -shape.d[0];
+            const float y = (v & 2) ? shape.d[1] : -shape.d[1];
+            const float z = (v & 4) ? shape.d[2] : -shape.d[2];
+            for (int k = 0; k < 3; k++)
+                a->corners[v][k] = M[k * 3] * x + M[k * 3 + 1] * y + M[k * 3 + 2] * z + M[9 + k];
+        }
+    } else return false;
+    for (int k = 0; k < 3; k++) {
+        if (!(shape.hi[k] - shape.lo[k] > 2.0f * F28_ALIGN_CORNER_TOL)) return false;
+        a->span[k] = shape.hi[k] - shape.lo[k];
+        float sum = 0.0f;
+        for (int v = 0; v < 8; v++) sum += a->corners[v][k];
+        a->center[k] = sum * 0.125f;
+        for (int v = 0; v < 8; v++) a->corners[v][k] -= a->center[k];
+    }
+    return true;
+}
+
+static bool CardSameShift28(const float* a, const float* b, float tol) {
+    return fabsf(a[0] - b[0]) <= tol && fabsf(a[1] - b[1]) <= tol && fabsf(a[2] - b[2]) <= tol;
+}
+
+static bool CardSameCorners28(const CardAnchor28& a, const CardAnchor28& b) {
+    if (!CardSameShift28(a.span, b.span, 2.0f * F28_ALIGN_CORNER_TOL)) return false;
+    unsigned used = 0;
+    for (int i = 0; i < 8; i++) {
+        int best = -1;
+        float error = F28_ALIGN_CORNER_TOL * F28_ALIGN_CORNER_TOL;
+        for (int j = 0; j < 8; j++) {
+            const float dx = a.corners[i][0] - b.corners[j][0];
+            const float dy = a.corners[i][1] - b.corners[j][1];
+            const float dz = a.corners[i][2] - b.corners[j][2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= error) { best = j; error = d2; }
+        }
+        if (best < 0 || (used & (1u << best))) return false;
+        used |= 1u << best;
+    }
+    return true;
+}
+
+static LONGLONG CardGroundNow28();
+static float CardGroundRay28(Burst28* f, float dx, float dy);
+
+static int CardMatchShapeOffset28(const Burst28* f, const LevelScene28& L, const CardAnchor28* anchors,
+                                  int nAnchors, LONGLONG deadline, float off[2]) {
+    CardAnchorVote28 votes[F28_ALIGN_MAX_VOTES] = {};
+    int nVotes = 0;
+    for (int i = 0; i < L.nShp; i++) {
+        if ((i & 7) == 0 && CardGroundNow28() >= deadline) return 0;
+        CardAnchor28 local;
+        if (!CardAnchorCorners28(L.shp[i], L.shpV, &local)) continue;
+        for (int a = 0; a < nAnchors; a++) {
+            const CardAnchor28& world = anchors[a];
+            const float shift[3] = {world.center[0] - local.center[0], world.center[1] - local.center[1],
+                                    world.center[2] - local.center[2]};
+            /* Level-scene rebases are horizontal. A matched shape on another
+             * storey must not move the ground elsewhere. */
+            if (fabsf(shift[2]) > F28_ALIGN_CORNER_TOL ||
+                f->o28x - shift[0] < L.lo[0] || f->o28x - shift[0] > L.hi[0] ||
+                f->o28y - shift[1] < L.lo[1] || f->o28y - shift[1] > L.hi[1] ||
+                !CardSameCorners28(world, local)) continue;
+            int v = 0;
+            while (v < nVotes && !CardSameShift28(votes[v].shift, shift, F28_ALIGN_OFFSET_TOL)) v++;
+            if (v == nVotes) {
+                if (nVotes == F28_ALIGN_MAX_VOTES) return 0;
+                nVotes++;
+                memcpy(votes[v].shift, shift, 12);
+                for (int k = 0; k < 2; k++) votes[v].lo[k] = votes[v].hi[k] = world.center[k];
+            }
+            CardAnchorVote28& vote = votes[v];
+            const unsigned __int64 bit = 1ui64 << a;
+            if (vote.anchors & bit) continue;
+            vote.anchors |= bit;
+            vote.count++;
+            for (int k = 0; k < 2; k++) {
+                vote.sum[k] += shift[k];
+                vote.lo[k] = fminf(vote.lo[k], world.center[k]);
+                vote.hi[k] = fmaxf(vote.hi[k], world.center[k]);
+            }
+        }
+    }
+    int best = -1;
+    for (int i = 0; i < nVotes; i++)
+        if (best < 0 || votes[i].count > votes[best].count) best = i;
+    if (best < 0 || votes[best].count < 3) return 0;
+    const CardAnchorVote28& fit = votes[best];
+    const float dx = fit.hi[0] - fit.lo[0], dy = fit.hi[1] - fit.lo[1];
+    if (dx * dx + dy * dy < 1.0f) return 0;
+    for (int i = 0; i < nVotes; i++) {
+        if (i != best && votes[i].count >= fit.count &&
+            !CardSameShift28(votes[i].shift, fit.shift, 2.0f * F28_ALIGN_OFFSET_TOL)) return 0;
+    }
+    off[0] = fit.sum[0] / fit.count; off[1] = fit.sum[1] / fit.count;
+    return fit.count;
+}
+
+static bool CardCheckShapeFloor28(Burst28* f, const LevelScene28& L, const float off[2],
+                                  LONGLONG deadline, int* rays) {
+    /* Check that those anchors belong to the ground actually loaded at the
+     * impact. Keep the height-fit path for sparse or misleading matches. */
+    static const float sample[][2] = {{0,0}, {2.5f,0}, {-2.5f,0}, {0,2.5f}, {0,-2.5f}, {1.6f,1.6f}};
+    int agree = 0, disagree = 0;
+    for (const auto& q : sample) {
+        if (CardGroundNow28() >= deadline) break;
+        const float x = f->o28x + q[0] - off[0], y = f->o28y + q[1] - off[1];
+        const float a[3] = {x, y, f->mTop28}, b[3] = {x, y, f->rayBot28};
+        float t;
+        const int hit = LmRaySeg(&L.grid, L.tri, a, b, 0.0f, &t);
+        if (hit < 0) continue;
+        float n[3]; LmNormal(L.tri + hit * 9, n);
+        if (n[2] < 0.5f) continue;
+        const float z = CardGroundRay28(f, q[0], q[1]);
+        (*rays)++;
+        if (z < -1e29f) continue;
+        const float level = a[2] + t * (b[2] - a[2]);
+        if (fabsf(z - level) <= 0.025f) agree++;
+        else if (++disagree == 2) return false;
+        if (agree == 3) return true;
+    }
+    return false;
+}
+
+static int CardTryShapeOffset28(Burst28* f, const int* candidates, int nc, LONGLONG deadline, float off[2], int* rays) {
+    if (!nc || f->mNShp28 < 3) return -1;
+    CardAnchor28 anchors[F28_ALIGN_MAX_ANCHORS];
+    int n = 0;
+    for (int i = 0; i < f->mNShp28; i++) {
+        if ((i & 7) == 0 && CardGroundNow28() >= deadline) return -1;
+        CardAnchor28 a;
+        if (!CardAnchorCorners28(f->mShp28[i], f->mShpV28, &a)) continue;
+        bool repeated = false;
+        for (int j = 0; j < n; j++)
+            if (CardSameShift28(a.center, anchors[j].center, F28_ALIGN_OFFSET_TOL) &&
+                CardSameCorners28(a, anchors[j])) { repeated = true; break; }
+        if (repeated) continue;
+        if (n == F28_ALIGN_MAX_ANCHORS) return -1;
+        anchors[n++] = a;
+    }
+    if (n < 3) return -1;
+    for (int c = 0; c < nc && CardGroundNow28() < deadline; c++) {
+        const int si = candidates[c];
+        const LevelScene28& L = g_lvl[si];
+        if (!L.grid.start) continue;
+        const int matches = CardMatchShapeOffset28(f, L, anchors, n, deadline, off);
+        if (matches && CardCheckShapeFloor28(f, L, off, deadline, rays)) {
+            ShimLog("  fluid[%d] burst %d: level shape alignment: scene[%d] at (%.5f, %.5f), %d independent mirrors",
+                    f->fidx, f->bidx, si, off[0], off[1], matches);
+            return si;
+        }
+    }
+    return -1;
+}
+
+static void CardRememberOffset28(int si, const float off[2], int how) {
+    if (si == LVL_KEEP) return;
+    LevelScene28* L = &g_lvl[si];
+    L->cardState = 1; L->cardHarv = L->harvestAt; L->cardHow = how;
+    L->cardOff[0] = off[0]; L->cardOff[1] = off[1];
+    g_cardLast28[si] = {1, {off[0], off[1]}, L->harvSeq, L->scene};
+    CardKeep28(si, off);
+}
+
 static int CardFillStart28(Burst28* f, const LmGrid* sg, const float* soup, float off[2], int* how) {
     int holes = 0;
     for (int i = 0; i < g_nCells28; i++) {
@@ -4390,6 +4578,24 @@ static int CardFillStart28(Burst28* f, const LmGrid* sg, const float* soup, floa
     const int nc = CardFillCands28(f, candidates);
     for (int c = 0; c < nc; c++) {
         const int si = candidates[c];
+        const LevelScene28& L = g_lvl[si];
+        if (L.cardHarv == L.harvestAt && L.cardState == 1 && L.cardHow == 6) {
+            off[0] = L.cardOff[0]; off[1] = L.cardOff[1]; *how = 6;
+            return si;
+        }
+    }
+    int shapeRays = 0;
+    if (nc && f->mNShp28 >= 3) {
+        LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
+        const int matched = CardTryShapeOffset28(f, candidates, nc, CardGroundNow28() + freq.QuadPart / 800, off, &shapeRays);
+        if (matched >= 0) {
+            *how = 6;
+            CardRememberOffset28(matched, off, *how);
+            return matched;
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        const int si = candidates[c];
         const LevelScene28* L = &g_lvl[si];
         if (L->cardHarv == L->harvestAt && L->cardState == 1) {
             off[0] = L->cardOff[0]; off[1] = L->cardOff[1]; *how = 4;
@@ -4399,6 +4605,8 @@ static int CardFillStart28(Burst28* f, const LmGrid* sg, const float* soup, floa
     f->mGroundWork28 = (CardGroundWork28*)calloc(1, sizeof(CardGroundWork28));
     if (f->mGroundWork28) {
         f->mGroundWork28->chosen = -1;
+        f->mGroundWork28->shapeHarvest = g_lvlHarvN;
+        f->mGroundWork28->rays = shapeRays;
         ShimLog("  fluid[%d] burst %d: bake holes (%d of %d cells): level collision setup deferred",
                 f->fidx, f->bidx, holes, g_nCells28);
     }
@@ -4428,15 +4636,9 @@ static void CardCandidates28(Burst28* f, CardGroundWork28* w, int newer) {
     w->candidate = w->pass = 0;
 }
 
-static void CardUseOffset28(CardGroundWork28* w, int si, const float off[2]) {
-    if (si != LVL_KEEP) {
-        LevelScene28* L = &g_lvl[si];
-        L->cardState = 1; L->cardHarv = L->harvestAt;
-        L->cardOff[0] = off[0]; L->cardOff[1] = off[1];
-        g_cardLast28[si] = {1, {off[0], off[1]}, L->harvSeq, L->scene};
-        CardKeep28(si, off);
-    }
-    w->chosen = si; w->how = si == LVL_KEEP ? 5 : 4;
+static void CardUseOffset28(CardGroundWork28* w, int si, const float off[2], int how = 4) {
+    CardRememberOffset28(si, off, how);
+    w->chosen = si; w->how = si == LVL_KEEP ? 5 : how;
     w->chosenHarvest = g_lvl[si].harvN;
     w->keptAt = g_lvl[si].harvestAt;
     w->off[0] = off[0]; w->off[1] = off[1];
@@ -5540,6 +5742,15 @@ static void CardGroundStep28(Burst28* f) {
     const LONGLONG start = CardGroundNow28();
     if (!g_cardGroundDeadline28) g_cardGroundDeadline28 = start + fq.QuadPart / 400;   /* 2.5 ms per scene fetch */
     if (start >= g_cardGroundDeadline28) return;
+    if (w->stage != CardApply && f->mNShp28 >= 3 && w->shapeHarvest != g_lvlHarvN) {
+        w->shapeHarvest = g_lvlHarvN;
+        int candidates[4];
+        const int nc = CardFillCands28(f, candidates);
+        float off[2];
+        const LONGLONG sliceEnd = start + fq.QuadPart / 800;
+        const int matched = CardTryShapeOffset28(f, candidates, nc, min(sliceEnd, g_cardGroundDeadline28), off, &w->rays);
+        if (matched >= 0) CardUseOffset28(w, matched, off, 6);
+    }
     const int H = CARD_GROUND_H, W = CARD_GROUND_W;
     bool keepGoing = true;
     while (keepGoing && w->stage != CardApply && CardGroundNow28() < g_cardGroundDeadline28) {
@@ -7976,7 +8187,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v96 for GRAW (skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v97 for GRAW (aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
