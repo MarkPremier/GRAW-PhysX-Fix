@@ -112,6 +112,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v102: let flecks rebound from short upright faces (2026-12-08)
+
+- The v101 video `Recording 2026-12-08 191220.mp4` and capture
+  `PhysXRecord-20261208-191004.bin` showed a line on the upper pavement
+  extending from a genuine buttress. Its side is at Y=-1.8005 m and
+  ends at X=65.75 m. Some flecks left the end with nearly zero sideways
+  velocity and followed Y=-1.794 m as far as X=77.78 m. This was a
+  tangential stream after contact rather than a floor seam.
+- In the native-ground path, a verified upright face up to 1.2 m across
+  and at least 45 cm high can use the existing chunk rebound. The
+  collider is stationary and kinematic so PhysX uses its dynamic
+  collision coefficients on that face. The ground and low kerbs keep
+  their existing contact response. Short-face rebound is a deliberate
+  tuning change. A matching PPU recording of this hit is unavailable.
+- The native harness in `%TEMP%\graw-v102-review` re-emitted all four
+  recorded shots. Peak counts beyond the buttress fell from 89, 75, 27
+  and 131 to 16, 15, 10 and 17. At the 4.5 s mark the strongest shot
+  fell from 117 flecks on the line to seven. The far wall retained the
+  same contact pattern. A 90 cm wall still blocked the test fleck with
+  a small rebound, and a 10 cm kerb still blocked it with zero rebound.
+- Installed locally as `PhysXLoader.real.dll` with rollback
+  `PhysXLoader.real.dll.v101`. In-game verification is pending.
+
 ## v101: use native triangles for verified ground (2026-12-08)
 
 - The v100 retest `PhysXRecord-20261208-185228.bin` used the preloaded level

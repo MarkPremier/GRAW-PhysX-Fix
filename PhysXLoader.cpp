@@ -1726,7 +1726,8 @@ static void InitBody28() {
  * filled-in shape desc; c/h/rot are recorded (for a convex piece: its bounding box). */
 static int g_noSBox28 = 0;   /* v69: a level-triangle prism no spawn point can be in (flat ground at/below the floor) */
 static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3], const float* rot,
-                      void* mesh, const float* cvTop, float thick, bool triangleMesh = false) {
+                      void* mesh, const float* cvTop, float thick, bool triangleMesh = false,
+                      bool kinematic = false) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
     BYTE ad[0x70];
     void* shapes[1] = { shape };
@@ -1734,9 +1735,15 @@ static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3
     F28(ad, 0x00) = 1.0f; F28(ad, 0x10) = 1.0f; F28(ad, 0x20) = 1.0f;   /* identity pose */
     U28(ad, 0x54) = 1;                                                /* shape-list desc */
     U28(ad, 0x58) = (DWORD)&shapes[0]; U28(ad, 0x5C) = (DWORD)&shapes[1]; U28(ad, 0x60) = (DWORD)&shapes[1];
+    if (kinematic) { InitBody28(); U28(ad, 0x30) = (DWORD)g_body28; }
     void* a = NULL;
     __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
     __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
+    if (!a && kinematic) {
+        U28(ad, 0x30) = 0;
+        __try { a = ((PFN28_Make)VT28(f->scene28, 7))(f->scene28, NULL, ad); }
+        __except(EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
+    }
     if (!a) { f->mFail28++; QueueMesh28(mesh, triangleMesh); return 0; }
     f->mBoxes28++;
     SBox28 r;
@@ -6343,7 +6350,8 @@ static int MeshCoversWall28(Burst28* f, float px, float py, float z, float ux, f
 }
 
 /* A cooked convex piece from np points (local Y-up); c/h/rot = its oriented box. */
-static int AddPrism28(Burst28* f, const float* pts, int np, const float c[3], const float h[3], const float* rot) {
+static int AddPrism28(Burst28* f, const float* pts, int np, const float c[3], const float h[3],
+                      const float* rot, bool kinematic = false) {
     if (!g28Cook) return 0;
     BYTE cd[0x1C]; ZeroMemory(cd, sizeof(cd));
     U28(cd, 0x00) = np; U28(cd, 0x08) = 12; U28(cd, 0x10) = (DWORD)pts; U28(cd, 0x18) = 0x4;   /* NX_CF_COMPUTE_CONVEX */
@@ -6365,10 +6373,10 @@ static int AddPrism28(Burst28* f, const float* pts, int np, const float c[3], co
     ZeroMemory(d.groupsMask, sizeof(d.groupsMask)); d.nonInteractingCompartmentTypes = 0;
     *(void**)&d.dims[0] = mesh;                       /* meshData  @0x6C */
     *(DWORD*)&d.dims[1] = 0;                          /* meshFlags @0x70 */
-    return AddActor28(f, &d, c, h, rot, mesh, NULL, 0.0f);
+    return AddActor28(f, &d, c, h, rot, mesh, NULL, 0.0f, false, kinematic);
 }
 /* One polygon as a prism: its corners, and the same pushed T into the surface. */
-static int MeshPrism28(Burst28* f, const LmPoly* P, const float* V) {
+static int MeshPrism28(Burst28* f, const LmPoly* P, const float* V, bool kinematic = false) {
     const float* n = P->n;
     float c[3] = { 0, 0, 0 }, ztop = -1e30f;
     for (int k = 0; k < P->nv; k++) {
@@ -6419,7 +6427,7 @@ static int MeshPrism28(Burst28* f, const LmPoly* P, const float* V) {
     }
     g_kind28 = 0; g_cell28 = -3;         /* static; never rebuilt by the recheck */
     g_noSBox28 = n[2] > 0.7f && ztop <= f->mFloor28 + 0.05f;
-    const int ok = AddPrism28(f, pts, np, cc, hh, rot);
+    const int ok = AddPrism28(f, pts, np, cc, hh, rot, kinematic);
     g_noSBox28 = 0; g_cell28 = -1;
     return ok;
 }
@@ -6531,7 +6539,21 @@ static void CardWallCookNext28(Burst28* f) {
             return;
         }
     }
-    if (MeshPrism28(f, &P, w->mesh.vert)) w->cooked++;
+    // A zero-restitution hit on a short upright face can send every fleck
+    // along the same tangent well past its end. A stationary kinematic
+    // face uses the existing chunk rebound while keeping its exact position.
+    bool rebound = false;
+    if (f->mDirectGround28 && g_cfgChunkBounce > 0.0f && fabsf(P.n[2]) < 0.15f) {
+        float alongMin = 1e6f, alongMax = -1e6f, low = 1e6f, high = -1e6f;
+        for (int i = 0; i < P.nv; i++) {
+            const float* v = w->mesh.vert + P.v[i] * 3;
+            const float along = (v[0] - center[0]) * P.n[1] - (v[1] - center[1]) * P.n[0];
+            alongMin = fminf(alongMin, along); alongMax = fmaxf(alongMax, along);
+            low = fminf(low, v[2]); high = fmaxf(high, v[2]);
+        }
+        rebound = alongMax - alongMin <= 1.2f && high - low >= 0.45f;
+    }
+    if (MeshPrism28(f, &P, w->mesh.vert, rebound)) w->cooked++;
     else w->failed++;
 }
 
@@ -8656,7 +8678,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v101 for GRAW (uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v102 for GRAW (allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
