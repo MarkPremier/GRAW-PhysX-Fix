@@ -112,6 +112,26 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v104: recognise the level on a cold start with an unlisted bake (2026-12-08)
+
+- The loader can identify the preloaded collision from the static triangles
+  GRAW loads before the first shot. It looks for matching vertices spread
+  across the level at one horizontal translation. This runs when the shim
+  reads the scene. Any scene moved to a new set needs a fresh read.
+- The first and later blasts still compare the export with live ground rays.
+  A matching level can use native triangle ground with a previously unseen
+  bake. The two v103 fingerprints and the existing export file still work.
+- The x86 replay in `%TEMP%\graw-v104-review` used the 7,637-triangle startup
+  subset from `PhysXRecord-20261208-194307.bin`. It used native ground on
+  the first blast for an unlisted 328-triangle bake and a 327-triangle bake
+  with a changed fingerprint. Both had 11 agreeing ground samples and no
+  flecks left on the old street line. The recorded 315- and 327-triangle
+  bakes also passed. The replay rejected stale scenes, unrelated triangles
+  and ground raised by 40 cm. Matching took under 0.1 ms per tested harvest.
+- Installed locally as `PhysXLoader.real.dll`, with `.v103` as the rollback.
+  A fresh in-game run is pending. The first-shot log for an unlisted bake
+  should show `matching live level triangles` and `native triangle mesh`.
+
 ## v103: accept both recorded bakes on a cold start (2026-12-08)
 
 - The retest capture `PhysXRecord-20261208-193717.bin` started with the
