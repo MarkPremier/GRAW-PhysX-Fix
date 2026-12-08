@@ -112,6 +112,35 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## Ground contact for authored explosion fragments (2026-12-09)
+
+- GRAW's `ExploCIVILCAR` throws its own `dirt_flakes` and `Greg_FragsWood`
+  under gravity. The main ten-particle `DEBRIS` emitter starts 0.5 m up
+  with 5.01–10.00 m/s upward velocity and 7.8 m/s² downward acceleration.
+  It has no ground-collision node. `fuel_explode`, `fuel_explode_small` and
+  `cistern_explo` use the same kind of ballistic fragments. In contrast,
+  GRAW's `GasStation_Explo` already gives its fragments `mini_physics`.
+- The hand grenade and launcher are the only regular explosions with the
+  separate 1,800-fleck PhysX fluid. The small barrel effect consists of smoke.
+  The scripted `fugit_fuel_tank_explosion` has no matching fragment emitter.
+- `tools/explosion-ground.py` reads the installed GRAW bundles (patch entries
+  take precedence) and adds the gas-station debris collision settings to
+  ballistic explosion emitters using GRAW's dirt-flake, wood-fragment or
+  wood-splint sprites. It preserves velocities, gravity, sprites, lifetimes,
+  and emitters with existing `mini_physics` or `novodex` collision. Grenade
+  and 40 mm effects keep their own setup. The launcher remains on v111.
+- On this installation, the tool added ground contact to 106 emitters in
+  42 effects across ten loose XML files. Parsing the patched and stock trees
+  with the additions removed matched each other. GRAW opened and read all
+  ten loose files at startup. Actual landings and settling in a mission
+  still need a visual check.
+- The loose files are in `Local/english/effects`. To generate them for
+  another installation, run `python tools/explosion-ground.py <GRAW folder>
+  <GRAW folder>/Local/english/effects` with the paths individually quoted.
+  The generator refuses to overwrite a different existing override. Move
+  the ten generated effects files out of that folder to restore the stock
+  effects. No changes are required to the bundles or PhysXLoader.dll.
+
 ## v111: raise the hand grenade fleck arc (2026-12-08)
 
 - In `Recording 2026-12-08 234744.mp4`, the second blast shows the fine
