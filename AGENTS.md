@@ -115,7 +115,8 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 ## v94: move with GRAW's selected debris colliders (2026-12-08)
 
 - Installed locally as `PhysXLoader.real.dll` with `PhysXLoader.real.dll.v93`
-  for rollback. The game INI still has `SharedParticleCap=1`.
+  for rollback. At the owner's request, the game INI now has `SharedParticleCap=0`,
+  pending confirmation of the original card's full-pool behavior.
 - In card mode, the grenade and launcher debris now copy dynamic actors
   directly from the game's own fluid scene after a completed fetch. This
   uses GRAW's original mirror query and its slot and size filters. The
