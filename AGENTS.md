@@ -70,6 +70,25 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   With slope removed from that measurement, the steepest fill-to-fill change
   in the bake 3 sample fell from 2.2 to 1.7 mm. Gameplay testing is pending.
 
+## v92: resume drawing settled flecks after impacts (2026-12-08)
+
+- Installed locally as `PhysXLoader.real.dll`. Rollback is
+  `PhysXLoader.real.dll.v91`.
+- `TickBurst28` keeps the previous simulated position and speed of each held
+  fleck. A sharp speed gain or sudden displacement can release it when that
+  previous position was within 30 cm of the draw position. This covers a hit
+  that moves the simulated fleck outside the old release radius in one step.
+  Displacement also catches a PhysX contact that moves a fleck without adding
+  appreciable velocity. The threshold allows for gravity and small position
+  corrections. The existing slide and stop settings are preserved.
+- The x86 `settled-impact.cpp` probe in `%TEMP%\graw-v92-review` simulated a
+  10 cm stationary kerb and a moving kinematic chunk. The fleck stayed parked
+  at the kerb. The chunk moved another fleck from 28.0 to 31.2 cm from its draw
+  position in one update with zero reported horizontal velocity. The next
+  draw used the simulated position. A nearby shove, a sudden speed gain, and
+  the old nearby release also passed. Gradual drift and a later distant hit
+  stayed held. Gameplay testing is pending.
+
 ## Possible follow-ups
 
 - **Optional shared debris pool.** The v89q Guardrail 9 recording
