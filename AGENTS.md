@@ -112,6 +112,41 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v100: preload verified GRAW collision (2026-12-08)
+
+- The v99 retest `PhysXRecord-20261208-181829.bin` still had the X=70
+  line on the first blast. Alignment did not finish before the fallback
+  chose the bake and ray-built ground. Two later blasts still caught on
+  baked shapes near the columns. The recorded gameplay box positions
+  differ from the baked positions in this street.
+- The exporter now has `--preload`. It writes `PhysXLevelCollision.bin`
+  with world-space level triangles and static box faces after obtaining
+  the scene's transform from independent shape matches. The game loader
+  reads it on the first level harvest. The current bake fingerprint and
+  live ground rays, including a measured change in height, must agree
+  before the file can supply collision.
+- The preload path uses the exported level ground as one surface. The
+  shim checks additional baked faces and level walls against live
+  collision before cooking those parts. Moving actors still use the
+  fluid scene's live mirrors. Without an accepted export, the v99 path
+  runs as before. The local export covers the recorded last-mission
+  scene and uses the matching PhysX bake. It does not certify coverage
+  of every section that may stream in later.
+- The native replay in `%TEMP%\graw-v100-review` found zero flecks on the
+  main street line at the end of all three replays. The largest count
+  across the surrounding measured strips fell to 40, 40 and 47. A wrong
+  bake fingerprint and an export shifted vertically failed validation.
+  The pillar, doorway, kerb and existing fallback probes passed.
+- Installed locally with the captured export and the v99 DLL backup
+  `PhysXLoader.real.dll.v99`. The export is test data kept outside Git.
+  Live verification is pending.
+- The separate `BOS-PhysX-Fix` project mirrors original cooked triangle
+  meshes directly into a PhysX 2.6.3 CPU fluid scene or a 2.8.4 GPU scene.
+  That is a lead for replacing GRAW's CPU prisms. BoS fire uses mixed
+  mode and its gas uses SPH, while GRAW card-style grenade flecks use
+  non-interacting particles. See the BoS README sections “Level
+  collision” and “Density for new particles.”
+
 ## v99: complete floor checks and clear enclosed emitters (2026-12-08)
 
 - The v98 retest `PhysXRecord-20261208-180611.bin` contained three blasts.

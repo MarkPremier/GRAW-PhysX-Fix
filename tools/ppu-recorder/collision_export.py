@@ -321,6 +321,34 @@ class Obj:
         self.index += len(vertices)
 
 
+def export_level_preload(path, level, shift, meshes, bake):
+    parts = []
+    for actor in level.actors.values():
+        if actor.dynamic:
+            continue
+        for shape in actor.shapes:
+            if shape.kind == 6:
+                if shape.mesh not in meshes:
+                    raise ValueError("Cannot preload a level scene with missing triangle meshes.")
+                vertices, faces = meshes[shape.mesh]
+            elif shape.kind == 2:
+                vertices, faces = shape.points(), BOX_FACES
+            else:
+                continue
+            parts.append((points_in_scene(actor, shape, vertices) + shift)[faces])
+    if not parts:
+        raise ValueError("The level scene has no static triangle meshes.")
+    vertices = np.asarray(np.concatenate(parts), dtype="<f4")
+    raw = bake.read_bytes()
+    bake_triangles, = struct.unpack_from("<I", raw, 16)
+    fingerprint = 14695981039346656037
+    for byte in raw[20:]:
+        fingerprint = ((fingerprint ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<4sIQII", b"PXL1", len(vertices), fingerprint, bake_triangles, 0))
+        stream.write(vertices.tobytes())
+
+
 def export_obj(path, level, shift, meshes, triangles, shot):
     written = missing = 0
     with path.open("w", encoding="ascii", newline="\n") as stream:
@@ -390,6 +418,7 @@ def main():
     parser.add_argument("--offset", type=float, nargs=3, metavar=("X", "Y", "Z"),
                         help="known level-to-world translation with --level-scene")
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
+    parser.add_argument("--preload", action="store_true", help="export verified static collision for the game shim")
     args = parser.parse_args()
     if args.bake is None and args.shim_log is None:
         parser.error("Supply --shim-log or --bake.")
@@ -411,8 +440,12 @@ def main():
                 bake = expected
         triangles, bake_info = read_bake(bake, shot.position)
         level, shift, anchors, runner = select_level(scenes, shot, args.level_scene, args.offset)
+        if args.preload and not anchors:
+            raise ValueError("Preloading requires an alignment from independently matching box corners.")
         mirrors = mirror_data(shot.scene)
         args.out.mkdir(parents=True)
+        if args.preload:
+            export_level_preload(args.out / "PhysXLevelCollision.bin", level, shift, meshes, bake)
         written, missed = export_obj(args.out / "collision.obj", level, shift, meshes, triangles, shot)
         shutil.copyfile(bake, args.out / "bake-source.bin")
         write_json(args.out / "mirrors.json", mirrors)
