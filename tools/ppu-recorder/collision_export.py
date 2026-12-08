@@ -321,7 +321,7 @@ class Obj:
         self.index += len(vertices)
 
 
-def export_level_preload(path, level, shift, meshes, bake):
+def export_level_preload(path, level, shift, meshes, bakes):
     parts = []
     for actor in level.actors.values():
         if actor.dynamic:
@@ -339,14 +339,26 @@ def export_level_preload(path, level, shift, meshes, bake):
     if not parts:
         raise ValueError("The level scene has no static triangle meshes.")
     vertices = np.asarray(np.concatenate(parts), dtype="<f4")
-    raw = bake.read_bytes()
-    bake_triangles, = struct.unpack_from("<I", raw, 16)
-    fingerprint = 14695981039346656037
-    for byte in raw[20:]:
-        fingerprint = ((fingerprint ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    fingerprints = {}
+    for bake in bakes:
+        raw = bake.read_bytes()
+        bake_triangles, = struct.unpack_from("<I", raw, 16)
+        if not 0 < bake_triangles < 200_000 or len(raw) != 20 + 36 * bake_triangles:
+            raise ValueError(f"Invalid bake for preload: {bake.name}")
+        fingerprint = 14695981039346656037
+        for byte in raw[20:]:
+            fingerprint = ((fingerprint ^ byte) * 1099511628211) & ((1 << 64) - 1)
+        fingerprints[fingerprint, bake_triangles] = None
+    keys = list(fingerprints)
+    if len(keys) > 16:
+        raise ValueError("A preload can cover up to 16 distinct bakes.")
+    primary, *extra = keys
     with path.open("wb") as stream:
-        stream.write(struct.pack("<4sIQII", b"PXL1", len(vertices), fingerprint, bake_triangles, 0))
+        magic = b"PXL2" if extra else b"PXL1"
+        stream.write(struct.pack("<4sIQII", magic, len(vertices), *primary, len(extra)))
         stream.write(vertices.tobytes())
+        for key, triangle_count in extra:
+            stream.write(struct.pack("<QII", key, triangle_count, 0))
 
 
 def export_obj(path, level, shift, meshes, triangles, shot):
@@ -419,7 +431,11 @@ def main():
                         help="known level-to-world translation with --level-scene")
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
     parser.add_argument("--preload", action="store_true", help="export verified static collision for the game shim")
+    parser.add_argument("--also-bake", type=Path, action="append", default=[],
+                        help="another bake recorded in this level, for --preload (repeatable)")
     args = parser.parse_args()
+    if args.also_bake and not args.preload:
+        parser.error("--also-bake requires --preload.")
     if args.bake is None and args.shim_log is None:
         parser.error("Supply --shim-log or --bake.")
     if args.emitter < 1 or not np.isfinite(args.age) or args.age < 0:
@@ -445,7 +461,9 @@ def main():
         mirrors = mirror_data(shot.scene)
         args.out.mkdir(parents=True)
         if args.preload:
-            export_level_preload(args.out / "PhysXLevelCollision.bin", level, shift, meshes, bake)
+            for other in args.also_bake:
+                read_bake(other, shot.position)
+            export_level_preload(args.out / "PhysXLevelCollision.bin", level, shift, meshes, [bake, *args.also_bake])
         written, missed = export_obj(args.out / "collision.obj", level, shift, meshes, triangles, shot)
         shutil.copyfile(bake, args.out / "bake-source.bin")
         write_json(args.out / "mirrors.json", mirrors)

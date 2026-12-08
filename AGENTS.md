@@ -112,6 +112,28 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v103: accept both recorded bakes on a cold start (2026-12-08)
+
+- The retest capture `PhysXRecord-20261208-193717.bin` started with the
+  327-triangle bake. The local level export recognised only the 315-triangle
+  bake from a different run. All three shots therefore used the prism
+  fallback and never reached the v102 native-ground wall rebound.
+- The collision exporter accepts repeated `--also-bake` arguments with
+  `--preload` for additional bakes recorded in the same level. PXL2 stores
+  all of their fingerprints alongside one copy of the level mesh. The
+  loader still accepts PXL1 files. The live ray checks still run on every
+  burst and the same-session verification rule is retained.
+- The installed export contains byte-identical level triangles and keys
+  for the 315- and 327-triangle variants. The native harness in
+  `%TEMP%\graw-v103-review` starts cold for every test shot. With the
+  327-triangle bake, all three shots selected native ground immediately.
+  At the end of the re-emissions, the old X=70 street line held 0, 0 and
+  3 flecks. The loader accepted both file versions and rejected a
+  truncated key table.
+- Installed locally as `PhysXLoader.real.dll` and
+  `PhysXLevelCollision.bin`. Both previous files are backed up with
+  `.v102` appended. In-game verification is pending.
+
 ## v102: let flecks rebound from short upright faces (2026-12-08)
 
 - The v101 video `Recording 2026-12-08 191220.mp4` and capture

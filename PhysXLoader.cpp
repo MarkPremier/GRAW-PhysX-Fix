@@ -3682,11 +3682,25 @@ static LevelScene28 g_lvl[LVL_PRELOAD + 1];
 struct LevelPreloadHeader28 {
     DWORD magic, triangles;
     unsigned __int64 bakeKey;
-    DWORD bakeTriangles, reserved;
+    DWORD bakeTriangles, extraBakes;
+};
+struct LevelPreloadBake28 {
+    unsigned __int64 key;
+    DWORD triangles, reserved;
 };
 static_assert(sizeof(LevelPreloadHeader28) == 24, "level preload file header");
-static LevelPreloadHeader28 g_levelPreload28;
+static_assert(sizeof(LevelPreloadBake28) == 16, "level preload bake entry");
+static LevelPreloadBake28 g_levelPreloadBakes28[16];
+static int g_levelPreloadNBakes28 = 0;
 static bool g_levelPreloadVerified28[LVL_KEEP];
+
+static bool HasLevelPreloadBake28(unsigned __int64 key, int triangles) {
+    for (int i = 0; i < g_levelPreloadNBakes28; i++) {
+        const LevelPreloadBake28& bake = g_levelPreloadBakes28[i];
+        if (bake.triangles == (DWORD)triangles && (!key || bake.key == key)) return true;
+    }
+    return false;
+}
 
 static void LoadLevelPreload28() {
     static bool read = false;
@@ -3702,12 +3716,18 @@ static void LoadLevelPreload28() {
     FILE* file = fopen(path, "rb");
     if (!file) return;
     LevelPreloadHeader28 header = {};
+    LevelPreloadBake28 bakes[_countof(g_levelPreloadBakes28)] = {};
     const bool valid = fread(&header, sizeof(header), 1, file) == 1 &&
-        header.magic == 0x314c5850 && header.triangles && header.triangles <= LVL_MAX_TRIS &&
-        header.bakeTriangles && header.bakeTriangles < 200000 && header.bakeKey && !header.reserved;
+        ((header.magic == 0x314c5850 && !header.extraBakes) || header.magic == 0x324c5850) &&
+        header.triangles && header.triangles <= LVL_MAX_TRIS && header.extraBakes < _countof(bakes);
     float* vertices = valid ? (float*)malloc((size_t)header.triangles * 36) : NULL;
-    bool complete = vertices && fread(vertices, 36, header.triangles, file) == header.triangles && fgetc(file) == EOF;
+    bakes[0] = {header.bakeKey, header.bakeTriangles, 0};
+    bool complete = vertices && fread(vertices, 36, header.triangles, file) == header.triangles &&
+        fread(bakes + 1, sizeof(bakes[0]), header.extraBakes, file) == header.extraBakes &&
+        fgetc(file) == EOF && !ferror(file);
     fclose(file);
+    for (DWORD i = 0; complete && i <= header.extraBakes; i++)
+        complete = bakes[i].key && bakes[i].triangles && bakes[i].triangles < 200000 && !bakes[i].reserved;
     float lo[2] = {1e6f, 1e6f}, hi[2] = {-1e6f, -1e6f};
     for (DWORD i = 0; complete && i < header.triangles * 3; i++) {
         const float* at = vertices + i * 3;
@@ -3728,8 +3748,9 @@ static void LoadLevelPreload28() {
     }
     scene.tri = vertices;
     scene.nTri = (int)header.triangles;
-    g_levelPreload28 = header;
-    ShimLog("level preload: read %d world-space static triangles", scene.nTri);
+    g_levelPreloadNBakes28 = (int)header.extraBakes + 1;
+    memcpy(g_levelPreloadBakes28, bakes, g_levelPreloadNBakes28 * sizeof(bakes[0]));
+    ShimLog("level preload: read %d world-space static triangles for %d game bakes", scene.nTri, g_levelPreloadNBakes28);
 }
 static float g_lvlKeepOff[2];
 static float  g_lvlP0[2];                /* the world's 5 m grid phase: first fit + mean of the rest */
@@ -4694,8 +4715,8 @@ static void CardRememberOffset28(int si, const float off[2], int how) {
 }
 
 static bool CheckLevelPreload28(Burst28* f) {
-    if (f->authored28 || !g_levelPreload28.bakeKey) return false;
-    const bool matchingBake = f->mSoupTerrainKey28 == g_levelPreload28.bakeKey;
+    if (f->authored28 || !g_levelPreloadNBakes28) return false;
+    const bool matchingBake = f->mSoupTerrainKey28 && HasLevelPreloadBake28(f->mSoupTerrainKey28, f->mSoupAll28);
     bool sameLevel = false;
     for (int i = 0; i < LVL_KEEP && !sameLevel; i++)
         sameLevel = g_levelPreloadVerified28[i] && g_lvl[i].tri;
@@ -5873,7 +5894,7 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
         }
         memcpy(f->mSoupOrigin28, B->origin, sizeof(B->origin));
         f->mSoupBake28 = B->id; f->mSoupAll28 = B->n;
-        if ((DWORD)B->n == g_levelPreload28.bakeTriangles) {
+        if (HasLevelPreloadBake28(0, B->n)) {
             if (!B->terrainKey) {
                 const BYTE* bytes = (const BYTE*)B->tri;
                 unsigned __int64 key = 14695981039346656037ui64;
@@ -8678,7 +8699,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v102 for GRAW (allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v103 for GRAW (can verify multiple bakes against one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
