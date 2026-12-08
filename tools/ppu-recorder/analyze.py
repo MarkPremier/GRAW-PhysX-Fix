@@ -21,20 +21,27 @@ R_SDK, R_SCENE, R_SIMULATE, R_FLUID, R_FLUID_REL, R_EMITTER, R_EMITTER_REL, R_WR
 KINDS = {0: "unknown", 1: "sphere", 2: "box", 3: "capsule", 4: "convex", 5: "plane", 6: "triangle mesh"}
 
 
-def read_records(path):
+def read_records(path, record_types=None):
+    header = struct.Struct("<HHId")
     with open(path, "rb") as f:
-        data = f.read()
-    if data[:8] != b"GRAWREC1":
-        sys.exit("not a GRAW PhysX recording: " + path)
-    ver, = struct.unpack_from("<I", data, 8)
-    off = 32
-    while off + 16 <= len(data):
-        typ, _, size, t = struct.unpack_from("<HHId", data, off)
-        off += 16
-        if off + size > len(data):
-            break                          # cut short (game closed mid-write)
-        yield typ, t, data[off:off + size]
-        off += size
+        file_header = f.read(32)
+        if len(file_header) != 32 or file_header[:8] != b"GRAWREC1":
+            sys.exit(f"not a GRAW PhysX recording: {path}")
+        end = os.fstat(f.fileno()).st_size
+        while f.tell() + header.size <= end:
+            record = f.read(header.size)
+            if len(record) != header.size:
+                break
+            typ, _, size, t = header.unpack(record)
+            if size > end - f.tell():
+                break  # A recording may end partway through a record.
+            if record_types is not None and typ not in record_types:
+                f.seek(size, os.SEEK_CUR)
+                continue
+            payload = f.read(size)
+            if len(payload) != size:
+                break
+            yield typ, t, payload
 
 
 def pct(vals, p):

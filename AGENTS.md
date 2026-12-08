@@ -112,6 +112,26 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## World-space collision export (2026-12-08)
+
+- `tools/ppu-recorder/collision_export.py` combines the R_TRIMESH level mesh,
+  the particle scene's recorded shapes and poses, and the original PPU bake
+  dump for one emitter. `--shim-log` ties the emitter handle, position and
+  fluid scene to the bake sequence. The export keeps the OBJ layers, raw
+  bake and exact recorded mirror shape data separately.
+- Registration uses matching static box corners rather than ground heights.
+  The Guardrail 9 capture `PhysXRecord-20261208-164704.bin`, emitter 7,
+  uses bake 5 and particle scene `3566bde8`. Six static mirrors matched
+  level scene `37474b88` at offset `(148.345646, -373.536633, 0)` m.
+  The largest anchor corner discrepancy was about 0.043 mm. The prior fitted
+  offset was `(148.335, -373.530, 0)` m, about 1.3 cm away. The aligned road
+  still lacks the raised strip in the bake at Y = -367.50 m.
+- The tool reconstructs world geometry from registered inputs. It does not
+  capture the engine's pre-rebase meshes directly or export the shim's
+  cooked prisms. The recorder has no individual actor deletion events.
+  See the recorder README for using a measured offset if anchors are absent
+  or ambiguous.
+
 ## v96: suppress verified false ground strips (2026-12-08)
 
 - Installed locally as `PhysXLoader.real.dll`. Rollback is

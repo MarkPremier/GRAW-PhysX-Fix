@@ -102,3 +102,33 @@ Units are the fluid's own frame: metres, Z up.
 (static / dynamic) and lists the static non-mesh shapes near each emitter. On the
 2026-12-04 map the cars, posts and street furniture are static boxes, capsules,
 spheres and convexes of the chunk scenes (not triangles); v70 copies them.
+
+## World-space collision export
+
+Run with Python 3.10 or newer and NumPy. Keep a session's recorder file, shim
+log and PhysXBake-N files together because the bake numbering restarts each time.
+
+    python collision_export.py PhysXRecord-20261208-164704.bin --shim-log PhysXShim.log --emitter 7 --age 3.1 --out guardrail-9-collision
+
+The emitter number starts at 1. The tool matches the emitter handle and position
+against the shim log to select the bake for that fluid scene. For recordings
+without the shim log, supply the verified `--bake PhysXBake-N.bin` explicitly.
+
+The level scene uses local coordinates. The exporter compares the corners of
+stationary boxes and eight-vertex convexes to the copies GRAW mirrored into the
+particle scene. It accepts an offset when at least three independent shapes
+agree and the vote has a clear winner. `--level-scene HEX` can pin the source.
+If there are too few matching shapes, give that scene and a measured
+`--offset X Y Z`. The exporter records how the offset was determined.
+
+- `collision.obj` contains the aligned level mesh, the particle bake, mirrored
+  boxes, convex hull points and any recorded flecks at the requested age.
+- `mirrors.json` stores the recorded collider types, world poses and shape data.
+- `capture.json` contains the source scenes, timestamps, offset and anchor errors.
+- `bake-source.bin` is an unchanged copy of the original bake dump.
+
+Convex hull points represent the source shape without approximating it with a
+box. Actor poses are the last observed values at the snapshot. The recorder
+does not report individual actor deletion, so a scene reused across shots may
+include earlier actor descriptions. The export describes GRAW's input geometry
+and mirrors. The shim's cooked prisms are a separate representation.
