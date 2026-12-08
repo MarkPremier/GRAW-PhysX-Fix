@@ -148,7 +148,7 @@ line shows the values in use.
 | `StepRate` | 120 | Debris physics steps per second (60–240). Higher gives finer kerb and car collisions and costs more CPU. |
 | `Style` | card | `card` uses the game's baked debris collision and the shapes mirrored into the debris scene. `ball` and `stream` retain the older ray-mapped collision. |
 | `LevelMesh` | 1 | 1 = debris collides with the game's baked triangles, the level triangles and the static shapes. 0 = the v68 ground built from ray tests. |
-| `CardFill` | 1 | Card mode: 1 fills gaps with the level's ground and restores missing walls confirmed by game rays. 0 uses the bake and its mirrors. |
+| `CardFill` | 1 | In card mode, fills missing ground and walls and skips raised bake strips where GRAW confirms continuous ground underneath. 0 uses the bake and its mirrors. |
 | `Stairs` | 1 | Card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy monument). 1 = debris tumbles down steps cut from those ramps (v89; the AGEIA card had the ramp). 0 = the ramp, as the game has it. |
 | `StairRise` | 0.25 | Height of one cut step in metres (0.10-0.50); each ramp's height is split evenly. |
 | `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |

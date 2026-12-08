@@ -539,6 +539,9 @@ typedef struct Burst28 {
     CardWallWork28* mWallWork28;
     int         mRayGround28;                                 /* v89e: triangles built from the game's ground rays */
     float       mSoupOrigin28[3];
+    float*      mFilteredBake28;             /* confirmed strip cuts, reused when the fill arrives */
+    int         mFilteredBakeN28;
+    bool        mCheckedBakeStrips28;
     int         mSoupWallSkip28;
     bool        mOpenWalkway28;
 } Burst28;
@@ -1425,6 +1428,7 @@ static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHit
 
 static void Free28(Burst28* f) {
     CardWallFree28(f);
+    free(f->mFilteredBake28); f->mFilteredBake28 = NULL;
     CardGroundFree28(f->mGroundWork28);
     f->mGroundWork28 = NULL;
     if (f->fluid28 || f->scene28) EnterCriticalSection(&g28SdkLock);
@@ -5018,6 +5022,265 @@ static void CardWallPrepare28(Burst28* f, float* tri, int n) {
     MeshOrder28(f, w->mesh, w->order);
 }
 
+/* A shallow decoration in the bake can become a solid lip when converted to
+ * a prism. Only cut narrow, up-facing pieces where both the bake and current
+ * game collision confirm a continuous lower floor. */
+#define F28_STRIP_CLEARANCE 0.0002f
+#define F28_STRIP_MAX_LIFT  0.22f
+#define F28_STRIP_STEP      0.65f
+#define F28_STRIP_MAX_RAYS  64
+#define F28_STRIP_SPANS     48
+#define F28_STRIP_VERTS     (LM_MAXV + 4)
+
+static float BakeStripLength28(const float* a, const float* b) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1];
+    return dx * dx + dy * dy;
+}
+
+static bool BakeStripCandidate28(const float* a) {
+    const float l2 = fmaxf(BakeStripLength28(a, a + 3),
+                          fmaxf(BakeStripLength28(a, a + 6), BakeStripLength28(a + 3, a + 6)));
+    if (l2 < 1.0f) return false;
+    const float area2 = (a[3] - a[0]) * (a[7] - a[1]) - (a[4] - a[1]) * (a[6] - a[0]);
+    if (area2 <= 1e-5f || area2 * area2 > 0.35f * 0.35f * l2 || area2 > 0.22f * l2) return false;
+    float n[3];
+    LmNormal(a, n);
+    return n[2] >= 0.98f;
+}
+
+static int BakeStripClip28(const float in[][3], int n, float out[][3], int axis, float bound, bool keepAbove) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        const float* a = in[i];
+        const float* b = in[(i + 1) % n];
+        const bool insideA = keepAbove ? a[axis] >= bound : a[axis] <= bound;
+        const bool insideB = keepAbove ? b[axis] >= bound : b[axis] <= bound;
+        if (insideA) memcpy(out[count++], a, 12);
+        if (insideA == insideB || a[axis] == bound || b[axis] == bound) continue;
+        const float t = (bound - a[axis]) / (b[axis] - a[axis]);
+        for (int k = 0; k < 3; k++) out[count][k] = a[k] + (b[k] - a[k]) * t;
+        out[count++][axis] = bound;
+    }
+    return count;
+}
+
+static int BakeStripSpan28(const float tri[][3], int n, float span[][3], int axis, float lo, float hi) {
+    float clipped[F28_STRIP_VERTS][3];
+    const int kept = BakeStripClip28(tri, n, clipped, axis, lo, true);
+    return BakeStripClip28(clipped, kept, span, axis, hi, false);
+}
+
+static bool BakeStripSupport28(const LmGrid& grid, const float* soup, const float p[3], float z, const float normal[3]) {
+    const float tol = p[2] - z < 0.012f ? 0.0025f : 0.012f;
+    const float a[3] = {p[0], p[1], fminf(p[2] - F28_STRIP_CLEARANCE, z + tol)};
+    const float b[3] = {p[0], p[1], z - tol};
+    if (a[2] <= b[2]) return false;
+    float t;
+    const int face = LmRaySeg(&grid, soup, a, b, 0.0f, &t);
+    if (face < 0) return false;
+    float n[3]; LmNormal(soup + face * 9, n);
+    return n[0] * normal[0] + n[1] * normal[1] + n[2] * normal[2] > 0.97f;
+}
+
+static bool BakeStripFloor28(const LmGrid& grid, const float* soup, const float p[3], float hit[3], float n[3], int* rays) {
+    /* Check from above the overlay, so a genuine kerb top or object makes us
+     * keep its contact even if there is also a road triangle under it. */
+    (*rays)++;
+    if (!GrawRaySeg(p[0], p[1], p[2] + 0.06f, p[0], p[1], p[2] - F28_STRIP_MAX_LIFT,
+                    hit, n) || n[2] < 0.9f ||
+        hit[2] - p[2] > 0.002f) return false;
+    return BakeStripSupport28(grid, soup, p, hit[2], n);
+}
+
+static bool BakeStripConfirmed28(const LmGrid& grid, const float* soup, const float span[][3], int n,
+                                 int axis, float acrossX, float acrossY, int* rays) {
+    float center[3] = {};
+    int first = 0, last = 0;
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < 3; k++) center[k] += span[i][k] / n;
+        if (span[i][axis] < span[first][axis]) first = i;
+        if (span[i][axis] > span[last][axis]) last = i;
+    }
+    /* Reject unsupported sheets cheaply before consulting the game. */
+    const float a[3] = {center[0], center[1], center[2] - F28_STRIP_CLEARANCE};
+    const float b[3] = {center[0], center[1], center[2] - F28_STRIP_MAX_LIFT};
+    float t;
+    if (LmRaySeg(&grid, soup, a, b, 0.0f, &t) < 0) return false;
+
+    float reference[3], normal[3], q[3], hit[3], other[3];
+    if (!BakeStripFloor28(grid, soup, center, reference, normal, rays)) return false;
+    const int ends[2] = {first, last};
+    for (int end : ends) {
+        for (int k = 0; k < 3; k++) q[k] = center[k] * 0.4f + span[end][k] * 0.6f;
+        if (!BakeStripFloor28(grid, soup, q, hit, other, rays)) return false;
+    }
+    /* The lower floor must extend smoothly beyond both sides of the strip. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        q[0] = center[0] + sign * acrossX;
+        q[1] = center[1] + sign * acrossY;
+        q[2] = center[2];
+        if (!BakeStripFloor28(grid, soup, q, hit, other, rays)) return false;
+        const float dz = (normal[0] * acrossX + normal[1] * acrossY) * sign / normal[2];
+        const float tol = center[2] - reference[2] < 0.012f ? 0.0035f : 0.012f;
+        if (fabsf(hit[2] + dz - reference[2]) > tol ||
+            normal[0] * other[0] + normal[1] * other[1] + normal[2] * other[2] < 0.97f) return false;
+    }
+    return true;
+}
+
+static bool CheckBakeStripSpan28(const LmGrid& grid, const float* soup, const float poly[][3], int n,
+                                int axis, float lo, float hi, float acrossX, float acrossY, int* rays) {
+    float span[F28_STRIP_VERTS][3];
+    const int count = BakeStripSpan28(poly, n, span, axis, lo, hi);
+    return count >= 3 && BakeStripConfirmed28(grid, soup, span, count, axis, acrossX, acrossY, rays);
+}
+
+static bool BakeStripAppend28(float* out, int* next, const float poly[][3], int n, int axis, float lo, float hi) {
+    if (hi - lo < 0.0001f) return true;
+    float span[F28_STRIP_VERTS][3];
+    const int kept = BakeStripSpan28(poly, n, span, axis, lo, hi);
+    for (int i = 1; i + 1 < kept; i++) {
+        if (*next >= F28_MESH_MAX_TRIS) return false;
+        float* tri = out + (*next)++ * 9;
+        memcpy(tri, span[0], 12);
+        memcpy(tri + 3, span[i], 12);
+        memcpy(tri + 6, span[i + 1], 12);
+    }
+    return true;
+}
+
+static int FilterBakeStrips28(Burst28* f, float* soup, int n) {
+    if (f->mCheckedBakeStrips28) {
+        if (!f->mFilteredBake28) return n;
+        memcpy(soup, f->mFilteredBake28, f->mFilteredBakeN28 * 36);
+        return f->mFilteredBakeN28;
+    }
+    if (!n) return n;
+    f->mCheckedBakeStrips28 = true;
+
+    int nCandidate = 0;
+    for (int i = 0; i < n; i++) nCandidate += BakeStripCandidate28(soup + i * 9);
+    if (!nCandidate) return n;
+    float* candidate = (float*)malloc(nCandidate * 36);
+    float* out = (float*)malloc(F28_MESH_MAX_TRIS * 36);
+    if (!candidate || !out) {
+        free(candidate); free(out);
+        return n;
+    }
+    int next = 0, nc = 0;
+    for (int i = 0; i < n; i++) {
+        const float* tri = soup + i * 9;
+        if (BakeStripCandidate28(tri)) memcpy(candidate + nc++ * 9, tri, 36);
+        else memcpy(out + next++ * 9, tri, 36);
+    }
+    LmMerged strips = {};
+    LmGrid grid = {};
+    const float ox = f->o28x, oy = f->o28y, R = F28_MESH_R + 3.0f;
+    const bool merged = LmMerge(candidate, nc, &strips);
+    free(candidate);
+    MeshKey28* order = merged ? (MeshKey28*)malloc(strips.nPoly * sizeof(MeshKey28)) : NULL;
+    bool fit = order && LmGridBuild(&grid, soup, n, ox - R, oy - R, ox + R, oy + R, 1.0f);
+    int rays = 0, removed = 0;
+    if (fit) {
+        MeshOrder28(f, strips, order);
+        /* A long strip can put far more of the spray on one line. Start with
+         * these faces, while still giving preference to nearby collision. */
+        for (int i = 0; i < strips.nPoly; i++) {
+            const LmPoly& poly = strips.poly[order[i].i];
+            const float* root = strips.vert + poly.v[0] * 3;
+            float reach = 1.0f;
+            for (int v = 1; v < poly.nv; v++)
+                reach = fmaxf(reach, BakeStripLength28(root, strips.vert + poly.v[v] * 3));
+            order[i].d = (1.0f + order[i].d) / sqrtf(reach);
+        }
+        qsort(order, strips.nPoly, sizeof(MeshKey28), MeshKeyCmp);
+        LARGE_INTEGER start, now, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&start);
+        now = start;
+        const LONGLONG deadline = start.QuadPart + freq.QuadPart * 4 / 1000;
+        const unsigned __int64 savedMask = g_slotMask;
+        g_slotMask = F28_GROUND_SLOT | F28_LOS_SLOT;
+        for (int i = 0; fit && i < strips.nPoly; i++) {
+            const LmPoly& poly = strips.poly[order[i].i];
+            float pts[LM_MAXV][3];
+            for (int v = 0; v < poly.nv; v++) memcpy(pts[v], strips.vert + poly.v[v] * 3, 12);
+            float d2 = 0.0f, dx = 0.0f, dy = 0.0f;
+            for (int a = 0; a < poly.nv; a++) for (int b = a + 1; b < poly.nv; b++) {
+                const float l2 = BakeStripLength28(pts[a], pts[b]);
+                if (l2 > d2) { d2 = l2; dx = pts[b][0] - pts[a][0]; dy = pts[b][1] - pts[a][1]; }
+            }
+            const int axis = fabsf(dx) >= fabsf(dy) ? 0 : 1;
+            const float nx = d2 > 0.0f ? -dy / sqrtf(d2) : 0.0f;
+            const float ny = d2 > 0.0f ? dx / sqrtf(d2) : 0.0f;
+            float lo = pts[0][axis], hi = lo, crossLo = 0.0f, crossHi = 0.0f;
+            for (int v = 1; v < poly.nv; v++) {
+                lo = fminf(lo, pts[v][axis]); hi = fmaxf(hi, pts[v][axis]);
+                const float cross = (pts[v][0] - pts[0][0]) * nx + (pts[v][1] - pts[0][1]) * ny;
+                crossLo = fminf(crossLo, cross); crossHi = fmaxf(crossHi, cross);
+            }
+            const float width = crossHi - crossLo;
+            float keptFrom = lo;
+            if (width <= 0.45f) {
+                const float along = axis ? oy : ox;
+                const float nearLo = fmaxf(lo, along - F28_MESH_R), nearHi = fminf(hi, along + F28_MESH_R);
+                const int count = max(0, min(F28_STRIP_SPANS, (int)ceilf((nearHi - nearLo) / F28_STRIP_STEP)));
+                bool cut[F28_STRIP_SPANS] = {};
+                const float step = count > 0 ? (nearHi - nearLo) / count : 0.0f;
+                int right = step > 0.0f ? min(count, max(0, (int)((along - nearLo) / step))) : 0;
+                int left = right - 1;
+                const float across = width + 0.06f;
+                while ((left >= 0 || right < count) && rays <= F28_STRIP_MAX_RAYS - 5 && now.QuadPart < deadline) {
+                    const int j = right >= count || (left >= 0 && along - (nearLo + (left + 0.5f) * step) <
+                                                                 (nearLo + (right + 0.5f) * step) - along)
+                        ? left-- : right++;
+                    const float a = nearLo + j * step, b = nearLo + (j + 1) * step;
+                    cut[j] = CheckBakeStripSpan28(grid, soup, pts, poly.nv, axis, a, b, nx * across, ny * across, &rays);
+                    QueryPerformanceCounter(&now);
+                }
+                for (int j = 0; fit && j < count; j++) if (cut[j]) {
+                    float a = nearLo + j * step, b = nearLo + (j + 1) * step;
+                    /* A real pavement edge can divide a span. Narrow the cut
+                     * at a transition only if the adjoining half also checks out. */
+                    if (j > 0 && !cut[j - 1] && rays <= F28_STRIP_MAX_RAYS - 5 && now.QuadPart < deadline) {
+                        const float half = a - step * 0.5f;
+                        if (CheckBakeStripSpan28(grid, soup, pts, poly.nv, axis, half, a, nx * across, ny * across, &rays))
+                            a = half;
+                        QueryPerformanceCounter(&now);
+                    }
+                    if (j + 1 < count && !cut[j + 1] && rays <= F28_STRIP_MAX_RAYS - 5 && now.QuadPart < deadline) {
+                        const float half = b + step * 0.5f;
+                        if (CheckBakeStripSpan28(grid, soup, pts, poly.nv, axis, b, half, nx * across, ny * across, &rays))
+                            b = half;
+                        QueryPerformanceCounter(&now);
+                    }
+                    fit = BakeStripAppend28(out, &next, pts, poly.nv, axis, keptFrom, a);
+                    keptFrom = b;
+                    removed++;
+                }
+            }
+            if (fit) fit = BakeStripAppend28(out, &next, pts, poly.nv, axis, keptFrom, hi);
+        }
+        g_slotMask = savedMask;
+    }
+    free(order);
+    LmGridFree(&grid);
+    LmMergedFree(&strips);
+    if (!fit || !removed || !next) {
+        free(out);
+        return n;
+    }
+
+    memcpy(soup, out, next * 36);
+    /* Retain the exact clipped bake across later mesh rebuilds. */
+    float* trimmed = (float*)realloc(out, next * 36);
+    f->mFilteredBake28 = trimmed ? trimmed : out;
+    f->mFilteredBakeN28 = next;
+    ShimLog("  fluid[%d] burst %d: skipped %d raised bake strip spans confirmed by the game floor (%d rays)",
+            f->fidx, f->bidx, removed, rays);
+    return next;
+}
+
 static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     if (!g_cfgMesh || !g28Cook) return 0;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
@@ -5073,6 +5336,7 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
         break;
     }
     ReleaseSRWLockExclusive(&g_bakeLock28);
+    if (n && g_cfgStyle == 2 && g_cfgCardFill && !f->authored28) n = FilterBakeStrips28(f, sel, n);
     int walkwayFaces = 0;
     f->mOpenWalkway28 = HasWalkwayFaces28(sel, n);
     if (f->mOpenWalkway28) n = RemoveWalkwayCollision28(sel, n, F28_MESH_MAX_TRIS, &walkwayFaces);
@@ -7614,7 +7878,8 @@ static const char* k_iniTemplate =
     ";     boxes and capsules (v70), like the card; 0 = the v68 ground built from engine rays\n"
     "LevelMesh=1\n"
     "; card mode: 1 fills holes in the bake with GRAW's level ground and restores\n"
-    "; missing walls confirmed by the game's own rays. 0 uses the bake and its mirrors.\n"
+    "; missing walls confirmed by the game's own rays. It also skips false raised\n"
+    "; strips where GRAW confirms a continuous lower floor. 0 uses the bake and its mirrors.\n"
     "CardFill=1\n"
     "; Extra collision is prepared across ticks while the burst runs.\n"
     "; Tiny ground seams are stitched where both sides match the game's ground.\n"
@@ -7711,7 +7976,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v95 for GRAW (restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v96 for GRAW (skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

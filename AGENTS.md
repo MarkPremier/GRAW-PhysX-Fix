@@ -112,6 +112,31 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v96: suppress verified false ground strips (2026-12-08)
+
+- Installed locally as `PhysXLoader.real.dll`. Rollback is
+  `PhysXLoader.real.dll.v95`. The game INI still has `SharedParticleCap=0`.
+- The Guardrail 9 recording `Recording 2026-12-08 164909.mp4` and capture
+  `PhysXRecord-20261208-164704.bin` show flecks stopping along Y = -367.50 m.
+  An upper strip in the bake sits above the asphalt. Treating its triangles
+  as solid prisms makes the edge a barrier. The same strip was in the v94
+  capture. The v95 wall fallback made no difference in the collision replay.
+- `FilterBakeStrips28` checks narrow, upward-facing strips in any card-mode
+  bake with `CardFill=1`. It removes individual sections only where the bake
+  already contains a supporting floor and GRAW's downward rays agree that
+  the floor continues beneath and on both sides. The rays start above the
+  strip so they can see an actual kerb top. Sections lacking that evidence
+  keep their original collision. The cuts are cached per burst so the later
+  ground rebuild uses the same geometry. The query pass is limited to 64
+  rays and checks a 4 ms deadline between sections.
+- The x86 PhysX replay at `%TEMP%\graw-v97-review\replay-street.cpp` used
+  captured geometry and 73 us simulated game rays. Peak flecks in the 5 cm
+  band fell from 284 to 45 and from 265 to 17. Axis-aligned and rotated
+  synthetic tests removed false strips while retaining real 10 cm kerbs.
+  The missing pillar, open doorway and colonnade tests also passed. Live
+  gameplay testing remains pending. The original AGEIA video does not
+  show this street, so card behavior at this seam is unverified.
+
 ## v95: recover walls omitted from the bake (2026-12-08)
 
 - With `Style=card` and `CardFill=1`, the shim looks for missing wall faces
