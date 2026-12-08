@@ -112,6 +112,24 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v111: raise the hand grenade fleck arc (2026-12-08)
+
+- In `Recording 2026-12-08 234744.mp4`, the second blast shows the fine
+  flecks clearly above the awning around 19.3 s. The matching captured
+  emitters are 11 and 12 in `PhysXRecord-20261208-234337.bin`. They peak
+  at 6.16 m and 6.91 m above their respective emitters in v110.
+- Raise the hand grenade's card-mode upward acceleration from 5.2 to
+  5.8 m/s². Use 0.37 for the horizontal launch and spawn multiplier so
+  the extra flight time preserves the compact ground spread.
+- In `%TEMP%\graw-v111-review\release-fixtures`, the two captured bakes
+  and emitter angles with fixture ground rays peak at 7.44 and 7.57 m,
+  each about 0.64 m higher than the same replay in v110. At 4.5 s all
+  flecks have landed and the 95% radius is 5.91–5.96 m. The 3 m solid
+  ceiling, launcher trajectory, particle lifetimes, empty-bake and
+  settling checks passed.
+- Installed locally with `.v110` as the rollback. In-game verification
+  of the new arc is pending.
+
 ## v110: reproduce the longer airborne hand grenade flecks (2026-12-08)
 
 - Align `Recording 2026-12-08 232211.mp4` at about 6.87 s with the first
