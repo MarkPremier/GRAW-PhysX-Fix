@@ -112,6 +112,30 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v107: upgrade fallback ground when the level finishes loading (2026-12-08)
+
+- Blast 7 in `PhysXRecord-20261208-223204.bin` had 329 of 349 sampled
+  cells without bake collision. Its ground fit used scene 5. Scene 7 read
+  the fuller level collision about 0.29 seconds into the burst, after the
+  fallback had finished. The old scene failed the broader live ground
+  check against the newer geometry. Scene 7 passed with 26 independent
+  mirrors and all 17 ground samples agreeing.
+- During a young burst with holes or draw-height recovery, a new level
+  harvest can trigger another native-ground check. The shim requires
+  mirror alignment and near and far ground agreement before changing
+  collision. The old prism actors are retired after the replacement
+  is cooked, and GRAW's mirrored shapes stay. The existing fallback
+  stays in use when the check fails.
+- The x86 replay in `%TEMP%\graw-v107-review` counted 86,160 draws
+  lifted more than 4 cm with the fallback and 10,994 after switching to
+  the later native floor. When the newer collision was available before
+  the fallback build, the replay counted zero late lifts. A floor raised
+  by 60 cm was rejected. The kerb, pillar, doorway, colonnade, empty-bake
+  and settling fixtures passed.
+- Installed locally as `PhysXLoader.real.dll`, with `.v106` as the rollback.
+  The game log reports `native ground replaced fallback from newly loaded
+  level collision` when the retry succeeds. A fresh in-game run is pending.
+
 ## v106: use ground contact to settle flecks (2026-12-08)
 
 - Emitter 7 in `PhysXRecord-20261208-220410.bin` was already at
