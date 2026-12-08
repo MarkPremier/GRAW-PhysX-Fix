@@ -113,6 +113,33 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v106: use ground contact to settle flecks (2026-12-08)
+
+- Emitter 7 in `PhysXRecord-20261208-220410.bin` was already at
+  (28.827, 3.548, -18.604) when GRAW called createEmitter. The bake had
+  zero triangles and the owner scene had zero mirrored actors. The
+  recording showed no geometry in that fluid scene through the next
+  four seconds. The aligned level samples and saved export also had no
+  ground under that position. The record does not identify the gameplay
+  event that requested this emitter.
+- A card debris burst with an explicitly empty bake, no mirrored shapes
+  and no floor hits runs without a safety plane. GRAW's emission still
+  runs and the regular ground search can attach collision later. An
+  updated scene harvest can trigger one more search in the first 1.5
+  simulated seconds. Scenes without a plane stay out of the normal scene
+  pool, and a new game scene clears any bake saved under a reused address.
+- Slow flecks need an upward static contact reported by PhysX before
+  settling. The displayed position must also be within 2.5 cm of the
+  simulated height, including while falling from a corrected draw height.
+- The x86 fixtures in `%TEMP%\graw-v106-review` verified free fall for the
+  recorded no-ground case, recovery when a floor appeared on a later
+  harvest, and preservation of the safety plane when a ring ray hit ground.
+  Static floor contact, wall contact, airborne and lifted draw cases, and
+  pushes that dislodge a settled fleck passed. The v105 street, kerb and
+  wall replays also passed.
+- Installed locally as `PhysXLoader.real.dll`, with `.v105` as the rollback.
+  An in-game v106 run is pending.
+
 ## v105: build native debris ground from the live level (2026-12-08)
 
 - A live level scene aligned by GRAW's mirrored shapes can supply native
@@ -131,8 +158,9 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   of the game surface from either side. The 10 cm kerb, wall, no-bake,
   deferred replacement, stale doorway and colonnade fixtures passed.
 - Installed locally as `PhysXLoader.real.dll`, with `.v104` as the rollback.
-  In-game verification is pending. The new path logs `live level ground
-  verified` followed by `native triangle mesh`.
+  In the v105 playtest, three blasts used live level ground and three used
+  the saved export. All six used native triangle collision. The seventh
+  blast is the empty-bake case investigated in v106.
 
 ## v104: recognise the level on a cold start with an unlisted bake (2026-12-08)
 
