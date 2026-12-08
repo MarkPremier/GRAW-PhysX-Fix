@@ -112,6 +112,31 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v108: use GRAW's fleck lifetime for the fade (2026-12-08)
+
+- In the owner's plaza reference `Recording 2026-12-08 230628.mp4`, the
+  blast starts at 2.00 s. Fine flecks are visible spreading over the tiles
+  at 3.4 s and between the larger chunks at 5.5–6.4 s.
+- In the installed `Bundles/patch.bundle`, the `GrenadeExplo_physx` and
+  `GrenadeLauncherExplo_physx` visualizers both use 9 cm camera-facing
+  `one_FirePaper` sprites, a gray level of 68 at birth and 26 by about
+  0.71 s. Both emit 1,800 flecks at 4,000/s, with a 5 s lifetime.
+  The hand grenade begins fading in at about 0.63 s after each fleck's
+  birth and reaches its peak at 2.41 s. The launcher starts at peak
+  opacity. Both fade from about 4.39 s to 4.86 s per fleck.
+- Card-mode bursts now pass the emitter's exact lifetime to PhysX for both
+  initial and streamed particles. The renderer gets the simulation's
+  remaining life in GRAW's expected units. This also keeps fade and
+  settling age in step with particle motion when the renderer repeats a
+  frame. The effect's own sprite, color and opacity are used.
+- The x86 fixture in `%TEMP%\graw-v108-review` checked both emitter types.
+  Each produced 1,800 flecks. The first particles were present through
+  4.992 s and the last through 5.425 s in the 120 Hz run. Extra draws
+  between SDK steps kept the same age. The v107 fallback replay and
+  v106 empty-bake and settling fixtures passed.
+- Installed locally as `PhysXLoader.real.dll`, with `.v107` as the rollback.
+  A same-view comparison in GRAW is pending.
+
 ## v107: upgrade fallback ground when the level finishes loading (2026-12-08)
 
 - Blast 7 in `PhysXRecord-20261208-223204.bin` had 329 of 349 sampled
