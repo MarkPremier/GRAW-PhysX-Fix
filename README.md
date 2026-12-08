@@ -143,7 +143,7 @@ line shows the values in use.
 | `SettleSpeed` | 0.3 | A fleck on the ground slower than this (m/s) stops where it is. 0 = off. |
 | `CreepSpeed` | 1.0 | A slow fleck that a shallow slope keeps moving stops too, so debris doesn't drain into the road's dips. 0 = off. |
 | `SlideStickiness` | 0.1 | Stickiness on moving pieces mirrored into the debris scene (0–1). |
-| `ChunkCollision` | 1 | 1 = debris collides with the game's own flying chunks (v51). 0 = off. |
+| `ChunkCollision` | 1 | 1 = debris collides with moving objects. Card debris uses the objects GRAW mirrored into its fluid scene. 0 = off. |
 | `ChunkBounce` | 0.1 | How much debris bounces off flying chunks (0–1). |
 | `StepRate` | 120 | Debris physics steps per second (60–240). Higher gives finer kerb and car collisions and costs more CPU. |
 | `Style` | card | `card` uses the game's baked debris collision and the shapes mirrored into the debris scene. `ball` and `stream` retain the older ray-mapped collision. |

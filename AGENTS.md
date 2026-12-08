@@ -112,13 +112,35 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
-## Possible follow-ups
+## v94: move with GRAW's selected debris colliders (2026-12-08)
 
-- **Moving collider selection.** Card-effects scripts query within 6 m and use
-  a slot mask and minimum area. `ChunkSync28` chooses nearby moving bodies
-  within 12 m horizontally. Compare candidate shapes to the game's recorded
-  mirrors first, particularly cars and moving pieces that enter the area
-  after the blast.
+- Installed locally as `PhysXLoader.real.dll` with `PhysXLoader.real.dll.v93`
+  for rollback. The game INI still has `SharedParticleCap=1`.
+- In card mode, the grenade and launcher debris now copy dynamic actors
+  directly from the game's own fluid scene after a completed fetch. This
+  uses GRAW's original mirror query and its slot and size filters. The
+  world-space poses need no chunk-scene offset. The solver follows a mirror
+  while GRAW keeps it in that scene and releases its copy on removal.
+  Legacy modes and other authored effects use their existing moving colliders.
+- The Guardrail 9 recording `PhysXRecord-20261207-235524.bin` has 19 dynamic
+  convex mirrors near the 67.20 s shot. The 81.73 s shot has two at 6.63 m
+  and 6.87 m from the blast to the actor origins. A radius applied to the
+  copied actor origins would discard both. The x86 `card-chunks.cpp` harness
+  in `%TEMP%\graw-v94-review` recooked both recorded convexes and tested
+  movement past the old 12 m radius, exclusion of unrelated nearby bodies,
+  caller-scene isolation, an incomplete fetch, and removal. Gameplay testing
+  is pending.
+- Repeat blasts on original hardware are visible at 3.167 s and 7.467 s
+  in `C:\Users\spark\OneDrive\Videos\Screen Recordings\Screen Recording 2026-12-03 234613.mp4`.
+  The second impact starts smoking around 7.400 s and destroys the truck.
+  Registering the road on the near kerb shows flecks from the first blast
+  still on the road at 7.9 s, after the second blast. The footage shows that
+  the first debris cloud wasn't cleared wholesale. Flash, smoke and the truck's
+  own debris hide the emission point, and the clip doesn't show whether the
+  two shots shared a full fluid or how many new flecks it admitted. See
+  `%TEMP%\graw-v94-review\repeat-blast-track.py` for the registration.
+
+## Possible follow-ups
 - **Debris lifetime at the end of a blast.** The recorded game emitter asks
   for 5 s per fleck. The shim varies lifetime from 4.75 to 5 s. Compare the
   disappearance timing against the original card footage and use the result
