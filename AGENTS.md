@@ -112,6 +112,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v112: tune launcher landings and slide (2026-12-09)
+
+- `[Debris] LauncherContact=1` applies only to the stock launcher emitter
+  in card mode. It uses GRAW's 0.60 damping, with 0.10 static restitution
+  and 0.0025 ground stickiness fitted in PhysX 2.8.3. `LauncherContact=0`
+  (also the fallback for older INIs without the key) uses the general
+  `Damping`, `Bounce` and `GroundStickiness` values.
+- The recorded AGEIA launcher blast settles about 12–13 m out near the
+  kerb. In the x86 flat-floor fixture, a 0.7 m high horizontal shot went
+  from a 13.63 m radius containing 90% of its flecks at 4.5 s to 12.24 m.
+  Simulated median speeds in the outer grounded strip at 2–2.5 and
+  2.5–3 s were 1.90 and 1.30 m/s. The tracked card speeds for those
+  intervals were about 1.9 and 1.3 m/s. In this fixture, the raw game
+  values (0.60 damping, 0.30 bounce, 0.02 adhesion) gave a 9.16 m radius
+  and roughly 29 cm at the 99th percentile of rebound height. v112's rebound
+  was 3.9 cm by the same measure.
+- `%TEMP%\graw-v112-review\release-check` verified the opt-out and the
+  launcher colliding with a wall and a 10 cm kerb. The hand grenade flight,
+  lifetime, empty-bake and settling checks produced the v111 results.
+- Installed locally with `.v111` DLL and INI backups. The local
+  `DustFallSize=1.5` is the owner's visibility setting. The launcher still
+  needs an in-game comparison.
+
 ## Ground contact for authored explosion fragments (2026-12-09)
 
 - GRAW's `ExploCIVILCAR` throws its own `dirt_flakes` and `Greg_FragsWood`
