@@ -112,6 +112,33 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v110: reproduce the longer airborne hand grenade flecks (2026-12-08)
+
+- Align `Recording 2026-12-08 232211.mp4` at about 6.87 s with the first
+  throw in `Recording 2026-12-08 233256.mp4` at about 3.40 s. The original
+  has fine dark specks visible above the awning about 1.5–2.8 s after the
+  flash. Both clips show ordinary smoke under the awning and large chunks
+  rising around it. The second throw in the recreation also ignites the car.
+- In the recreation's `PhysXRecord-20261208-232952.bin`, emitter 7 is the
+  first filmed throw. At 2.0 s the highest of its 1,800 v109 flecks was
+  1.07 m above the emitter. All had landed by 2.5 s.
+- GRAW's `GrenadeExplo_physx` supplies an upward `external_force` to the
+  fluid, in addition to the separate stock smoke and dust emitters. The
+  launcher supplies the same raw force, so it does not explain a weapon-
+  specific difference by itself. Card-mode hand grenade flecks now get
+  5.2 m/s² of upward acceleration in PhysX 2.8.3. This is a visual fit, since
+  the hardware interpretation of the raw value is unknown. The horizontal
+  launch and jitter multiplier is 0.38 to compensate for the longer flight.
+- The x86 replay in `%TEMP%\graw-v110-review` used the first throw's emitter
+  angle and captured bake 7 with fixture ground rays. At 2.8 s, 35 flecks
+  were still above 4 m, with the highest at 5.23 m. At 4.5 s the radius
+  containing 95% was 5.89 m, versus 5.90 m for v109 in the same replay.
+  A separate 3 m solid ceiling stopped all flecks from passing through.
+  Both grenades kept the same count and lifetime, and the launcher radius,
+  empty-bake and ground-contact checks passed.
+- Installed locally as `PhysXLoader.real.dll`, with `.v109` as the rollback.
+  Same-view gameplay verification is pending.
+
 ## v109: shorten the hand grenade's fleck spread (2026-12-08)
 
 - GRAW's `GrenadeExplo_physx` gives its fluid emitter a launch velocity of
