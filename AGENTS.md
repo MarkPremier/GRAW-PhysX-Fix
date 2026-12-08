@@ -8,10 +8,11 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 
 - **Commits:** author `Mark P <95424852+MarkPremier@users.noreply.github.com>`. Never put
   the owner's real e-mail address in commits, files or requests.
-- **Pushing:** don't push, tag or make GitHub releases unless the owner asks. They test
-  every build in the game first. The repo is private (`MarkPremier/GRAW-PhysX-Fix`).
-  The latest release is v89q (2026-12-05, owner-tested; zip built into dist/ from
-  PhysXLoader.dll, PhysXShim.ini and release/*). Later work is local until asked.
+- **Pushing:** don't push, tag or make GitHub releases unless the owner asks.
+  The repo is `MarkPremier/GRAW-PhysX-Fix`. The latest stable release is
+  v89q (2026-12-05, owner-tested). v104 is marked as a prerelease for the
+  cold-start fix while a fresh in-game run is pending. The zip is built from
+  PhysXLoader.dll, PhysXShim.ini and release/*.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
   - Throw speed `SpeedCap` 8.64 m/s, measured from the owner's PPU video. Owner: "looks a

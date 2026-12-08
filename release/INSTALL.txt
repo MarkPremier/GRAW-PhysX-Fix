@@ -1,4 +1,4 @@
-Ghost Recon Advanced Warfighter -- PhysX fix v89q (no AGEIA PhysX card needed)
+Ghost Recon Advanced Warfighter -- PhysX fix v104 (no AGEIA PhysX card needed)
 ==============================================================================
 
 Runs GRAW's PhysX effects on a modern PC without the old AGEIA PhysX card.
@@ -30,6 +30,15 @@ The game folder is usually
    maps. It keeps a backup as graw.exe.bak.
 
 Windows may ask for administrator permission to copy into Program Files.
+
+For an upgrade, replace the old shim DLL and keep PhysXLoader.dll.original.
+Compare the new INI with yours if you have customised your settings. If you
+use the developer recorder, update PhysXLoader.real.dll instead.
+
+An optional local PhysXLevelCollision.bin can provide native triangle ground
+from the first blast. See the recorder guide in the source repository for
+instructions to create one from your own game session. The zip contains only
+the shim, its configuration and install files.
 
 UNINSTALL
 ---------
