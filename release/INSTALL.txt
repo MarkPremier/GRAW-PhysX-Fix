@@ -1,4 +1,4 @@
-Ghost Recon Advanced Warfighter -- PhysX fix v106 (no AGEIA PhysX card needed)
+Ghost Recon Advanced Warfighter -- PhysX fix v122 (no AGEIA PhysX card needed)
 ==============================================================================
 
 Runs GRAW's PhysX effects on a modern PC without the old AGEIA PhysX card.
@@ -59,6 +59,10 @@ time the game starts. Useful ones:
 * ChunkCollision=0 turns off debris bouncing off the game's chunks.
 * GroundStickiness, Bounce, Damping: how the debris slides and settles.
   The defaults match the AGEIA card.
+* Gpu=1 (experimental, default 0): run grenade debris on an NVIDIA GPU that
+  still supports 32-bit CUDA. NVIDIA's GPU PhysX can fail now and then; the
+  fix then switches the GPU off for that session, but leave it at 0 if the
+  game is unstable.
 * Style: card (default, like the AGEIA card), ball (the older dense burst)
   or stream.
 If the file is missing, the fix writes one with the defaults.
@@ -67,7 +71,7 @@ PROBLEMS?
 ---------
 The fix logs what it does in PhysXShim.log in the game folder. Lines to
 look for:
-* "PhysX 2.8.3 loaded ... real CPU fluids ON" (after the first
+* "PhysX 2.8.3 loaded at ..." (at game start, or after the first
   explosion) means the debris engine loaded. Without PhysX 2.8.3 the fix
   falls back to simpler built-in debris.
 * "chunk collision ACTIVE" appears with the first explosion in each area
