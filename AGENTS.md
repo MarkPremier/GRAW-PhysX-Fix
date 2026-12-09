@@ -157,6 +157,24 @@ The gain is headroom (more flecks, overlapping blasts, finer steps), not a diffe
 4. **Fallback.** CPU stays the default and the fallback. AMD has no CUDA. RTX 50 cards
    reportedly dropped 32-bit CUDA, which is not verified here.
 
+**From the 2.8 user guide (added 2026-12-09):** hardware fluids live in a fluid
+compartment. The SDK mirrors static shapes into it and "cooks mesh data on the fly"
+as particles reach their bounding boxes. Its caveats for a GPU switch:
+
+- Static triangle meshes, heightfields and convexes created or removed during the
+  simulation are "not mirrored correctly". Particles may miss new ones and keep hitting
+  removed ones. The shim adds and retires ground meshes in the middle of a burst
+  (v116), so test this first. Search results attribute a fix to the 2.8.4.2 release
+  notes ("fluids now collide properly when static shapes are removed or added"); that
+  line was not checked against the notes themselves. The installed 2.8.3 core would lack
+  that fix, and 2.8.4.12 is installed too.
+- A fluid packet can touch at most 8,192 mesh triangles. Beyond that, particles pass
+  through. Dense bake soups may need a smaller `packetSizeMultiplier` (the shim uses 16).
+- Busy meshes can stall while they are cooked. `NxScene::cookFluidMeshHotspot`
+  pre-cooks an area.
+- All fluids sharing a mesh must use the same motion limit, kernel radius, packet size
+  and rest spacing.
+
 **Untested, to check before a release:**
 
 - Moving (kinematic) chunks, and the `ChunkCollision` contact values.
@@ -1101,6 +1119,39 @@ fileshack links and an AnandTech forum owner's AVI are all 404 and not in the Wa
   the selector's 30 m check passes (v89g: it does). They are not the shim's fluid. The stills
   are a visual check for the owner, not tuning data. `Damping` 0.3 / `Bounce` 0 /
   `GroundStickiness` can only be checked against the owner's PPU video.
+
+**More PPU references (2026-12-09).** None covers how the 2.3.3 card ran GRAW's fluid
+in detail. The internals were never published beyond the patent.
+
+- PhysX 2.8 user guide as a PDF (readable with a simple text dump):
+  `www2.denizyuret.com/bib/nvidia/PhysX28/PhysXDocumentation.pdf`. It covers fluid
+  compartments, packets, collision, hardware limits and mesh paging. See the GPU handoff
+  note for the parts that matter here. It also says hardware fluids were the default and
+  software fluids were the slower fallback.
+- AGEIA patent application US 2005/0075849 (granted as US 7,895,411; also US 7,739,479).
+  The chip has a RISC control engine (PCE), a data movement engine (DME) and a
+  vector/VLIW floating-point engine (4 VPEs of 4 VPUs). It uses double-buffered on-chip
+  memory with no caches, and talks to the host through command and response queues.
+- Blachford, "Lets Get Physical" parts 1–3 (blachford.info): a readable walk through the
+  patent. Card facts: 125M transistors, 130 nm, 128 MB GDDR3, about 28 W.
+- Greathouse, EECS 573 case study (2007, computermachines.org/joe/presentations/PhysXArchitecture.pdf):
+  - the same block diagram;
+  - estimates 96 FP ops per clock;
+  - "PhysX is a lot like Cell".
+- Müller (AGEIA head of research), "Real Time Fluids in Games", SIGGRAPH 2007 course
+  (cs.ubc.ca/~rbridson/fluidsimulation/GameFluids2007.pdf):
+  - PhysX fluids are SPH or particles without interaction (spray, splashing);
+  - neighbours are found with a spatial hash;
+  - collision detection is named as a main bottleneck.
+  - The SPH basis is Müller, Charypar & Gross 2003 (SCA, "Particle-Based Fluid Simulation
+    for Interactive Applications").
+- Yeh et al., "ParallAX" (ISCA 2007): academic work on physics processor design, with
+  PhysX as related work. Not GRAW-specific.
+- GRAW 1 reviews list it as PPU debris only, with no fluids named.
+  - PC Perspective 2007: "Ageia's PhysX brings new physical realism to ... GRAW".
+  - Already noted above: bit-tech, Hexus, TechPowerUp, The Register.
+- Dead ends: the physxinfo.com wiki and release-note pages are now spam, and the
+  gamedev.net fluid-vs-trianglemesh thread (topic 480878) returns 403.
 
 ## v89q: DustFallSize defaults to 1.5 (Claude, 2026-12-05)
 
