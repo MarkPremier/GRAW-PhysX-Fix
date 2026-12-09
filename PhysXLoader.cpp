@@ -434,6 +434,7 @@ typedef struct Burst28 {
     void*       scene28;
     void*       fluid28;
     bool        gpu28;
+    int         mGpuBoxHulls28;  /* v120b: boxes added as convex hulls for GPU contact */
     void*       nativeEmitter28;
     const DummyEmitter* sourceEmitter28;
     unsigned    sourceSerial28;
@@ -1901,9 +1902,43 @@ static int AddActor28(Burst28* f, void* shape, const float c[3], const float h[3
     return 1;
 }
 
+/* v120b: GPU fluids report no static contact on box shapes (gpu-fluid-probe: 0% on a box,
+ * full contact on convexes, triangle meshes and the ground plane), and the settle code needs
+ * that contact. With [Debris] Gpu on, a box is cooked as a convex of its 8 corners, posed
+ * exactly like the box. NULL mesh = not available (the caller adds the plain box). */
+static void* BoxConvex28(const float h[3]) {
+    if (!g_cfgGpu || !g28GpuAvailable || !g28Cook || g_cfgStyle != 2) return NULL;
+    float p[24];
+    for (int k = 0; k < 8; k++) {
+        p[k * 3] = k & 1 ? h[0] : -h[0]; p[k * 3 + 1] = k & 2 ? h[1] : -h[1]; p[k * 3 + 2] = k & 4 ? h[2] : -h[2];
+    }
+    BYTE cd[0x1C]; ZeroMemory(cd, sizeof(cd));
+    U28(cd, 0x00) = 8; U28(cd, 0x08) = 12; U28(cd, 0x10) = (DWORD)p; U28(cd, 0x18) = 0x4;   /* NX_CF_COMPUTE_CONVEX */
+    void* mesh = NULL;
+    Mem28Stream st;
+    Sdk28Ready();
+    EnterCriticalSection(&g28SdkLock);
+    __try {
+        if (g28Cook(cd, &st)) mesh = ((PFN28_Make)VT28(g28Sdk, 18))(g28Sdk, NULL, &st);   /* createConvexMesh */
+    } __except(EXCEPTION_EXECUTE_HANDLER) { mesh = NULL; }
+    LeaveCriticalSection(&g28SdkLock);
+    return mesh;
+}
+
 static int AddBox28(Burst28* f, const float c[3], const float h[3], const float* rot) {
     static const float I[9] = { 1,0,0, 0,1,0, 0,0,1 };
     Box28Desc* s = &g_box28;
+    if (void* hull = BoxConvex28(h)) {
+        s->type = 5;                                  /* NX_SHAPE_CONVEX, posed like the box */
+        memcpy(s->localPose, rot ? rot : I, 36);
+        s->localPose[9] = c[0]; s->localPose[10] = c[1]; s->localPose[11] = c[2];
+        s->shapeFlags = 8; s->group = 0; s->materialIndex = 0; s->ccdSkeleton = NULL;
+        s->density = 1.0f; s->mass = -1.0f; s->skinWidth = -1.0f; s->userData = NULL; s->name = NULL;
+        ZeroMemory(s->groupsMask, sizeof(s->groupsMask)); s->nonInteractingCompartmentTypes = 0;
+        *(void**)&s->dims[0] = hull; *(DWORD*)&s->dims[1] = 0; s->dims[2] = 0.0f;
+        if (AddActor28(f, s, c, h, rot, hull, NULL, 0.0f)) { f->mGpuBoxHulls28++; return 1; }
+        return 0;                                     /* AddActor28 queued the hull for release */
+    }
     s->type = 2;
     memcpy(s->localPose, rot ? rot : I, 36);
     s->localPose[9] = c[0]; s->localPose[10] = c[1]; s->localPose[11] = c[2];
@@ -2705,9 +2740,9 @@ typedef DWORD (__fastcall *PFN28_Add)(void*, void*, const void*, DWORD);
 static const char* GpuGroundFallback28(const Burst28* f) {
     if (!g28GpuAvailable) return "GPU unavailable";
     if (!f->card28 || f->authored28) return "not card grenade debris";
-    if (!f->mesh28 || !f->mDirectGround28 || f->mNativeBakeFloor28 || f->mGroundWork28)
-        return "no verified triangle ground at spawn";
-    if (f->mNShp28) return "mirrored static shapes can support flecks";
+    /* v120b: triangle meshes, convexes (prisms, and boxes cooked as hulls) and the ground
+     * plane all report static contact on the GPU; spheres and capsules are not checked yet. */
+    if (f->mShpCount28[1] || f->mShpCount28[3]) return "mirrored spheres or capsules (GPU contact not checked)";
     return NULL;
 }
 
@@ -3379,8 +3414,9 @@ static int Start28Spawn() {
         f->fluid28 = CreateFluidWithFallback28(f->scene28, fd);
         f->gpu28 = f->fluid28 && (U28(fd, 0x13C) & F28_FLUID_HARDWARE);
         if (g_cfgGpu && f->fluid28 && !f->authored28)
-            ShimLog("  fluid[%d] burst %d: debris fluid on the %s", f->fidx, f->bidx,
-                    f->gpu28 ? "GPU" : gpuWhy ? gpuWhy : "CPU (the SDK kept it off the GPU)");
+            ShimLog("  fluid[%d] burst %d: debris fluid on the %s%s (%d boxes as convex hulls)", f->fidx, f->bidx,
+                    f->gpu28 ? "GPU" : "CPU: ", f->gpu28 ? "" : gpuWhy ? gpuWhy : "the SDK kept it off the GPU",
+                    f->mGpuBoxHulls28);
         if (f->authored28 && f->fluid28) f->nativeEmitter28 = MakeEffectEmitter28(f, *em);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  PhysX 2.8.3: exception creating fluid or emitter");
@@ -9423,6 +9459,9 @@ __declspec(dllexport) void* __cdecl NxCreatePhysicsSDK(
         ShimLog("  SDK created 0x%08X", (DWORD)sdk);
         PatchSDKVtable(sdk);
         LoadLevelPreload28();   /* Read the optional export before the first effect needs it. */
+        /* v120b: with GPU debris on, opening the 2.8.3 SDK takes ~130 ms (CUDA start-up; 2 ms
+         * without hardware). Do it here, while the game starts, not on the first blast. */
+        if (g_cfgGpu && g_cfgStyle == 2) Init28();
     }
     else ShimLog("  SDK creation FAILED");
     return sdk;
@@ -9632,7 +9671,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v120 for GRAW (optional GPU debris fluids on verified level triangles, [Debris] Gpu; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v120b for GRAW (optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

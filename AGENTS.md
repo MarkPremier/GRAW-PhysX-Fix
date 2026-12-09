@@ -112,6 +112,17 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v120b: GPU debris that actually runs on the GPU (Claude, 2026-12-09)
+
+- First game test of v120 (Gpu=1): 0 of 4 bursts ran on the GPU. Bake floors (`mNativeBakeFloor28`) and mirrored static shapes were both excluded, and nearly every card burst has one or the other.
+- gpu-fluid-probe now has `convex` and `plane` ground: on the GPU both report static contact just like the CPU (37.5% / 100% at 2.5 / 5 s), while a box reports none (12% from the mesh edge only, earlier). So the only real GPU gap is box shapes.
+- With Gpu on, `AddBox28` cooks each box as an 8-corner convex hull posed like the box (`BoxConvex28`, counted in `mGpuBoxHulls28`; the hull goes through `QueueMesh28` like the v50 prisms). Gpu=0 still adds plain boxes.
+- `GpuGroundFallback28` now keeps a burst on the CPU only for mirrored spheres or capsules (GPU contact not probed yet) or non-card / authored debris.
+- Opening the 2.8.3 SDK with hardware takes ~120-170 ms (CUDA start-up) vs ~2 ms without: that was the first-blast stutter. `NxCreatePhysicsSDK` now calls `Init28()` at game start when Gpu is on.
+- Log wording: `debris fluid on the GPU` / `debris fluid on the CPU: <reason>` plus the hull count.
+- shimtest: new check that a GPU fleck rests on a box-as-hull at 1.506 m (top 1.500) with contact; all checks pass. hg.exe CPU numbers unaffected (Gpu=0 path unchanged).
+- Open: user saw flecks not landing on a car roof in the v120 test, which ran on the CPU, so not a GPU issue; the car is probably not in the burst scene's collision. Not yet diagnosed.
+
 ## v120: optional GPU debris fluids, [Debris] Gpu (Codex + Claude, 2026-12-09)
 
 Codex started this from the GPU handoff note below; their credits ran out before it was

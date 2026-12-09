@@ -107,12 +107,22 @@ static bool BuildMesh() {      // 40 x 40 m of 0.5 m cells, pavement 10 cm up fr
     printf("ground mesh: %u triangles, cooked %u bytes -> %p\n", (unsigned)ix.size() / 3, (unsigned)st.d.size(), g_mesh);
     return g_mesh != NULL;
 }
-static int g_ground = 0;   // 0 flat, 1 kerb, 2 mesh
-static float GroundAt(float x) { return g_ground && x >= 2.f ? 0.10f : 0.f; }
+static int g_ground = 0;   // 0 flat, 1 kerb, 2 mesh, 3 convex slab, 4 scene ground plane
+static void* g_convex; static Cook_t cookCvx;
+static float GroundAt(float x) { return (g_ground == 1 || g_ground == 2) && x >= 2.f ? 0.10f : 0.f; }
 static bool MakeGround(void* sc) {
     if (g_ground == 0) return AddBox(sc, 0, -0.5f, 0, 30, 0.5f, 30);
     if (g_ground == 1) return AddBox(sc, 2.f - 30, -0.5f, 0, 30, 0.5f, 30) && AddBox(sc, 2.f + 30, 0.10f - 0.5f, 0, 30, 0.5f, 30);
+    if (g_ground == 4) return true;                 // the scene's own ground plane (MakeScene)
+    if (g_ground == 3) { ShapeDesc c; c.type = 5; *(void**)&c.dims[0] = g_convex; return AddShape(sc, c); }
     ShapeDesc m; m.type = 6; *(void**)&m.dims[0] = g_mesh; return AddShape(sc, m);
+}
+static bool BuildConvex() {      // a 60 x 1 x 60 m slab, top at y = 0, cooked as a convex like the shim's prisms
+    float pts[24]; int k = 0;
+    for (int y = 0; y < 2; y++) for (int i = 0; i < 4; i++) { pts[k++] = i & 1 ? 30.f : -30.f; pts[k++] = y ? -1.f : 0.f; pts[k++] = i & 2 ? 30.f : -30.f; }
+    uint8_t cd[0x1C] = {}; U(cd, 0x00) = 8; U(cd, 0x08) = 12; U(cd, 0x10) = (uint32_t)pts; U(cd, 0x18) = 0x4;
+    MemStream st; if (!cookCvx || !cookCvx(cd, &st)) { puts("convex cooking failed"); return false; }
+    g_convex = ((Create_t)VT(sdk, 18))(sdk, 0, &st); printf("ground convex -> %p%c", g_convex, 10); return g_convex != NULL;
 }
 
 struct Profile { const char* name; float damping, bounce, friction, lift, side; };
@@ -148,7 +158,7 @@ struct Row { float t, r50, r90, r95, rmax, up95, onGround, moving, contact; uint
 
 static void* MakeScene() {
     static uint8_t sd[0xA4]; memset(sd, 0, sizeof sd);
-    F(sd, 4) = -9.8f; F(sd, 0x2C) = 1.f / HZ; U(sd, 0x30) = (8 * HZ + 59) / 60; U(sd, 0x40) = 0; U(sd, 0x44) = 0;
+    F(sd, 4) = -9.8f; F(sd, 0x2C) = 1.f / HZ; U(sd, 0x30) = (8 * HZ + 59) / 60; U(sd, 0x40) = 0; U(sd, 0x44) = g_ground == 4;
     U(sd, 0x58) = 2; U(sd, 0x68) = 2; U(sd, 0x74) = 2; U(sd, 0x80) = 5; U(sd, 0x84) = 4; U(sd, 0x8C) = 100; U(sd, 0xA0) = 32;
     return ((Create_t)VT(sdk, 4))(sdk, 0, sd);
 }
@@ -243,7 +253,7 @@ int main(int argc, char** argv) {
     int bursts = argc > 5 ? atoi(argv[5]) : 1; if (bursts < 1) bursts = 1;
     if (getenv("PROBE_HZ")) HZ = atoi(getenv("PROBE_HZ")); if (HZ < 30) HZ = 120;
     if (getenv("PROBE_SECONDS")) SECONDS = (float)atof(getenv("PROBE_SECONDS"));
-    g_ground = !strcmp(gr, "flat") ? 0 : !strcmp(gr, "mesh") ? 2 : 1;
+    g_ground = !strcmp(gr, "flat") ? 0 : !strcmp(gr, "mesh") ? 2 : !strcmp(gr, "convex") ? 3 : !strcmp(gr, "plane") ? 4 : 1;
     const Profile* p = &kProfiles[0];
     for (auto& k : kProfiles) if (!strcmp(k.name, prof)) p = &k;
     const bool wantCpu = strcmp(mode, "gpu") != 0, wantGpu = strcmp(mode, "cpu") != 0;
@@ -264,20 +274,23 @@ int main(int argc, char** argv) {
     // NxPhysicsSDKDesc: hwPageSize, hwPageMax, hwConvexMax, cookerThreadMask, flags, gpuHeapSize (MB), meshCacheSize (MB)
     uint32_t heap = getenv("PROBE_GPUHEAP") ? atoi(getenv("PROBE_GPUHEAP")) : 32;
     Stream st; uint32_t sdkd[16] = { 0x10000, 256, 2048, 0, wantGpu ? 2u /* PER_SCENE_BATCHING */ : 1u /* NO_HARDWARE */, heap, 0xffffffffu }, err = 0;
+    double tSdk = Now();
     sdk = ((NpCreate_t)GetProcAddress(h, "NpCreatePhysicsSDK"))(ver, NULL, &st, sdkd, &err);
+    printf("SDK creation %.1f ms (%s)%c", (Now() - tSdk) * 1e3, wantGpu ? "hardware allowed" : "NO_HARDWARE", 10);
     if (!sdk) { printf("SDK creation failed (error %u)\n", err); return 1; }
     typedef int (__fastcall *Hw_t)(void*, void*);
     printf("SDK %p getHWVersion %d getNbPPUs %d; nvcuda.dll %s, PhysXDevice.dll %s\n", sdk,
            ((Hw_t)VT(sdk, 31))(sdk, 0), ((Hw_t)VT(sdk, 32))(sdk, 0),
            GetModuleHandleA("nvcuda.dll") ? "loaded" : "not loaded", GetModuleHandleA("PhysXDevice.dll") ? "loaded" : "not loaded");
-    if (g_ground == 2) {
+    if (g_ground == 2 || g_ground == 3) {
         char ck[MAX_PATH]; strcpy(ck, core); char* s = strrchr(ck, '/'); if (!s) s = strrchr(ck, '\\');
         HMODULE hc = 0;
         if (s) { strcpy(s + 1, "PhysXCooking.dll"); hc = LoadLibraryA(ck); }
         if (!hc) hc = LoadLibraryA("C:/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/v2.8.3/PhysXCooking.dll");
         CookInit_t ci = hc ? (CookInit_t)GetProcAddress(hc, "NxInitCooking") : NULL;
         cookTri = hc ? (Cook_t)GetProcAddress(hc, "NxCookTriangleMesh") : NULL;
-        if (!ci || !ci(NULL, &st) || !BuildMesh()) return 1;
+        cookCvx = hc ? (Cook_t)GetProcAddress(hc, "NxCookConvexMesh") : NULL;
+        if (!ci || !ci(NULL, &st) || !(g_ground == 2 ? BuildMesh() : BuildConvex())) return 1;
     }
     MakeEmission(*p, speed);
     Result rc = {}, rg = {};
