@@ -112,6 +112,23 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## Review: hand grenade spread vs the original (Claude, 2026-12-09; no code change)
+
+- Same spot, timed from the flash (original `Screen Recording 2026-12-08 232208.mp4`, flash
+  6.83 s; v110 recreation `234741.mp4`, flash 9.93 s; strips at +0.6/1.5/2.5/3.3/4.2/5.0 s).
+  Using the car as the scale:
+  - From +2.5 to +4.2 s the original's ground band along the pavement is about 2 car
+    lengths (~9 m). v110's is about 1.3-1.6 car lengths, so roughly 1.5x shorter.
+  - At +0.6 s the original's flecks already reach the awning across the whole wall. v110's
+    stay low, around the impact.
+  - Both fade between +4.2 and +5.0 s, so v108's lifetime matches.
+- The plaza original (`230625.mp4`, flash ~2.3 s) also covers the plaza out to the camera.
+- So the v109-v111 hand-grenade fit (x0.37 horizontal plus 5.8 m/s2 lift) looks too narrow
+  and too low. High and wide together fit a faster launch under normal gravity better. The
+  game's hand-grenade and launcher emitters are near-identical (540 vs 600, both capped).
+- Suggested: put the hand-grenade fit behind an ini switch, defaulting to the launcher
+  setup, and compare band length at +2.5 s from the same spot.
+
 ## v113: scorecard line at shutdown (Claude, 2026-12-09)
 
 - At exit the log has one `SCORECARD:` line. It covers the grenade/launcher bursts of the
