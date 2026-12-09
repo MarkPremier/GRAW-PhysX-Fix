@@ -112,6 +112,23 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v113: scorecard line at shutdown (Claude, 2026-12-09)
+
+- At exit the log has one `SCORECARD:` line. It covers the grenade/launcher bursts of the
+  session: how many used native level ground (live level, preload file, or switched to it
+  late) and how many fell back (bake + level prisms, ground from game rays, bake only, no
+  ground). It also gives how many bursts had their draw lift a fleck more than 4 cm, and the
+  peak lift. Each burst is counted once when it finishes (`Score28`, also on fluid release
+  and at exit). Use it to decide whether the bake-repair fallback can be retired.
+- Recorder captures up to 2026-12-08 (144 files, 31 GB) were moved out of the game folder to
+  `C:\Users\spark\Documents\GRAW-PhysX-Captures`. Capture names cited in these notes are
+  there now. The recorder DLL is still installed and keeps writing new captures.
+- Build note: in Claude's shell `vcvars32.bat` didn't find the UCRT (no `vswhere`, no
+  `UniversalCRTSdkDir`), so `ctype.h` was missing. A wrapper that adds
+  `Windows Kits\10\Include\10.0.26100.0\ucrt` and `Lib\...\ucrt\x86` to INCLUDE/LIB
+  then calls `build.bat` works. `build.bat` is unchanged.
+- Installed locally as `PhysXLoader.real.dll`, rollback `PhysXLoader.real.dll.v112`.
+
 ## v112: tune launcher landings and slide (2026-12-09)
 
 - `[Debris] LauncherContact=1` applies only to the stock launcher emitter
