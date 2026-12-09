@@ -144,6 +144,30 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   normal collision path in the game. Follow-up load tests need mission
   identification and checks outside the recorded areas.
 
+## v116 refreshes native collision during a burst (2026-12-09)
+
+- The v115 playtest at 21:03 had four verified native-ground bursts.
+  The fourth blast at (185.4, -151.3) still needed 90,833 draw lifts,
+  usually about 15.4 cm. The fresh 2.8.3 flat-floor probe isolated the
+  issue. An active fluid ignored a native triangle actor created after
+  the fluid started, even if the actor matched its original floor.
+  When the provisional actor was removed, flecks landed on the safety
+  plane underneath the replacement.
+- Once the native actors are ready, the shim creates a fresh fluid in
+  the same scene and transfers the live positions, velocities and
+  remaining lifetimes. It checks the accepted particle count before
+  releasing the previous fluid or the provisional ground. Emission
+  continues on its existing schedule. With new SDK IDs, the shim clears
+  the per-ID draw and settling caches.
+- The replay of the captured blast and its 502-triangle live floor in
+  `%TEMP%/graw-v116-recovery` went from about 59,000 simulated height
+  corrections to zero and still emitted 1,800 flecks. The permanent
+  `tools/hand-grenade-test` check landed on a late-added floor and
+  verified the original lifetime after the handoff. The Guardrail
+  street, wall and kerb replays passed under the rebuilt shim.
+- Local rollback is `PhysXLoader.real.dll.v115`. A new gameplay capture
+  at the last test spot is still needed to verify the visible result.
+
 ## v115 uses native ground across continuous paving (2026-12-09)
 
 - GRAW exposes local collision as its PhysX scenes load. Prefer verified live
