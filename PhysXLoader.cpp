@@ -427,6 +427,17 @@ struct SettledMotion28 {
 };
 /* One explosion's real 2.8.3 fluid (v47j: a game fluid can carry several --
  * rapid rockets reuse the live fluid and just add emitters). */
+/* v120d: the raised-surface survey, one row of game rays per frame */
+#define SURVEY28_R 8
+#define SURVEY28_N (2 * SURVEY28_R + 1)
+struct Survey28 {
+    int row;                         /* next row (0..N-1); -1 idle */
+    unsigned startFrame;
+    char map[SURVEY28_N * (SURVEY28_N + 1) + 1]; int m;
+    int raised, tri, shp, rec, bakeOnly, lvlOnly, none, miss, rayN, bakeN, lvlN;
+    float hiZ; double ms;
+    char note[6][120]; int nNote;
+};
 typedef struct Burst28 {
     int         fidx, bidx;      /* for the log: game fluid index, burst number */
     unsigned    idBase;          /* particle IDs written to GRAW are offset by this */
@@ -437,6 +448,7 @@ typedef struct Burst28 {
     bool        gpu28;
     int         mGpuBoxHulls28;  /* v120b: boxes added as convex hulls for GPU contact */
     DWORD       mSurveyT028;     /* v120c: when the raised-surface survey first ran */
+    Survey28    mSurvey28;       /* v120d: spread over frames */
     void*       nativeEmitter28;
     const DummyEmitter* sourceEmitter28;
     unsigned    sourceSerial28;
@@ -8122,16 +8134,14 @@ static int ParticleSettleCandidate28(Burst28* f, unsigned id, unsigned i, float 
     return 0;
 }
 
-/* v120c diagnostic ([Debris] RaisedSurvey, default on): what stands above the floor near a
- * blast (a car, a crate, a kerb) and whether the burst's own collision has it. A 13 x 13 grid
- * of the game's downward ground rays, 1 m apart around the blast; a hit more than 0.3 m above
- * the floor is a raised cell. Each raised cell is checked against the burst's triangles, its
- * mirrored shapes and its added colliders, then against GRAW's PPU bake for the fluid's scene
- * and the static shapes of the level scenes that were NOT copied in. Map, north up, x east:
- *   .  floor   C  raised, the burst has it   b  raised, only in GRAW's bake
- *   s  raised, only a level-scene static shape   X  raised, nothing has it   ?  ray missed
- * Also counts flecks resting above the floor (on a roof) vs on it. */
-
+/* v120c-e diagnostic ([Debris] RaisedSurvey, default on): what stands above the floor near a
+ * blast (a car, a crate, a kerb) and whether the burst's own collision has it. A 17 x 17 grid,
+ * 1 m apart, one row per frame. Each cell takes the highest of: the game's downward ray (ground +
+ * sight slots, as the static-face check), GRAW's PPU bake for the fluid's scene, and the static
+ * shapes of every level scene with a known offset; more than 0.3 m above the floor is raised and
+ * is checked against the burst's triangles, mirrored shapes and colliders. Map letters: g ray,
+ * b bake, l level shape, a bake + level; capital = the burst has it. Then the level shapes found,
+ * and settled flecks up high / on the floor. */
 static bool SurveyRecHas28(const Burst28* f, float x, float y, float z) {
     const float p[3] = { x - f->o28x, z - f->o28z, y - f->o28y };
     for (int i = 0; i < f->nRec28; i++) {
@@ -8147,13 +8157,15 @@ static bool SurveyRecHas28(const Burst28* f, float x, float y, float z) {
     }
     return false;
 }
-static bool SurveyBakeHas28(void* owner, float x, float y, float z) {
-    bool has = false;
+/* v120e: the highest piece of GRAW's PPU bake (the fluid scene's) over (x, y), or -1e30 */
+static float SurveyBakeTop28(void* owner, float x, float y) {
+    float top = -1e30f;
+    if (!owner) return top;
     AcquireSRWLockShared(&g_bakeLock28);
-    for (int k = 0; k < BAKE28_MAX && !has; k++) {
+    for (int k = 0; k < BAKE28_MAX; k++) {
         const Bake28& B = g_bake28[k];
-        if (!owner || B.scene != owner || !B.tri) continue;
-        for (int t = 0; t < B.n && !has; t++) {
+        if (B.scene != owner || !B.tri) continue;
+        for (int t = 0; t < B.n; t++) {
             const float* a = B.tri + t * 9;
             const float d0x = a[3] - a[0], d0y = a[4] - a[1], d1x = a[6] - a[0], d1y = a[7] - a[1];
             const float den = d0x * d1y - d0y * d1x;
@@ -8162,89 +8174,123 @@ static bool SurveyBakeHas28(void* owner, float x, float y, float z) {
             const float u = (px * d1y - py * d1x) / den, v = (d0x * py - d0y * px) / den;
             if (u < -0.01f || v < -0.01f || u + v > 1.01f) continue;
             const float tz = a[2] + u * (a[5] - a[2]) + v * (a[8] - a[2]);
-            has = fabsf(tz - z) <= 0.12f;
+            if (tz > top) top = tz;
         }
     }
     ReleaseSRWLockShared(&g_bakeLock28);
-    return has;
+    return top;
 }
-static int SurveyLevelShape28(float x, float y, float z, char* out, int cap) {
-    static const char* kinds[6] = { "?", "sphere", "box", "capsule", "?", "convex" };
+/* v120e: the highest static non-mesh shape of any level scene with a known offset over (x, y)
+ * (a car is a static box there, v70), or -1e30; *which = its scene/shape for the notes */
+static float SurveyLevelTop28(float x, float y, float floorZ, int* whichScene, int* whichShape) {
+    float top = -1e30f;
     for (int si = 0; si < g_sceneCount && si < 32; si++) {
         float off[2]; int how;
         const LevelScene28* L = &g_lvl[si];
         if (!L->shp || !LvlOffset(si, off, &how)) continue;
-        const float p[3] = { x - off[0], y - off[1], z - 0.03f };
+        const float lx = x - off[0], ly = y - off[1];
         for (int i = 0; i < L->nShp; i++) {
             const LvlShape28* sh = &L->shp[i];
-            if (!LvlShapeHas(sh, p, F28_SHAPE_TOL)) continue;
-            if (out) _snprintf(out, cap, "scene[%d] %s %.2f x %.2f x %.2f m, top %.2f", si, kinds[sh->kind % 6],
-                               sh->hi[0] - sh->lo[0], sh->hi[1] - sh->lo[1], sh->hi[2] - sh->lo[2], sh->hi[2]);
-            return 1;
+            if (lx < sh->lo[0] || lx > sh->hi[0] || ly < sh->lo[1] || ly > sh->hi[1] || sh->hi[2] <= floorZ + 0.3f
+                || sh->hi[2] <= top || sh->lo[2] > floorZ + 4.0f) continue;
+            for (float z = sh->hi[2]; z > floorZ + 0.3f && z > top; z -= 0.05f) {
+                const float p[3] = { lx, ly, z };
+                if (!LvlShapeHas(sh, p, 0.0f)) continue;
+                top = z; *whichScene = si; *whichShape = i;
+                break;
+            }
         }
     }
-    return 0;
+    return top;
 }
-static void SurveyRaised28(DummyFluid* fl, Burst28* f) {
-    if (!g_cfgSurvey || g_cfgStyle != 2 || f->authored28) return;
+static void SurveyRaised28(DummyFluid* fl, Burst28* f, bool begin) {
+    Survey28* S = &f->mSurvey28;
+    if (begin) {
+        if (!g_cfgSurvey || g_cfgStyle != 2 || f->authored28) return;
+        memset(S, 0, sizeof(*S));
+        S->row = 0; S->startFrame = f->frames28; S->hiZ = -1e30f;
+        if (!f->mSurveyT028) f->mSurveyT028 = GetTickCount();
+        return;
+    }
+    if (!g_cfgSurvey || S->row < 0 || S->row >= SURVEY28_N || !S->startFrame) return;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
-    if (!f->mSurveyT028) f->mSurveyT028 = GetTickCount();
     const float floorZ = f->mFloor28;
-    char map[13 * 14 + 1]; int m = 0;
-    int raised = 0, tri = 0, shp = 0, rec = 0, bakeOnly = 0, lvlOnly = 0, none = 0, miss = 0;
-    float hiZ = -1e30f;
-    char shapeNote[4][96]; int nNote = 0;
     const unsigned __int64 saved = g_slotMask;
-    g_slotMask = F28_GROUND_SLOT;
-    for (int j = 6; j >= -6; j--) {
-        for (int i = -6; i <= 6; i++) {
-            const float x = f->o28x + i, y = f->o28y + j;
-            float pt[3], nn[3];
-            if (!GrawRaySeg(x, y, floorZ + 4.0f, x, y, floorZ - 0.5f, pt, nn)) { map[m++] = '?'; miss++; continue; }
-            const float hz = pt[2];
-            if (hz <= floorZ + 0.3f) { map[m++] = (i || j) ? '.' : '+'; continue; }
-            raised++; if (hz > hiZ) hiZ = hz;
-            float mz;
-            const bool hasTri = f->mesh28 && f->mTri28 && f->mNTri28 && MeshDownZ28(f, x, y, &mz) && fabsf(mz - hz) <= 0.12f;
-            const bool hasShp = !hasTri && MeshOnShape28(f, x, y, hz);
-            const bool hasRec = !hasTri && !hasShp && SurveyRecHas28(f, x, y, hz);
-            if (hasTri || hasShp || hasRec) {
-                tri += hasTri; shp += hasShp; rec += hasRec; map[m++] = 'C'; continue;
+    g_slotMask = F28_GROUND_SLOT | F28_LOS_SLOT;        /* the mask the static-face check uses */
+    const int j = SURVEY28_R - S->row;
+    static const char* kinds[6] = { "?", "sphere", "box", "capsule", "?", "convex" };
+    for (int i = -SURVEY28_R; i <= SURVEY28_R; i++) {
+        const float x = f->o28x + i, y = f->o28y + j;
+        float pt[3], nn[3];
+        const bool ray = GrawRaySeg(x, y, floorZ + 4.0f, x, y, floorZ - 0.5f, pt, nn) != 0;
+        if (!ray) S->miss++;
+        const float gz = ray && pt[2] > floorZ + 0.3f ? pt[2] : -1e30f;
+        float bz = SurveyBakeTop28(fl ? fl->ownerScene : NULL, x, y);
+        if (bz <= floorZ + 0.3f || bz > floorZ + 4.0f) bz = -1e30f;
+        int lsi = -1, lsh = -1;
+        const float lz = SurveyLevelTop28(x, y, floorZ, &lsi, &lsh);
+        const float hz = fmaxf(gz, fmaxf(bz, lz));
+        if (hz < -1e29f) { S->map[S->m++] = (i || j) ? '.' : '+'; continue; }
+        S->raised++; if (hz > S->hiZ) S->hiZ = hz;
+        S->rayN += gz > -1e29f; S->bakeN += bz > -1e29f; S->lvlN += lz > -1e29f;
+        float mz;
+        const bool hasTri = f->mesh28 && f->mTri28 && f->mNTri28 && MeshDownZ28(f, x, y, &mz) && fabsf(mz - hz) <= 0.12f;
+        const bool hasShp = !hasTri && MeshOnShape28(f, x, y, hz);
+        const bool hasRec = !hasTri && !hasShp && SurveyRecHas28(f, x, y, hz);
+        const bool has = hasTri || hasShp || hasRec;
+        S->tri += hasTri; S->shp += hasShp; S->rec += hasRec; S->none += !has;
+        char c = gz > -1e29f ? 'g' : bz > -1e29f && lz > -1e29f ? 'a' : bz > -1e29f ? 'b' : 'l';
+        S->map[S->m++] = has ? (char)(c - 32) : c;
+        if (lsi >= 0) {
+            const LvlShape28* sh = &g_lvl[lsi].shp[lsh];
+            float off[2]; int how; LvlOffset(lsi, off, &how);
+            char note[120];
+            _snprintf(note, sizeof(note), "scene[%d] static %s %.2f x %.2f x %.2f m at (%.1f, %.1f), top %.2f",
+                      lsi, kinds[sh->kind % 6], sh->hi[0] - sh->lo[0], sh->hi[1] - sh->lo[1], sh->hi[2] - sh->lo[2],
+                      0.5f * (sh->lo[0] + sh->hi[0]) + off[0], 0.5f * (sh->lo[1] + sh->hi[1]) + off[1], sh->hi[2]);
+            note[sizeof(note) - 1] = 0;
+            bool seen = false;
+            for (int k = 0; k < S->nNote && !seen; k++) seen = !strncmp(S->note[k], note, strlen(note));
+            if (!seen && S->nNote < 6) {
+                _snprintf(S->note[S->nNote], sizeof(S->note[0]), "%s; game rays %s, bake %s, burst %s", note,
+                          gz > -1e29f ? "see it" : "miss it", bz > -1e29f ? "has it" : "no", has ? "has it" : "NO");
+                S->note[S->nNote][sizeof(S->note[0]) - 1] = 0;
+                S->nNote++;
             }
-            if (SurveyBakeHas28(fl ? fl->ownerScene : NULL, x, y, hz)) { bakeOnly++; map[m++] = 'b'; continue; }
-            char note[96];
-            if (SurveyLevelShape28(x, y, hz, note, sizeof(note))) {
-                lvlOnly++; map[m++] = 's';
-                bool seen = false;
-                for (int k = 0; k < nNote && !seen; k++) seen = !strcmp(shapeNote[k], note);
-                if (!seen && nNote < 4) strcpy(shapeNote[nNote++], note);
-                continue;
-            }
-            none++; map[m++] = 'X';
         }
-        map[m++] = '/';
     }
-    map[m - 1] = 0;
+    S->map[S->m++] = '/';
     g_slotMask = saved;
-    /* flecks within 6.5 m: resting on a raised surface, resting on the floor, still moving */
-    int high = 0, low = 0, moving = 0;
-    const DWORD live = min(f->n28, f->max28);
-    for (DWORD i = 0; f->pos28 && f->vel28 && i < live; i++) {
-        const float* q = f->pos28 + i * 3; const float* v = f->vel28 + i * 3;
-        if (q[0] * q[0] + q[2] * q[2] > 6.5f * 6.5f) continue;
-        if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 0.09f) { moving++; continue; }
-        if (q[1] + f->o28z > floorZ + 0.3f) high++; else low++;
-    }
     QueryPerformanceCounter(&t1);
-    ShimLog("  fluid[%d] burst %d: raised-surface survey at %lu ms (frame %u): %d of 169 cells above the floor (%.2f), "
-            "highest %.2f; the burst has %d (%d triangles, %d mirrored shapes, %d colliders), %d only in GRAW's bake, "
-            "%d only in an uncopied level shape, %d in nothing, %d rays missed; flecks within 6.5 m: %d resting raised, "
-            "%d resting on the floor, %d moving; GPU %s; %.2f ms",
-            f->fidx, f->bidx, GetTickCount() - f->mSurveyT028, f->frames28, raised, floorZ, raised ? hiZ : floorZ,
-            tri + shp + rec, tri, shp, rec, bakeOnly, lvlOnly, none, miss, high, low, moving, f->gpu28 ? "yes" : "no",
-            (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart);
-    if (raised) ShimLog("  fluid[%d] burst %d:   map (north up, 1 m cells, + blast): %s", f->fidx, f->bidx, map);
-    for (int k = 0; k < nNote; k++) ShimLog("  fluid[%d] burst %d:   not copied in: %s", f->fidx, f->bidx, shapeNote[k]);
+    S->ms += (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart;
+    if (++S->row < SURVEY28_N) return;
+    S->map[S->m - 1] = 0;
+    S->row = -1;
+    /* flecks within the survey: settled (drawn where they stopped) up high / on the floor, still
+     * moving, and the highest one now (world) */
+    int high = 0, low = 0, moving = 0; float top = -1e30f;
+    const DWORD live = min(f->n28, f->max28);
+    const float R = SURVEY28_R + 0.5f;
+    for (DWORD i = 0; f->pos28 && f->id28 && i < live; i++) {
+        const float* q = f->pos28 + i * 3;
+        if (q[0] * q[0] + q[2] * q[2] > R * R) continue;
+        const float wz = q[1] + f->o28z;
+        if (wz > top) top = wz;
+        const unsigned id = f->id28[i];
+        if (id < f->max28 && f->frz28 && f->frz28[id] && f->fp28) {
+            if (f->fp28[id * 3 + 2] > floorZ + 0.3f) high++; else low++;
+        } else moving++;
+    }
+    ShimLog("  fluid[%d] burst %d: raised-surface survey from frame %u (%lu ms in): %d of %d cells have something above the floor (%.2f), "
+            "highest %.2f; seen by game rays %d, in GRAW's bake %d, in a level static shape %d; the burst has %d "
+            "(%d triangles, %d mirrored shapes, %d colliders), lacks %d; %d rays missed; flecks within %d m: %d settled raised, "
+            "%d settled on the floor, %d moving, highest %.2f; GPU %s; %.1f ms over %d frames",
+            f->fidx, f->bidx, S->startFrame, GetTickCount() - f->mSurveyT028, S->raised, SURVEY28_N * SURVEY28_N, floorZ,
+            S->raised ? S->hiZ : floorZ, S->rayN, S->bakeN, S->lvlN, S->tri + S->shp + S->rec, S->tri, S->shp, S->rec,
+            S->none, S->miss, SURVEY28_R, high, low, moving, top > -1e29f ? top : floorZ, f->gpu28 ? "yes" : "no",
+            S->ms, SURVEY28_N);
+    if (S->raised) ShimLog("  fluid[%d] burst %d:   map (north up, 1 m cells, + blast; g ray, b bake, l level shape, a bake+level; capital = the burst has it): %s", f->fidx, f->bidx, S->map);
+    for (int k = 0; k < S->nNote; k++) ShimLog("  fluid[%d] burst %d:   %s", f->fidx, f->bidx, S->note[k]);
 }
 
 /* Draw one burst's latest step into GRAW's render buffer at *liveIo, map more of its
@@ -8254,7 +8300,8 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
     const int late = !Collect28(f, 0);                   /* v60: still stepping -> draw the previous step */
     if (f->dead28) return;
     ++f->frames28;
-    if (f->frames28 == 2 || f->frames28 == 40 || f->frames28 == 240) SurveyRaised28(fl, f);   /* v120c */
+    if (f->frames28 == 1 || f->frames28 == 40 || f->frames28 == 360) SurveyRaised28(fl, f, true);   /* v120c/d */
+    SurveyRaised28(fl, f, false);                         /* v120d: one row of rays a frame */
     if (f->frames28 == 120)
         ShimLog("  fluid[%d] burst %d: game thread waited avg %.3f ms (max %.2f) for its background 2.8.3 step "
                 "over 120 frames (%u particles); %d frame(s) drawn from the previous step while it ran late, %d wait(s) for SDK work; "
@@ -9801,7 +9848,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v120c for GRAW (raised-surface survey per burst; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v120e for GRAW (raised-surface survey per burst from game rays, the bake and level shapes, 17 x 17 m, a row a frame; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
