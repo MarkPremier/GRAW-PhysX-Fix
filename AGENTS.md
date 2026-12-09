@@ -112,6 +112,12 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v122: a GPU fault no longer cascades into a crash (Claude, 2026-12-09)
+
+- Game crash with Gpu=1 (log 23:17): a launcher burst on the GPU (preloaded native triangle ground + 8 mirrored convexes, blast at 1.8 m against a wall) faulted inside PhysXCore 2.8.3 simulate: AV read 0 at PhysXCore.dll+0x1CA4C6 (stack +0x1BFBF8, +0xE8D86; nvgpucomp32 on the stack). Kick28All caught it and marked the burst dead, but the worker released its actors fine and POOLED the scene. The next burst reused it (`Scene::simulate: still processing last simulate call`, 118 of 120 frames late, 105 particles), and the game died on the blast after (no FAULT line). The same spot ran 6 GPU launcher bursts fine before: intermittent, inside NVIDIA's code.
+- v122: a burst whose simulate throws is `faulted28`: its scene, fluid, actors and buffers are never touched again (leaked; Tick28, worker, StepRelease28 and ReleaseFluidState all skip it), and if it was a GPU burst `g28GpuAvailable` goes false for the session (new bursts and refreshes stay on the CPU).
+- The owner's game INI is back to Gpu=0 (the shipped default). GPU debris stays experimental.
+
 ## v121b: car-roof columns and the survey off by default (Claude, 2026-12-09)
 
 - v121 game test: 20/15/48 columns added, the car cells turned to colliders, but only 2-5 flecks per burst settled up high. The owner chose authenticity: `RaisedColliders` and `RaisedSurvey` now default to 0 (code, INI template, README). Both stay available.
