@@ -167,6 +167,13 @@ The reference contains consecutive little-endian float32 XYZ points, three
 points per triangle, including any recorded fixed box faces. The comparison
 reports agreement within 2.5 cm at 17 sites around each blast.
 
+Use `--match-recording RECORDING EMITTER` to compare a recorder file directly.
+Emitter numbers start at 1. Use `--age` to select the snapshot age after the
+blast. The tool requires a unique horizontal offset supported by static
+triangles across several distinct placements. A capture of the wrong mission
+fails before the tool writes export files. The report separates matching
+recorded heights from sites where the captured collision had no surface.
+
 This is an offline export. The shim still accepts the verified preload format
-described above. The Guardrail IX pilot differed from recorded ground and
-roof heights, so it requires further validation before use in-game.
+described above. Mission 01 and Guardrail IX exports have passed replay checks
+at recorded locations. Coverage outside those locations still needs testing.

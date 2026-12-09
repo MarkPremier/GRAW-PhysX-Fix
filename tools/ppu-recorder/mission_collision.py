@@ -2,7 +2,7 @@
 """Export mission collision from a local GRAW PC installation for offline verification."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from collision_export import BOX_FACES, CORNERS
+from collision_export import BOX_FACES, CORNERS, points_in_scene, snapshot
 
 WORLD_LAYERS = ("static", "small_static", "static_addon")
 LIVE_SLOTS = {"13", "28"}
@@ -405,7 +405,100 @@ def compare_capture(triangles, reference, origin):
         recorded = floor_at(reference, point, origin[2] - 10, origin[2] + 6)
         match = candidate is not None and recorded is not None and abs(candidate - recorded) <= 0.025
         samples.append({"offset_m": offset, "export_m": candidate, "recorded_m": recorded, "match": match})
-    return {"origin_m": origin.tolist(), "matches": sum(sample["match"] for sample in samples), "samples": samples}
+    return {"origin_m": origin.tolist(), "matches": sum(sample["match"] for sample in samples),
+            "recorded_hits": sum(sample["recorded_m"] is not None for sample in samples),
+            "export_only": sum(sample["recorded_m"] is None and sample["export_m"] is not None for sample in samples),
+            "both_miss": sum(sample["recorded_m"] is None and sample["export_m"] is None for sample in samples),
+            "samples": samples}
+
+
+def triangle_keys(triangles):
+    # Keep orientation and size. Remove translation and vertex ordering.
+    coordinates = np.rint(100 * (triangles - triangles.min(axis=1, keepdims=True))).astype(np.int32)
+    order = np.lexsort((coordinates[:, :, 2], coordinates[:, :, 1], coordinates[:, :, 0]), axis=1)
+    return np.take_along_axis(coordinates, order[:, :, None], axis=1).reshape(-1, 9)
+
+
+def static_shapes(scene, meshes):
+    triangles, boxes = [], []
+    for actor in scene.actors.values():
+        if actor.dynamic:
+            continue
+        for shape in actor.shapes:
+            if shape.kind == 6 and shape.mesh in meshes:
+                points, faces = meshes[shape.mesh]
+                triangles.append(points_in_scene(actor, shape, points)[faces])
+            elif shape.kind == 2:
+                boxes.append(points_in_scene(actor, shape, shape.points())[np.asarray(BOX_FACES)])
+    return triangles, boxes
+
+
+def align_recording(triangles, placements, recording, emitter, age):
+    shot, scenes, meshes = snapshot(recording, emitter, age)
+    centres = triangles.mean(axis=1)
+    inside = (np.abs(centres[:, :2] - shot.position[:2]) <= 55.0).all(axis=1)
+    placement_end = [p["first"] + p["count"] for p in placements]
+    owners = np.searchsorted(placement_end, np.flatnonzero(inside), side="right")
+    by_shape = defaultdict(list)
+    for owner, key, centre in zip(owners, triangle_keys(triangles[inside]), centres[inside]):
+        by_shape[tuple(key)].append((owner, centre))
+
+    matches = []
+    for scene in scenes:
+        if scene is shot.scene:
+            continue
+        level, boxes = static_shapes(scene, meshes)
+        if not level:
+            continue
+        # Meshes can be repeated in the recorder. Give each position and
+        # triangle shape only one vote, even when actors share their vertices.
+        recorded = np.concatenate(level)
+        keys = triangle_keys(recorded)
+        centres = recorded.mean(axis=1)
+        seen = set()
+        votes = defaultdict(dict)
+        for key, centre in zip(keys, centres):
+            signature = tuple(key)
+            options = by_shape.get(signature, ())
+            if not 0 < len(options) <= 24:
+                continue
+            record_key = (signature, tuple(np.rint(100 * centre).astype(np.int32)))
+            if record_key in seen:
+                continue
+            seen.add(record_key)
+            for owner, expected in options:
+                shift = expected - centre
+                if abs(shift[2]) > 0.025:
+                    continue
+                bucket = tuple(np.rint(40 * shift[:2]).astype(np.int32))
+                votes[bucket][record_key] = (shift, centre, owner)
+        ordered = sorted(votes.values(), key=len, reverse=True)
+        if not ordered:
+            continue
+        best = list(ordered[0].values())
+        runner_up = len(ordered[1]) if len(ordered) > 1 else 0
+        if len(best) < 16 or len(best) < max(runner_up + 8, runner_up * 1.5):
+            continue
+        shift = np.median([entry[0] for entry in best], axis=0)
+        # GRAW's level scene is translated horizontally. Preserve world Z.
+        shift[2] = 0
+        inliers = [entry for entry in best if np.max(np.abs(entry[0] - shift)) <= .015]
+        if len(inliers) < 16 or len({entry[2] for entry in inliers}) < 3:
+            continue
+        spread = np.ptp([entry[1] for entry in inliers], axis=0)
+        if np.any(spread[:2] < 12):
+            continue
+        reference = np.concatenate((*level, *boxes)) + shift
+        comparison = compare_capture(triangles, reference, shot.position.astype(float))
+        comparison.update({"scene": f"{scene.address:08x}", "offset_m": shift.tolist(),
+                           "anchors": len(inliers), "runner_up_votes": runner_up})
+        matches.append(comparison)
+    if not matches:
+        raise ValueError(f"Emitter {emitter} in {recording.name} has no unique match to the mission")
+    # Favour coverage around this blast over a larger scene across town.
+    best = max(matches, key=lambda result: (result["recorded_hits"], result["matches"], result["anchors"]))
+    best.update({"recording": recording.name, "emitter": emitter, "snapshot_age_s": age})
+    return best
 
 
 def main():
@@ -416,6 +509,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
     parser.add_argument("--compare", nargs=4, action="append", default=[], metavar=("X", "Y", "Z", "REFERENCE_F32"),
                         help="Compare with recorded world-space triangles around a blast, in metres")
+    parser.add_argument("--match-recording", nargs=2, action="append", default=[], metavar=("RECORDING", "EMITTER"),
+                        help="Match recorded static PhysX geometry to the mission before comparing floors")
+    parser.add_argument("--age", type=float, default=3.5, help="Seconds of recording to include after the emitter")
     args = parser.parse_args()
 
     mission = args.mission.lower()
@@ -437,6 +533,12 @@ def main():
             if not len(reference) or not np.isfinite(reference).all() or not np.isfinite(origin).all():
                 raise ValueError(f"Invalid comparison data {reference_path}")
             comparisons.append(compare_capture(triangles, reference, origin))
+        if not 0 <= args.age <= 60:
+            raise ValueError("--age must be between 0 and 60 seconds")
+        for recording, emitter in args.match_recording:
+            if int(emitter) < 1:
+                raise ValueError("Emitter numbers start at 1")
+            comparisons.append(align_recording(triangles, units, Path(recording), int(emitter), args.age))
         args.out.mkdir(parents=True)
         np.savez_compressed(args.out / "collision.npz", triangles=triangles)
         bounds = [triangles.min(axis=(0, 1)).tolist(), triangles.max(axis=(0, 1)).tolist()]
@@ -449,7 +551,9 @@ def main():
         parser.exit(1, f"{error}\n")
     print(f"{mission} {args.world}: {len(triangles):,} collision triangles from {len(units):,} placements")
     for comparison in comparisons:
-        print(f"  {comparison['matches']}/{len(PROBES)} recorded heights match at {comparison['origin_m']}")
+        anchors = f", {comparison['anchors']:,} triangle anchors" if "anchors" in comparison else ""
+        print(f"  {comparison['matches']}/{comparison['recorded_hits']} recorded heights match "
+              f"at {comparison['origin_m']}{anchors}")
 
 
 if __name__ == "__main__":

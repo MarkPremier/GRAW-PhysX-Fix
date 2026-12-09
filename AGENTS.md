@@ -112,21 +112,37 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
-## Mission collision export pilot (2026-12-09)
+## Mission collision export and replay (2026-12-09)
 
-- `tools/ppu-recorder/mission_collision.py` reads GRAW's base and patch
-  bundles and resolves mission placements to authored fixed meshes and
-  box collision. The output records source assets, unsupported shapes
-  and missing placements. The exporter also ran on mission08 and mission11.
-- The mission09 pilot in `Documents/GRAW-PhysX-Captures/mission09-collision-export`
-  has 536,372 triangles. Against the four v114b recorder fixtures, it
-  matched 5, 7, 4 and 5 of the 17 recorded heights within 2.5 cm.
-  Several tall surfaces differed by metres. The export had an unresolved
-  main static placement, a partial one and incomplete small scenery.
-- The pilot is for offline comparison. It does not generate a runtime
-  preload, and no game files were changed. Check the editor placement
-  transform and GRAW's runtime collision selection before considering
-  a level-wide preload. Verify walls and kerbs alongside floor heights.
+- `tools/ppu-recorder/mission_collision.py` resolves placed units to authored
+  static meshes and boxes. `--match-recording RECORDING EMITTER` requires
+  a unique horizontal fit using triangle anchors across several placements.
+  It compares 17 sites after matching. The wrong-mission test rejected the
+  v114b Mission 01 capture against the Mission 09 export.
+- The v114b capture `PhysXRecord-20261209-155426.bin` (emitters 1–4) is
+  Mission 01. Three recorded boxes identify warehouse placement 272 near
+  (162.5, −117.5). The earlier Mission 09 comparison used this wrong mission.
+  The corrected comparisons match 17, 17, 16 and 16 of 17 recorded heights.
+  The two misses are over a live trailer body, which belongs in the runtime
+  collision selection.
+- The Guardrail IX capture `PhysXRecord-20261207-235524.bin` (emitters 4 and 5)
+  matches Mission 09 with 5,458 and 8,785 triangle anchors. Both compared
+  against scene `0x37337460`, translated by about (159.240, −368.247) metres.
+  All 13 and 15 recorded floor hits match. At shot 4, two sites have only
+  export coverage and another two have neither source.
+- The x86 PhysX 2.8.3 replay used native ground at all six captured impacts.
+  In Mission 01, 255 of 256 flecks crossed the join between placements 314
+  and 370. The scene replay from the recorded geometry gave the same result.
+  The wall stop differed by 1 mm between the two solver runs and the kerb
+  stop matched to the printed precision. Guardrail IX shot 5 crossed the
+  paved join and stopped at the recorded wall and raised edge. The archive
+  and recorded-geometry controls printed the same positions at all three.
+- Read the reports and replay logs in the `mission01-collision-validated`
+  and `mission09-collision-validated` folders under
+  `Documents/GRAW-PhysX-Captures`. The local replay harnesses are in
+  `%TEMP%/graw-mission-export/physics-replay`. The shim still uses v115's
+  normal collision path in the game. Follow-up load tests need mission
+  identification and checks outside the recorded areas.
 
 ## v115 uses native ground across continuous paving (2026-12-09)
 
