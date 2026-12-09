@@ -1082,6 +1082,26 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
 - Unexplored: the pooled path (`SimplePooledUnitTypes::update(Viewers, float)` per the debug
   type info in quick.bundle) and level-baked brush data.
 
+## v118 pilot: the pooled rubble spawn distance (2026-12-09)
+
+- The owner retested the loose brush XML and saw the same pop-in. The session
+  at 21:53 had zero grenade bursts and bullet hits around (170.5, -168.4) m.
+  Mission 01 places `b_debris_pipe`, `b_debris_bricks` and
+  `b_debris_half_brick` around wrecked van unit 387. The five `b_debris_`
+  types use the pooled unit path. This is separate from the non-pooled update
+  at 0x54FA80 that v89p tried.
+- GRAW looks up the linear radii in cm at 0x5502A0 from pool insertion, the
+  one-viewer and multi-viewer spawn passes, and despawn. In v118 the optional
+  `[Effects] GroundDebrisRange` setting raises the radii of those five named
+  units only. Each call site is checked before installation. The local trial
+  uses 35 m to spawn with a 38 m minimum despawn radius. The ineffective loose
+  XML and compiled override are archived under `%TEMP%/graw-rubble-render`.
+- The x86 test in that folder used the installed executable's call bytes,
+  verified clean rejection of a mismatched site and tested the range edits.
+  Gameplay still needs the owner's verification. A `ground debris pool:` line
+  with a `b_debris_` name records the live pool distances, while the startup
+  line alone only confirms the patch was installed.
+
 ## Online references checked for authentic settings (Claude, 2026-12-05; no code change)
 
 **PhysX 2.x docs.** The 2.8.1 SDK help files (`PhysicsSDK.chm`, `PhysXDocumentation.chm`) and

@@ -204,6 +204,7 @@ static float    g_cfgStairRise   = 0.25f;            /* v89 StairRise: wanted st
 static float    g_cfgDustFallSize = 1.5f;            /* v89k [Effects] DustFallSize: x the dust fall's sprite size; v89q default 1.5 (owner's choice) */
 static int      g_cfgDustFall    = 1;                /* v89i [Effects] DustFall: 0 = no embassy dust fall (as without a PhysX card) */
 static int      g_cfgHitRange    = -1;               /* v89f [Effects] PhysXHitRange: bullet hits' PhysX effects up to N m (-1 game's 30 m, 0 any distance) */
+static int      g_cfgGroundDebrisRange = 0;          /* [Effects] GroundDebrisRange: minimum spawn distance for five rubble brushes, in metres */
 
 /* ── Experimental (v45): REAL fluid via NVIDIA PhysX 2.8.3 CPU solver ──
  * PhysX 2.3.3 (GRAW's SDK) only had fluids on the AGEIA PPU. 2.8.3 has a
@@ -1144,6 +1145,88 @@ static BOOL InstallEffSelHook() {
     ShimLog("effect selector hook installed at 0x%08X (PhysXHitRange %d%s; DustFall %d, DustFallSize x%.1f)", (DWORD)target, g_cfgHitRange,
             g_cfgHitRange < 0 ? ": the game's own" : g_cfgHitRange ? " m" : ": any distance", g_cfgDustFall, g_cfgDustFallSize);
     return TRUE;
+}
+
+/* GRAW 1.35 pools the placed b_debris units. Their distance records contain
+ * linear spawn/despawn radii in cm. The pooled update squares or compares these
+ * values itself. The non-pooled spawner has a different layout and is left alone. */
+static const char* const GroundDebrisBrushes[] = {
+    "b_debris_bricks", "b_debris_half_brick", "b_debris_pipe", "b_debris_stone", "b_debris_stone2"
+};
+static const DWORD GRAW_RVA_POOL_TYPE = 0x1502A0;
+static const DWORD GRAW_RVA_IDSTRING_TEXT = 0x00A000;
+typedef float* (__thiscall *PFN_PoolType)(void* types, const DWORD* id);
+typedef const BYTE* (__thiscall *PFN_IdStringText)(const DWORD* id);
+
+static int GroundDebrisBrushIndex(const BYTE* stringObject) {
+    const DWORD length = *(const DWORD*)(stringObject + 20);
+    const DWORD capacity = *(const DWORD*)(stringObject + 24);
+    if (length < 13 || length > 19 || capacity < length) return -1;
+    const char* name = capacity < 16 ? (const char*)stringObject + 4 : *(const char* const*)(stringObject + 4);
+    if (!name || memcmp(name, "b_debris_", 9) != 0) return -1;
+    for (int i = 0; i < _countof(GroundDebrisBrushes); i++)
+        if (strlen(GroundDebrisBrushes[i]) == length && memcmp(name, GroundDebrisBrushes[i], length) == 0) return i;
+    return -1;
+}
+
+static void RaiseGroundDebrisRange(float* radii, int brush) {
+    const float in = radii[0], out = radii[1];
+    const float target = 100.0f * g_cfgGroundDebrisRange;
+    static bool reported[_countof(GroundDebrisBrushes)] = {};
+    const bool valid = in > 0.0f && out >= in && out <= 100000.0f;
+    if (valid && in < target) {
+        radii[0] = target;
+        radii[1] = fmaxf(out, target + 300.0f);
+    }
+    if (!reported[brush] || (valid && in != radii[0])) {
+        reported[brush] = true;
+        ShimLog("ground debris pool: %s %.1f/%.1f m -> %.1f/%.1f m%s", GroundDebrisBrushes[brush],
+                in / 100.0f, out / 100.0f, radii[0] / 100.0f, radii[1] / 100.0f,
+                valid ? "" : " (missing or invalid stock distances)");
+    }
+}
+
+static float* __fastcall Hook_GroundDebrisType(void* types, void*, const DWORD* id) {
+    auto getType = (PFN_PoolType)(g_grawBase + GRAW_RVA_POOL_TYPE);
+    float* radii = getType(types, id);
+    __try {
+        auto getText = (PFN_IdStringText)(g_grawBase + GRAW_RVA_IDSTRING_TEXT);
+        const int brush = GroundDebrisBrushIndex(getText(id));
+        if (brush >= 0) RaiseGroundDebrisRange(radii, brush);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { }
+    return radii;
+}
+
+static void InstallGroundDebrisRange() {
+    if (!g_cfgGroundDebrisRange || !g_grawBase) return;
+    const DWORD sites[] = {0x1503A3, 0x150D87, 0x151137, 0x151B8D};  /* add, single viewer, multiple viewers, despawn */
+    const BYTE stringCode[] = {0x8B, 0x01, 0x8B, 0x15, 0x44, 0x40, 0xBC, 0};
+    BYTE* text = (BYTE*)(g_grawBase + GRAW_RVA_IDSTRING_TEXT);
+    DWORD protect[_countof(sites)];
+    int ready = 0;
+    __try {
+        if (memcmp(text, stringCode, sizeof(stringCode)) == 0) {
+            for (; ready < _countof(sites); ready++) {
+                BYTE* call = (BYTE*)(g_grawBase + sites[ready]);
+                if (call[0] != 0xE8 || sites[ready] + 5 + *(DWORD*)(call + 1) != GRAW_RVA_POOL_TYPE ||
+                    !VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, protect + ready)) break;
+            }
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { }
+    if (ready == _countof(sites)) for (DWORD site : sites) {
+        BYTE* call = (BYTE*)(g_grawBase + site);
+        *(DWORD*)(call + 1) = (DWORD)Hook_GroundDebrisType - (DWORD)(call + 5);
+        FlushInstructionCache(GetCurrentProcess(), call, 5);
+    }
+    /* Several sites share a page. Restore protection in reverse acquisition order. */
+    const bool installed = ready == _countof(sites);
+    while (ready > 0) {
+        --ready;
+        DWORD unused;
+        VirtualProtect((void*)(g_grawBase + sites[ready]), 5, protect[ready], &unused);
+    }
+    if (installed) ShimLog("ground debris pool: minimum range %d m (GRAW 1.35)", g_cfgGroundDebrisRange);
+    else ShimLog("ground debris pool: executable checks failed, keeping stock distances");
 }
 
 /* Find the floor under (x,y,z). Returns `fallback` on miss; sets *hitOut. */
@@ -9430,6 +9513,7 @@ static void LoadConfig(const char* exeDir) {
     GetPrivateProfileStringA("Effects", "DustFallSize", "", v, sizeof(v), ini);    /* v89k */
     if (v[0]) { float x = (float)atof(v); if (x >= 0.1f && x <= 50.0f) g_cfgDustFallSize = x; }
     { int r = GetPrivateProfileIntA("Effects", "PhysXHitRange", -1, ini); if (r >= -1 && r <= 1000) g_cfgHitRange = r; }   /* v89f */
+    { int r = GetPrivateProfileIntA("Effects", "GroundDebrisRange", 0, ini); if (r >= 0 && r <= 60) g_cfgGroundDebrisRange = r; }
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SharedParticleCap=%d SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
@@ -9461,7 +9545,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v117 for GRAW (optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v118 for GRAW (optional pooled ground debris distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
@@ -9478,6 +9562,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
          * attach: the render loop hasn't started yet. */
         InstallRenderHook();
         InstallEffSelHook();     /* v89f: bullet hits' PhysX effects: log the range check, PhysXHitRange */
+        InstallGroundDebrisRange();
 #if RAYLEARN_ENABLE
         InstallRayLearnHook();   /* diagnostic: log the game's own raycast setups */
 #endif
