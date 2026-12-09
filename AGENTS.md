@@ -112,6 +112,34 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v114: wider hand grenade spread, [Debris] HandGrenade switch (Claude, 2026-12-09)
+
+- Why: see the review note below. Against the original footage, v111's hand grenade ground
+  band was about 1.5x too short, and its flecks bunched at the impact instead of spreading
+  across the wall up to the awning.
+- `tools/hand-grenade-test` replays a 540 emitter on a flat floor, with and without a wall
+  behind it. Its fixture is generated from the current source by `make-fixture.py`, with
+  game rays swapped for the test level as in Codex's v112 fixture. Results:
+  - v111 is not low. Its 0.6 s height (z90 2.96 m at walls, 3.78 m on open ground) and
+    its 7.4 m peak are both above the launcher setup's (2.34 / 2.88 m, peak 3.9 m).
+  - The 0.37 sideways cut is what made it look small: the flecks rise but stay narrow.
+  - The launcher setup (full throw plus LauncherContact) spreads about 2x v111 and loses
+    the specks above the awning that v110 matched. That is too far the other way.
+  - Spread is linear in the sideways factor. 0.55 gives 1.49x v111 at 2.5 s (walls: r95
+    7.52 vs 5.06 m, along the wall 6.25 vs 4.20; open ground: 7.30 vs 4.91), with the same
+    height and peak.
+- v114 settings:
+  - `[Debris] HandGrenade=lift` (default): v110's 5.8 m/s² upward push plus
+    `HandGrenadeSpread` of the sideways throw (default 0.55; 0.37 = v111).
+  - `HandGrenade=launcher`: the launcher's throw and, with `LauncherContact=1`, its contact.
+  - `HandGrenade=general`: full throw, general contact (pre-v109).
+  - The `settings:` log line shows both values. Each hand grenade burst logs
+    `hand grenade burst N: lift setup, sideways 0.55`.
+- The review note's suggestion (default to the launcher setup) is superseded by this test.
+- Installed with `.v113` DLL and `PhysXShim.ini.v113` backups. The game ini gained
+  `HandGrenade=lift` and `HandGrenadeSpread=0.55`. Not yet play-tested. To compare, throw
+  from the same spot as `Recording 2026-12-08 232211.mp4` and check the band at +2.5 s.
+
 ## Review: hand grenade spread vs the original (Claude, 2026-12-09; no code change)
 
 - Same spot, timed from the flash (original `Screen Recording 2026-12-08 232208.mp4`, flash

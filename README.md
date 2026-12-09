@@ -147,6 +147,8 @@ line shows the values in use.
 | `Bounce` | 0 | How much debris bounces off the ground (0–1). 0 is like the card. |
 | `Damping` | 0.3 | How quickly debris slows down in the air and while sliding (0–5, per second). |
 | `LauncherContact` | 1 | In card mode, tune the launcher’s damping, static bounce and ground stickiness to the hardware footage. Set to 0 to use the general debris settings. |
+| `HandGrenade` | lift | Hand grenade debris in card mode. `lift` gives the flecks an upward push, so fine specks rise above head height as in the original footage, with `HandGrenadeSpread` of the sideways throw. `launcher` throws it like the launcher and uses `LauncherContact` (about twice v111’s spread, lower arc). `general` is the full throw with the general settings, as before v109. |
+| `HandGrenadeSpread` | 0.55 | Sideways throw with `HandGrenade=lift` (0.1–1). Higher spreads the flecks wider across walls and the ground. 0.37 was v111. |
 | `SettleSpeed` | 0.3 | A fleck on the ground slower than this (m/s) stops where it is. 0 = off. |
 | `CreepSpeed` | 1.0 | A slow fleck that a shallow slope keeps moving stops too, so debris doesn't drain into the road's dips. 0 = off. |
 | `SlideStickiness` | 0.1 | Stickiness on moving pieces mirrored into the debris scene (0–1). |

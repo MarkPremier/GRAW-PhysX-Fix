@@ -1,0 +1,6 @@
+fixture.cpp
+hg.exe
+*.obj
+*.lib
+*.exp
+hg-shim.log
