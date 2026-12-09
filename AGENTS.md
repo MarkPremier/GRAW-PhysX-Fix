@@ -112,6 +112,12 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v121: card debris lands on car roofs, [Debris] RaisedColliders (Claude, 2026-12-09)
+
+- v120f survey (one hand grenade next to a car, 182.3,-148.0): the car's roof and bonnet (0.6-1.4 m, 1-5 m east of the blast) were seen ONLY by the game's ground + sight rays: not in the 168-triangle bake, not in any level scene's static shapes, not in the preloaded mission triangles. Nearby scene[1] moving boxes (1.03 m and 0.80 m, z ~0.65) are not GRAW fluid-scene mirrors, so card debris (v94: GRAW mirrors only) does not follow them. Ray heights dropped ~0.2 m over 1.5 s, so the car moves after the blast.
+- `RaisedColumns28`: during the survey's first two passes (frames 1-17 and 40-56), each raised 1 m cell the burst lacks (ray normal z >= 0.7) is sampled at its four 0.5 m quarters; a quarter hitting an upward face 0.3-2.6 m above the floor that no burst collider covers gets a 0.5 x 0.5 m static box from floor+0.02 to the hit (convex hull with Gpu on). A GPU burst is refreshed once per pass that added columns. The survey runs when either RaisedSurvey or RaisedColliders is on; logging only with RaisedSurvey.
+- Departs from strict card authenticity (card mode had no ray-built colliders); default on at the owner's request (debris should land on cars). Known limits: static columns don't follow a car pushed by the blast; a standing soldier hit by a sight ray could get a column.
+
 ## v120b: GPU debris that actually runs on the GPU (Claude, 2026-12-09)
 
 - First game test of v120 (Gpu=1): 0 of 4 bursts ran on the GPU. Bake floors (`mNativeBakeFloor28`) and mirrored static shapes were both excluded, and nearly every card burst has one or the other.

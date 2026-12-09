@@ -197,6 +197,7 @@ static float GroundFriction28(float friction) {
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
 static int      g_cfgStyle       = 2;                /* Style: 0 ball (v48-v73), 1 stream (v58), 2 card (v74 default: GRAW's emitter as the card ran it) */
+static int      g_cfgRaised      = 1;                /* v121 [Debris] RaisedColliders: car tops etc. the game's rays see */
 static int      g_cfgSurvey      = 1;                /* v120c [Debris] RaisedSurvey: log raised surfaces per burst */
 static bool     g_cfgGpu         = false;            /* [Debris] Gpu: opt in to hardware fluids on verified triangle ground */
 static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the ground is the game's own level triangles (0 = v68 ray map) */
@@ -438,6 +439,7 @@ struct Survey28 {
     float hiZ; double ms;
     char note[6][120]; int nNote;
     char cells[160]; int nCells;     /* v120f: the first raised cells the burst lacks: (dx,dy) height */
+    int added;                       /* v121: raised columns added by this pass */
 };
 typedef struct Burst28 {
     int         fidx, bidx;      /* for the log: game fluid index, burst number */
@@ -449,6 +451,7 @@ typedef struct Burst28 {
     bool        gpu28;
     int         mGpuBoxHulls28;  /* v120b: boxes added as convex hulls for GPU contact */
     DWORD       mSurveyT028;     /* v120c: when the raised-surface survey first ran */
+    int         mRaisedCols28;   /* v121: 0.5 m columns added under raised surfaces the burst lacked */
     Survey28    mSurvey28;       /* v120d: spread over frames */
     void*       nativeEmitter28;
     const DummyEmitter* sourceEmitter28;
@@ -8212,16 +8215,44 @@ static float SurveyLevelTop28(const Burst28* f, float x, float y, float floorZ, 
     }
     return top;
 }
+/* v121 ([Debris] RaisedColliders, default on): GRAW's cars are not in the level triangles, the
+ * level's static shapes or (always) the bake, and card debris only follows GRAW's own mirrors, so a
+ * car's roof and bonnet were missing and flecks fell through them (v120f survey: 0.6-1.4 m surfaces
+ * seen only by the game's ground + sight rays). A raised 1 m cell the burst lacks is sampled at its
+ * four 0.5 m quarters; each quarter whose ray meets an upward face 0.3-2.6 m above the floor gets a
+ * 0.5 x 0.5 m static box from the floor to that face. On the GPU the fluid is rebuilt to see them. */
+static int RaisedColumns28(Burst28* f, float cx, float cy, float floorZ) {
+    if (!g_cfgRaised || g_cfgStyle != 2 || f->authored28 || !f->scene28) return 0;
+    int added = 0;
+    for (int q = 0; q < 4; q++) {
+        const float x = cx + (q & 1 ? 0.25f : -0.25f), y = cy + (q & 2 ? 0.25f : -0.25f);
+        float pt[3], nn[3];
+        if (!GrawRaySeg(x, y, floorZ + 4.0f, x, y, floorZ - 0.5f, pt, nn)) continue;
+        const float hz = pt[2];
+        if (nn[2] < 0.7f || hz <= floorZ + 0.3f || hz > floorZ + 2.6f) continue;
+        float mz;
+        if (f->mesh28 && f->mTri28 && f->mNTri28 && MeshDownZ28(f, x, y, &mz) && fabsf(mz - hz) <= 0.12f) continue;
+        if (MeshOnShape28(f, x, y, hz) || SurveyRecHas28(f, x, y, hz - 0.02f)) continue;
+        const float bottom = floorZ + 0.02f;
+        const float c[3] = { x - f->o28x, 0.5f * (bottom + hz) - f->o28z, y - f->o28y };
+        const float h[3] = { 0.25f, 0.5f * (hz - bottom), 0.25f };
+        g_kind28 = 0; g_cell28 = -1; g_noSBox28 = 1;
+        if (AddBox28(f, c, h, NULL)) added++;
+        g_noSBox28 = 0;
+    }
+    f->mRaisedCols28 += added;
+    return added;
+}
 static void SurveyRaised28(DummyFluid* fl, Burst28* f, bool begin) {
     Survey28* S = &f->mSurvey28;
     if (begin) {
-        if (!g_cfgSurvey || g_cfgStyle != 2 || f->authored28) return;
+        if ((!g_cfgSurvey && !g_cfgRaised) || g_cfgStyle != 2 || f->authored28) return;
         memset(S, 0, sizeof(*S));
         S->row = 0; S->startFrame = f->frames28; S->hiZ = -1e30f;
         if (!f->mSurveyT028) f->mSurveyT028 = GetTickCount();
         return;
     }
-    if (!g_cfgSurvey || S->row < 0 || S->row >= SURVEY28_N || !S->startFrame) return;
+    if (S->row < 0 || S->row >= SURVEY28_N || !S->startFrame) return;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
     const float floorZ = f->mFloor28;
     const unsigned __int64 saved = g_slotMask;
@@ -8248,6 +8279,7 @@ static void SurveyRaised28(DummyFluid* fl, Burst28* f, bool begin) {
         const bool hasRec = !hasTri && !hasShp && SurveyRecHas28(f, x, y, hz);
         const bool has = hasTri || hasShp || hasRec;
         S->tri += hasTri; S->shp += hasShp; S->rec += hasRec; S->none += !has;
+        if (!has && gz > -1e29f && nn[2] >= 0.7f && S->startFrame < 360) S->added += RaisedColumns28(f, x, y, floorZ);   /* v121 */
         if (!has && S->nCells < 10) {
             const int left = (int)sizeof(S->cells) - (int)strlen(S->cells);
             if (left > 16) _snprintf(S->cells + strlen(S->cells), left - 1, " (%d,%d) %.2f", i, j, hz);
@@ -8280,6 +8312,8 @@ static void SurveyRaised28(DummyFluid* fl, Burst28* f, bool begin) {
     if (++S->row < SURVEY28_N) return;
     S->map[S->m - 1] = 0;
     S->row = -1;
+    if (S->added && f->gpu28) f->mNativeFluidRefresh28 = true;   /* v121: hardware fluids miss shapes added later */
+    if (!g_cfgSurvey) return;
     /* flecks within the survey: settled (drawn where they stopped) up high / on the floor, still
      * moving, and the highest one now (world) */
     int high = 0, low = 0, moving = 0; float top = -1e30f;
@@ -8298,11 +8332,11 @@ static void SurveyRaised28(DummyFluid* fl, Burst28* f, bool begin) {
     ShimLog("  fluid[%d] burst %d: raised-surface survey from frame %u (%lu ms in): %d of %d cells have something above the floor (%.2f), "
             "highest %.2f; seen by game rays %d, in GRAW's bake %d, in a level static shape %d; the burst has %d "
             "(%d triangles, %d mirrored shapes, %d colliders), lacks %d; %d rays missed; flecks within %d m: %d settled raised, "
-            "%d settled on the floor, %d moving, highest %.2f; GPU %s; %.1f ms over %d frames",
+            "%d settled on the floor, %d moving, highest %.2f; GPU %s; %d raised columns added (%d this burst); %.1f ms over %d frames",
             f->fidx, f->bidx, S->startFrame, GetTickCount() - f->mSurveyT028, S->raised, SURVEY28_N * SURVEY28_N, floorZ,
             S->raised ? S->hiZ : floorZ, S->rayN, S->bakeN, S->lvlN, S->tri + S->shp + S->rec, S->tri, S->shp, S->rec,
             S->none, S->miss, SURVEY28_R, high, low, moving, top > -1e29f ? top : floorZ, f->gpu28 ? "yes" : "no",
-            S->ms, SURVEY28_N);
+            S->added, f->mRaisedCols28, S->ms, SURVEY28_N);
     if (S->raised) ShimLog("  fluid[%d] burst %d:   map (north up, 1 m cells, + blast; g ray, b bake, l level shape, a bake+level; capital = the burst has it): %s", f->fidx, f->bidx, S->map);
     for (int k = 0; k < S->nNote; k++) ShimLog("  fluid[%d] burst %d:   %s", f->fidx, f->bidx, S->note[k]);
     if (S->nCells) ShimLog("  fluid[%d] burst %d:   raised cells the burst lacks (m east, m north) height:%s", f->fidx, f->bidx, S->cells);
@@ -9763,6 +9797,8 @@ static const char* k_iniTemplate =
     "; 1 = run grenade debris on an NVIDIA GPU (32-bit CUDA) when it lands on verified level\n"
     "; triangles; other bursts, and PCs without GPU PhysX, stay on the CPU (experimental)\n"
     "Gpu=0\n"
+    "; 1 = grenade debris lands on car roofs and other raised surfaces the game's own rays see\n"
+    "RaisedColliders=1\n"
     "; per-step stickiness on flying chunks (0-1)\n"
     "SlideStickiness=0.1\n"
     "; a fleck on the ground slower than this (m/s) stops where it is (v72; 0 = off)\n"
@@ -9845,6 +9881,7 @@ static void LoadConfig(const char* exeDir) {
     g_cfgLauncherContact = GetPrivateProfileIntA("Debris", "LauncherContact", 0, ini) != 0;
     g_cfgGpu = GetPrivateProfileIntA("Debris", "Gpu", 0, ini) != 0;                       /* v120 */
     g_cfgSurvey = GetPrivateProfileIntA("Debris","RaisedSurvey",1,ini);
+    g_cfgRaised = GetPrivateProfileIntA("Debris","RaisedColliders",1,ini);
     GetPrivateProfileStringA("Debris", "HandGrenade", "lift", v, sizeof(v), ini);   /* v114 */
     g_cfgHandGrenade = !_stricmp(v, "launcher") ? 0 : !_stricmp(v, "general") ? 2 : 1;
     GetPrivateProfileStringA("Debris", "HandGrenadeSpread", "", v, sizeof(v), ini);
@@ -9874,7 +9911,7 @@ static void LoadConfig(const char* exeDir) {
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SharedParticleCap=%d SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f LauncherContact=%d HandGrenade=%s HandGrenadeSpread=%.2f Gpu=%d SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f LauncherContact=%d HandGrenade=%s HandGrenadeSpread=%.2f Gpu=%d RaisedColliders=%d SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSharedParticleCap, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
@@ -9882,7 +9919,7 @@ static void LoadConfig(const char* exeDir) {
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_DYN_FRICTION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
             g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, (int)g_cfgLauncherContact,
-            g_cfgHandGrenade == 1 ? "lift" : g_cfgHandGrenade == 2 ? "general" : "launcher", g_cfgHandSpread, (int)g_cfgGpu, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
+            g_cfgHandGrenade == 1 ? "lift" : g_cfgHandGrenade == 2 ? "general" : "launcher", g_cfgHandSpread, (int)g_cfgGpu, g_cfgRaised, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
             g_cfgChunkBounce, g_cfgStepRate, g_cfgStyle == 2 ? "card" : g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgCardFill, g_cfgStairs, g_cfgStairRise, g_cfgProfile, g_cfgTrace);
 }
 
@@ -9902,7 +9939,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v120f for GRAW (raised-surface survey per burst from game rays, the bake and level shapes, 17 x 17 m, a row a frame, with the shapes near the blast; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v121 for GRAW (card debris lands on car roofs and other raised surfaces the game's rays see, [Debris] RaisedColliders; raised-surface survey per burst, 17 x 17 m, a row a frame; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
