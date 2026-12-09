@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from collision_export import BOX_FACES, CORNERS, points_in_scene, snapshot
+from collision_export import BOX_FACES, CORNERS, bake_fingerprint, points_in_scene, read_bake, snapshot
 
 WORLD_LAYERS = ("static", "small_static", "static_addon")
 LIVE_SLOTS = {"13", "28"}
@@ -501,6 +501,30 @@ def align_recording(triangles, placements, recording, emitter, age):
     return best
 
 
+def validate_preload_bake(comparison, path):
+    samples = comparison["samples"]
+    near = sum(sample["match"] for sample in samples[:5])
+    far = sum(sample["match"] for sample in samples[5:])
+    mismatches = sum(not sample["match"] and
+                     (sample["recorded_m"] is not None or sample["export_m"] is not None) for sample in samples)
+    if near < 3 or far < 5 or mismatches > 2:
+        raise ValueError(f"Recorded floor at emitter {comparison['emitter']} fails mission preload checks")
+    read_bake(path, np.array(comparison["origin_m"]))
+    return bake_fingerprint(path)
+
+
+def write_mission_preload(path, mission, triangles, bakes):
+    if not 0 < len(triangles) <= 1_200_000 or np.max(np.abs(triangles)) > 2048:
+        raise ValueError("Mission mesh exceeds the runtime preload bounds")
+    if not 0 < len(bakes) <= 16:
+        raise ValueError("A mission preload can cover up to 16 distinct bakes")
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<4sIII", b"PXM1", len(triangles), len(bakes), int(mission[-2:])))
+        for key, count in bakes:
+            stream.write(struct.pack("<QII", key, count, 0))
+        np.asarray(triangles, dtype="<f4").tofile(stream)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, required=True)
@@ -511,12 +535,17 @@ def main():
                         help="Compare with recorded world-space triangles around a blast, in metres")
     parser.add_argument("--match-recording", nargs=2, action="append", default=[], metavar=("RECORDING", "EMITTER"),
                         help="Match recorded static PhysX geometry to the mission before comparing floors")
+    parser.add_argument("--preload-bake", nargs=3, action="append", default=[],
+                        metavar=("RECORDING", "EMITTER", "BAKE"),
+                        help="Write runtime mission collision for a bake from this verified recording and emitter")
     parser.add_argument("--age", type=float, default=3.5, help="Seconds of recording to include after the emitter")
     args = parser.parse_args()
 
     mission = args.mission.lower()
     if not re.fullmatch(r"mission[0-9]{2}", mission):
         parser.error("--mission must be a campaign folder such as mission09")
+    if args.preload_bake and not 1 <= int(mission[-2:]) <= 11:
+        parser.error("--preload-bake requires a campaign mission between mission01 and mission11")
     try:
         with ExitStack() as opened:
             entries = {}
@@ -535,16 +564,28 @@ def main():
             comparisons.append(compare_capture(triangles, reference, origin))
         if not 0 <= args.age <= 60:
             raise ValueError("--age must be between 0 and 60 seconds")
-        for recording, emitter in args.match_recording:
+        matches = {}
+        for recording, emitter, *_ in (*args.match_recording, *args.preload_bake):
             if int(emitter) < 1:
                 raise ValueError("Emitter numbers start at 1")
-            comparisons.append(align_recording(triangles, units, Path(recording), int(emitter), args.age))
+            key = (Path(recording).resolve(), int(emitter))
+            if key not in matches:
+                matches[key] = align_recording(triangles, units, *key, args.age)
+        comparisons.extend(matches.values())
+        bakes = {}
+        for recording, emitter, bake in args.preload_bake:
+            key = (Path(recording).resolve(), int(emitter))
+            bakes[validate_preload_bake(matches[key], Path(bake))] = {"file": Path(bake).name,
+                                                                     "emitter": int(emitter)}
         args.out.mkdir(parents=True)
         np.savez_compressed(args.out / "collision.npz", triangles=triangles)
         bounds = [triangles.min(axis=(0, 1)).tolist(), triangles.max(axis=(0, 1)).tolist()]
         report = {"mission": mission, "world": args.world, "units": len(units),
                   "triangles": len(triangles), "bounds_m": bounds, "placements": counts,
                   "issues": dict(issues.most_common()), "comparisons": comparisons}
+        if bakes:
+            write_mission_preload(args.out / f"{mission}.bin", mission, triangles, bakes)
+            report["preload_bakes"] = list(bakes.values())
         for name, content in (("coverage.json", report), ("placements.json", units)):
             (args.out / name).write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
     except (OSError, ET.ParseError, KeyError, ValueError, struct.error) as error:

@@ -11,6 +11,7 @@
  *
  * Triangles are 9 floats (a, b, c), metres, Z up. */
 #pragma once
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,8 @@ static int LmGridRange(const LmGrid* g, float x0, float y0, float x1, float y1, 
 }
 
 /* Buckets of `cell` m over [lox, hix) x [loy, hiy); triangles are clipped to it. 0 = out of memory. */
-static int LmGridBuild(LmGrid* g, const float* tri, int n, float lox, float loy, float hix, float hiy, float cell) {
+static int LmGridBuild(LmGrid* g, const float* tri, int n, float lox, float loy, float hix, float hiy, float cell,
+                       int maxRefs = INT_MAX / (int)sizeof(int)) {
     memset(g, 0, sizeof(*g));
     g->lo[0] = lox; g->lo[1] = loy; g->cell = cell;
     g->w = (int)ceilf((hix - lox) / cell); g->h = (int)ceilf((hiy - loy) / cell);
@@ -64,6 +66,7 @@ static int LmGridBuild(LmGrid* g, const float* tri, int n, float lox, float loy,
     g->start = (int*)calloc(nb + 1, sizeof(int));
     int* cur = (int*)malloc(nb * sizeof(int));
     if (!g->start || !cur) { free(cur); LmGridFree(g); return 0; }
+    int remaining = maxRefs;
     for (int pass = 0; pass < 2; pass++) {
         for (int t = 0; t < n; t++) {
             const float* a = tri + t * 9;
@@ -74,6 +77,10 @@ static int LmGridBuild(LmGrid* g, const float* tri, int n, float lox, float loy,
             }
             int i0, j0, i1, j1;
             if (!LmGridRange(g, x0, y0, x1, y1, &i0, &j0, &i1, &j1)) continue;
+            if (pass == 0) {
+                remaining -= (i1 - i0 + 1) * (j1 - j0 + 1);
+                if (remaining < 0) { free(cur); LmGridFree(g); return 0; }
+            }
             for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) {
                 const int b = j * g->w + i;
                 if (pass == 0) g->start[b + 1]++; else g->idx[cur[b]++] = t;

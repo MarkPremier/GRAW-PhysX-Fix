@@ -144,6 +144,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   normal collision path in the game. Follow-up load tests need mission
   identification and checks outside the recorded areas.
 
+## v117 skips collapsed bake faces and pilots mission preload (2026-12-09)
+
+- The three failed convex cooks from the latest capture came from collapsed
+  bake triangles. `MeshBegin28` filters a face when its shortest 3D altitude
+  is at most 0.05 mm. It repeats the check after strip clipping. The fourth
+  burst replay skipped all three and logged zero cooking failures. The 100 mm
+  kerb, wall and open ground seam checks still passed.
+- `mission_collision.py --preload-bake` writes a world-space `PXM1` file for
+  captured bake fingerprints that passed the offline floor check. The shim
+  indexes optional `PhysXMissionCollision/missionNN.bin` files at SDK startup.
+  A burst requires a unique match to its current raw bake and agreement with
+  17 local live-floor samples before choosing the export. Mission selection
+  is made for each burst. The older single-export format remains supported.
+- The x86 replay in `%TEMP%/graw-v117-review/cold` started with a fresh SDK
+  and replayed Mission 01, Guardrail IX, then Mission 01 again in one process.
+  Five bursts used the native mission floor on initial setup in 2.6–5.2 ms
+  with no deferred floor switch. A 40 cm shift in reference ground forced the
+  normal path even with a matching bake. The pilot is limited to the registered
+  bake variants. A cold in-game load and mission switch still need owner checks.
+- Installed the v117 backend and the two optional mission files in the local
+  game directory. The recorder wrapper and INI are untouched. Use
+  `PhysXLoader.real.dll.v116` for rollback.
+
 ## v116 refreshes native collision during a burst (2026-12-09)
 
 - The v115 playtest at 21:03 had four verified native-ground bursts.

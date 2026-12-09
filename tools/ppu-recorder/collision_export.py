@@ -321,6 +321,19 @@ class Obj:
         self.index += len(vertices)
 
 
+def bake_fingerprint(path):
+    raw = path.read_bytes()
+    if len(raw) < 20:
+        raise ValueError(f"Truncated bake: {path.name}")
+    triangles, = struct.unpack_from("<I", raw, 16)
+    if not 0 < triangles < 200_000 or len(raw) != 20 + 36 * triangles:
+        raise ValueError(f"Invalid bake for preload: {path.name}")
+    key = 14695981039346656037
+    for byte in raw[20:]:
+        key = ((key ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return key, triangles
+
+
 def export_level_preload(path, level, shift, meshes, bakes):
     parts = []
     for actor in level.actors.values():
@@ -339,17 +352,7 @@ def export_level_preload(path, level, shift, meshes, bakes):
     if not parts:
         raise ValueError("The level scene has no static triangle meshes.")
     vertices = np.asarray(np.concatenate(parts), dtype="<f4")
-    fingerprints = {}
-    for bake in bakes:
-        raw = bake.read_bytes()
-        bake_triangles, = struct.unpack_from("<I", raw, 16)
-        if not 0 < bake_triangles < 200_000 or len(raw) != 20 + 36 * bake_triangles:
-            raise ValueError(f"Invalid bake for preload: {bake.name}")
-        fingerprint = 14695981039346656037
-        for byte in raw[20:]:
-            fingerprint = ((fingerprint ^ byte) * 1099511628211) & ((1 << 64) - 1)
-        fingerprints[fingerprint, bake_triangles] = None
-    keys = list(fingerprints)
+    keys = list(dict.fromkeys(bake_fingerprint(bake) for bake in bakes))
     if len(keys) > 16:
         raise ValueError("A preload can cover up to 16 distinct bakes.")
     primary, *extra = keys

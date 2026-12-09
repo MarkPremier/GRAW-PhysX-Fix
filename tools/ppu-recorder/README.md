@@ -174,6 +174,19 @@ triangles across several distinct placements. A capture of the wrong mission
 fails before the tool writes export files. The report separates matching
 recorded heights from sites where the captured collision had no surface.
 
-This is an offline export. The shim still accepts the verified preload format
-described above. Mission 01 and Guardrail IX exports have passed replay checks
-at recorded locations. Coverage outside those locations still needs testing.
+To make an optional runtime preload, provide the recorder file, emitter number,
+and raw `PhysXBake` file from the same game session. Repeat `--preload-bake` to
+register more bake variants for the mission.
+
+    python mission_collision.py --game "C:/Games/GRAW" --mission mission09 --out mission09-test --preload-bake PhysXRecord-20261208-164704.bin 7 PhysXBake-7.bin
+
+Copy the resulting `mission09.bin` to `PhysXMissionCollision` beside the game
+executable. The shim loads these optional files at PhysX startup. It selects a
+mission only when the current bake matches a registered fingerprint and the
+export agrees with live floor rays. In that case, the native ground mesh is
+created before particles spawn. An unfamiliar bake or a failed floor check uses
+the ordinary collision path. The standalone `PhysXLevelCollision.bin` format
+described above is still supported.
+
+Mission 01 and Guardrail IX exports have passed replay checks at captured
+locations. Coverage outside those locations still needs testing.
