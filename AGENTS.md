@@ -1101,6 +1101,16 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
   Gameplay still needs the owner's verification. A `ground debris pool:` line
   with a `b_debris_` name records the live pool distances, while the startup
   line alone only confirms the patch was installed.
+- The owner's 22:14 trace confirmed that all eight bricks and pipes beside
+  wrecked van 387 were active by 34.33 m and stayed enabled through repeated
+  crossings of the visible cutoff between about 13 and 17 m. The shared
+  `brush_debris` material uses `<clip_plane value="0 0 -1 1500"/>`.
+  The local install now overrides that plane to 3800 cm in both source and
+  compiled `Local/english/objects/brush/debris/materials.xml` files. The
+  `concrete_debris` material keeps its stock definition. The active backend
+  is normal v118 with `GroundDebrisRange=35`. The trace build and session log
+  are archived under `%TEMP%/graw-rubble-render/trace-v118`. Visual verification
+  of the material override is pending.
 
 ## Online references checked for authentic settings (Claude, 2026-12-05; no code change)
 
