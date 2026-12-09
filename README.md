@@ -149,7 +149,7 @@ line shows the values in use.
 | `LauncherContact` | 1 | In card mode, use the launcher contact profile fitted to hardware footage. It uses GRAW’s 0.60 damping and CPU solver values for static bounce and stickiness. Set to 0 to use the general debris settings. |
 | `HandGrenade` | lift | Hand grenade debris in card mode. `lift` uses an upward acceleration and horizontal spread fitted to hardware footage. `launcher` uses the launcher’s throw and contact profile. `general` uses the full throw with the general debris settings. |
 | `HandGrenadeSpread` | 0.55 | Sideways throw with `HandGrenade=lift` (0.1–1). Higher spreads the flecks wider across walls and the ground. 0.37 was v111. |
-| `RaisedColliders` | 1 | Grenade and launcher debris also collides with raised surfaces the game's own rays find near the blast, such as car roofs and bonnets, which are missing from the level data the debris otherwise uses. Built from 0.5 m boxes. |
+| `RaisedColliders` | 0 | Not on the original card (off keeps it authentic). Set to 1 and grenade and launcher debris also collide with raised surfaces the game's own rays find near the blast, such as car roofs and bonnets, which are missing from the level data the debris otherwise uses. Built from 0.5 m boxes. |
 | `Gpu` | 0 | Experimental. Set to 1 to run grenade and launcher debris on an NVIDIA GPU (one that still runs 32-bit CUDA) when the burst lands on verified level triangles. Other bursts, and PCs without GPU PhysX, stay on the CPU. The log says where each burst ran. |
 | `SettleSpeed` | 0.3 | A fleck on the ground slower than this (m/s) stops where it is. 0 = off. |
 | `CreepSpeed` | 1.0 | A slow fleck that a shallow slope keeps moving stops too, so debris doesn't drain into the road's dips. 0 = off. |

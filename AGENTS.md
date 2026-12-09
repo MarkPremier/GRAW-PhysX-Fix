@@ -112,6 +112,11 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v121b: car-roof columns and the survey off by default (Claude, 2026-12-09)
+
+- v121 game test: 20/15/48 columns added, the car cells turned to colliders, but only 2-5 flecks per burst settled up high. The owner chose authenticity: `RaisedColliders` and `RaisedSurvey` now default to 0 (code, INI template, README). Both stay available.
+- Owner asked whether the grenade flecks leave the ground fast enough. Current: STREAM of 1800 at the emitter's 4000/s (0.45 s to emit, as GRAW authored), each at `SpeedCap` 8.64 m/s = the card's own motion limit (restPPM 50, motionLimitMultiplier 3.6, 120 Hz) and the owner's PPU video; GRAW's emitter asks for 540 (5.4 m/s). Faster would exceed what the card could do.
+
 ## v121: card debris lands on car roofs, [Debris] RaisedColliders (Claude, 2026-12-09)
 
 - v120f survey (one hand grenade next to a car, 182.3,-148.0): the car's roof and bonnet (0.6-1.4 m, 1-5 m east of the blast) were seen ONLY by the game's ground + sight rays: not in the 168-triangle bake, not in any level scene's static shapes, not in the preloaded mission triangles. Nearby scene[1] moving boxes (1.03 m and 0.80 m, z ~0.65) are not GRAW fluid-scene mirrors, so card debris (v94: GRAW mirrors only) does not follow them. Ray heights dropped ~0.2 m over 1.5 s, so the car moves after the blast.
