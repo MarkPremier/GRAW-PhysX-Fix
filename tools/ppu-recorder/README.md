@@ -148,3 +148,25 @@ With v104 and later, the first blast can use the export when the loaded level
 triangles identify the level and live ground checks pass. Look for
 `level preload verified against live ground` and `native triangle mesh` in
 `PhysXShim.log`. Standard installation works without this file.
+
+## Mission collision pilot
+
+`mission_collision.py` reads a local GRAW PC installation. It resolves the
+mission's placed units to the mesh and box shapes specified by their physics
+bodies. It uses the patch bundle over the base bundle and reports unresolved
+units, unsupported shapes and placements reserved for live collision.
+
+    python mission_collision.py --game "C:/Games/GRAW" --mission mission09 --out mission09-collision
+
+The output includes world-space triangles in `collision.npz`, the source and
+triangle ranges for each placement in `placements.json`, and the counts and
+problems in `coverage.json`. Use `--world world_ni` for that mission variant.
+To measure against captured geometry, add `--compare X Y Z REFERENCE_F32` per
+blast. The origin and the reference vertices use world metres and Z up.
+The reference contains consecutive little-endian float32 XYZ points, three
+points per triangle, including any recorded fixed box faces. The comparison
+reports agreement within 2.5 cm at 17 sites around each blast.
+
+This is an offline export. The shim still accepts the verified preload format
+described above. The Guardrail IX pilot differed from recorded ground and
+roof heights, so it requires further validation before use in-game.

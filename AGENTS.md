@@ -112,6 +112,22 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## Mission collision export pilot (2026-12-09)
+
+- `tools/ppu-recorder/mission_collision.py` reads GRAW's base and patch
+  bundles and resolves mission placements to authored fixed meshes and
+  box collision. The output records source assets, unsupported shapes
+  and missing placements. The exporter also ran on mission08 and mission11.
+- The mission09 pilot in `Documents/GRAW-PhysX-Captures/mission09-collision-export`
+  has 536,372 triangles. Against the four v114b recorder fixtures, it
+  matched 5, 7, 4 and 5 of the 17 recorded heights within 2.5 cm.
+  Several tall surfaces differed by metres. The export had an unresolved
+  main static placement, a partial one and incomplete small scenery.
+- The pilot is for offline comparison. It does not generate a runtime
+  preload, and no game files were changed. Check the editor placement
+  transform and GRAW's runtime collision selection before considering
+  a level-wide preload. Verify walls and kerbs alongside floor heights.
+
 ## v115 uses native ground across continuous paving (2026-12-09)
 
 - GRAW exposes local collision as its PhysX scenes load. Prefer verified live
