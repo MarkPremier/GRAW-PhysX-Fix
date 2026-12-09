@@ -112,6 +112,60 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## Handoff: optional GPU debris fluids (Claude, 2026-12-09; no shim change)
+
+The owner asked for this as a note for Codex. It is not a task to start unasked. Run the
+probe first: `tools/gpu-fluid-probe` (commit `576776b`). Its README has the numbers.
+
+**Finding.** The installed 2.8.3 core (2.8.3.46) runs the debris fluid on the owner's
+RTX 4080 SUPER, with no new runtime or headers. The GPU fluid runs the same solver:
+
+- Across hand, launcher and general setups on flat, kerb and 12,960-triangle mesh ground,
+  r50, r90, r95, the furthest fleck, the 95th-percentile height, the share on the ground
+  and the share moving all match the CPU within 0.01 m and 0.1%.
+- One burst on mesh ground costs 0.45 ms a step against 1.2 ms (launcher 0.41 against 1.8).
+- Four overlapping bursts cost 1.9 ms against 4.9 ms. 4 x 30,000 flecks cost 6.7 ms
+  against 58.5 ms.
+
+The gain is headroom (more flecks, overlapping blasts, finer steps), not a different look.
+
+**What a `[Debris] Gpu=0/1` switch would change (default 0):**
+
+1. **SDK** (`sdkd` near `PhysXLoader.cpp:1375`):
+   - `sdkd[4]` = 2 (`NX_SDKF_PER_SCENE_BATCHING`) instead of 1 (`NX_SDKF_NO_HARDWARE`).
+   - `sdkd[5]` = 32 (`gpuHeapSize`, MB). The shim passes 0 today.
+   - `sdkd[6]` = `0xffffffff` (`meshCacheSize`, the SDK default).
+   - Then check the SDK's `getHWVersion` (vtable slot 31, destructor at 0). A result of 0
+     means no GPU: log it and keep CPU fluids.
+2. **Fluid flags** (`U28(fd, 0x13C) = 0x09` in the card fluid setup): use `0x19` when the
+   switch is on and the SDK has a GPU.
+   - After `createFluid`, read back `getFlag(0x10)` (fluid slot 57). If it is false, the
+     fluid is on the CPU: log it and carry on.
+   - Decide separately whether authored effects (`EffectFluidDesc28`) should follow.
+   - Scenes stay `NX_SIMULATION_SW` (BoS-PhysX-Fix does the same with 2.8.4).
+3. **The blocker is contact flags.** `HasParticleGroundContact28` reads
+   `NX_FP_COLLISION_WITH_STATIC` (bit 0):
+   - On triangle meshes the GPU sets it like the CPU does.
+   - On static boxes it is missing or partial: one flat box gives 0% (CPU 100%); the
+     two-box kerb gives 26–28%.
+   - Card ground also uses mirrored primitive shapes, plus the safety ground plane, which
+     was not tested. Flecks resting on those would lose the contact signal that v106
+     settling and the later late-ground code rely on.
+   - Options: cook those shapes as triangle meshes in GPU mode, or fall back to a
+     position and velocity test there.
+   - Also check that `contactNormals28` are filled on the GPU. The probe only counted the flag.
+4. **Fallback.** CPU stays the default and the fallback. AMD has no CUDA. RTX 50 cards
+   reportedly dropped 32-bit CUDA, which is not verified here.
+
+**Untested, to check before a release:**
+
+- Moving (kinematic) chunks, and the `ChunkCollision` contact values.
+- Per-blast scene create/release while graw.exe runs with its 2.3.3 core loaded.
+- Stepping on a background thread with `NX_SF_SIMULATE_SEPARATE_THREAD` (0x4).
+- Whether each tick still gets that step's particle buffers in time for the draw-time
+  ground corrections. The probe waited for every step.
+- GPU memory with many small scenes, and the `SharedParticleCap` pool.
+
 ## Mission collision export and replay (2026-12-09)
 
 - `tools/ppu-recorder/mission_collision.py` resolves placed units to authored
