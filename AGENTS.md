@@ -112,6 +112,33 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v114b: log why native level ground was not used (Claude, 2026-12-09)
+
+- v114 test (one minute, 3 hand grenades at new spots, bakes at x 170-195, y -175..-90):
+  the scorecard showed 0 of 3 on native ground, all bake plus level prisms. The lifted
+  flecks were small (peak 9.1 cm, about 11k draws; v106 had 27.5 cm and about 150k).
+- Why none went native:
+  - The preload file covers only its 2 exported bakes.
+  - Live native ground needs `how == 6` (offset from GRAW's mirrored shapes) and then
+    `CardCheckLiveLevelFloor28`. Burst 1's offset came from ground-ray fitting (how 4)
+    and burst 3's from an earlier blast (how 5), so neither was tried at the start.
+  - Burst 2 was aligned from mirrors (how 6) and failed the check silently.
+  - The colonnade exclusion (`mOpenWalkway28`, y -258) doesn't apply here.
+- Suspicion, unconfirmed: near a wall, several of the 17 samples (out to 12 m) land on the
+  building. There, `CardGroundRay28`'s ground-slot ray and the level's roof triangles
+  disagree, so the 3rd mismatch fails the check.
+- v114b adds logging only; the verdict is unchanged:
+  - A failed check logs `live level ground NOT verified (reason): ... samples [..]` with
+    one code per sample: `=` agree, `x` differ, `L` only level hit, `G` only game ray hit,
+    `.` neither. Each mismatch is also listed with both heights relative to the blast floor.
+  - The sample loop no longer stops at the 3rd mismatch, so up to 17 game rays are used
+    (the same as a passing check).
+  - When the offset didn't come from mirrors, the log says `native ground not tried at the
+    start` and names the source.
+- Installed with `.v114` as the rollback. Next: one more play test, then decide from the
+  sample codes whether the check should ignore samples well above the floor or switch
+  the ray mask.
+
 ## v114: wider hand grenade spread, [Debris] HandGrenade switch (Claude, 2026-12-09)
 
 - Why: see the review note below. Against the original footage, v111's hand grenade ground
