@@ -197,6 +197,7 @@ static float GroundFriction28(float friction) {
 static int      g_cfgProfile     = 0;                /* v51 [Diagnostics] Profile: sample where the time goes */
 static int      g_cfgTrace       = 0;                /* v51 [Diagnostics] PhysXTrace: count the game's PhysX calls */
 static int      g_cfgStyle       = 2;                /* Style: 0 ball (v48-v73), 1 stream (v58), 2 card (v74 default: GRAW's emitter as the card ran it) */
+static bool     g_cfgGpu         = false;            /* [Debris] Gpu: opt in to hardware fluids on verified triangle ground */
 static int      g_cfgMesh        = 1;                /* v69 LevelMesh: the ground is the game's own level triangles (0 = v68 ray map) */
 static int      g_cfgCardFill    = 1;                /* v86 CardFill: card mode fills the bake's holes with level ground */
 static int      g_cfgStairs      = 1;                /* v89 Stairs: card mode steps the ramps GRAW's physics has for stairs */
@@ -432,6 +433,7 @@ typedef struct Burst28 {
     int         dead28;          /* all particles expired: stop stepping  */
     void*       scene28;
     void*       fluid28;
+    bool        gpu28;
     void*       nativeEmitter28;
     const DummyEmitter* sourceEmitter28;
     unsigned    sourceSerial28;
@@ -1339,6 +1341,8 @@ static Shim28Stream g28Stream;
 static HMODULE g28Core  = NULL;
 static void*   g28Sdk   = NULL;
 static int     g28State = 0;    /* 0 untried, 1 ready, -1 unavailable */
+static bool    g28GpuAvailable = false;
+static const DWORD F28_FLUID_HARDWARE = 0x10;         /* NX_FF_HARDWARE */
 
 /* Load PhysX 2.8.3 alongside GRAW's 2.3.3 core. Called lazily from the game
  * thread (never from DllMain). */
@@ -1436,6 +1440,15 @@ static void Scene28Desc(BYTE* sd) {           /* every burst scene is identical 
     U28(sd, 0x58) = 2; U28(sd, 0x68) = 2; U28(sd, 0x74) = 2;
     U28(sd, 0x80) = 5; U28(sd, 0x84) = 4; U28(sd, 0x8C) = 100; U28(sd, 0xA0) = 32;
 }
+
+static void* OpenSdk28(PFN28_Create create, bool gpu, DWORD* err) {
+    const DWORD desc[16] = {0x10000, 256, 2048, 0,
+        gpu ? 2u /* PER_SCENE_BATCHING */ : 1u /* NO_HARDWARE */,
+        gpu ? 32u : 0u, gpu ? 0xffffffffu : 0u};
+    __try { return create(0x02080300, NULL, &g28Stream, desc, err); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+}
+
 static BOOL Init28() {
     if (g28State) return g28State > 0;
     g28State = -1;
@@ -1459,12 +1472,19 @@ static BOOL Init28() {
     }
     PFN28_Create create = (PFN28_Create)GetProcAddress(g28Core, "NpCreatePhysicsSDK");
     if (!create) { ShimLog("PhysX 2.8.3: no NpCreatePhysicsSDK export"); return FALSE; }
-    DWORD sdkd[16] = { 0x10000, 256, 2048, 0, 1 /* NX_SDKF_NO_HARDWARE */ };
     DWORD err = 0;
-    __try { g28Sdk = create(0x02080300, NULL, &g28Stream, sdkd, &err); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { g28Sdk = NULL; }
+    if (g_cfgGpu) {
+        g28Sdk = OpenSdk28(create, true, &err);
+        if (g28Sdk) {
+            typedef DWORD (__fastcall *GetHardwareVersion)(void*, void*);
+            __try { g28GpuAvailable = ((GetHardwareVersion)VT28(g28Sdk, 31))(g28Sdk, NULL) != 0; }
+            __except(EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        ShimLog("PhysX 2.8.3 GPU fluids: %s", g28GpuAvailable ? "hardware available" : "unavailable, using CPU");
+    }
+    if (!g28Sdk) g28Sdk = OpenSdk28(create, false, &err);
     if (!g28Sdk) { ShimLog("PhysX 2.8.3: SDK creation failed (err=%lu)", err); return FALSE; }
-    ShimLog("PhysX 2.8.3 loaded at 0x%08X (2.3.3 core at 0x%08X), SDK 0x%08X -- real CPU fluids ON",
+    ShimLog("PhysX 2.8.3 loaded at 0x%08X (2.3.3 core at 0x%08X), SDK 0x%08X",
             (DWORD)g28Core, (DWORD)g_hPhysXCore, (DWORD)g28Sdk);
     g28State = 1;
     InitializeCriticalSection(&g28SdkLock); InitializeCriticalSection(&g28PoolLock);
@@ -2682,6 +2702,43 @@ static void* GetScene28(const void* sd, int* reused) {
 #define F28_STREAM_BATCH 512    /* most particles added per tick */
 typedef DWORD (__fastcall *PFN28_Add)(void*, void*, const void*, DWORD);
 
+static const char* GpuGroundFallback28(const Burst28* f) {
+    if (!g28GpuAvailable) return "GPU unavailable";
+    if (!f->card28 || f->authored28) return "not card grenade debris";
+    if (!f->mesh28 || !f->mDirectGround28 || f->mNativeBakeFloor28 || f->mGroundWork28)
+        return "no verified triangle ground at spawn";
+    if (f->mNShp28) return "mirrored static shapes can support flecks";
+    return NULL;
+}
+
+static void* TryFluid28(void* scene, const BYTE* desc) {
+    __try { return ((PFN28_Make)VT28(scene, 126))(scene, NULL, desc); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+}
+
+static bool ReleaseFluid28(void* scene, void* fluid) {
+    __try { ((PFN28_Release)VT28(scene, 127))(scene, NULL, fluid); return true; }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+/* Read the actual GPU flag back. A valid CPU fluid returned by the SDK is
+ * already the fallback. Keep its saved descriptor consistent for refreshes. */
+static void* CreateFluidWithFallback28(void* scene, BYTE* desc) {
+    void* fluid = TryFluid28(scene, desc);
+    if (!(U28(desc, 0x13C) & F28_FLUID_HARDWARE)) return fluid;
+    if (fluid) {
+        typedef bool (__fastcall *GetFluidFlag)(void*, void*, DWORD);
+        __try {
+            if (!((GetFluidFlag)VT28(fluid, 57))(fluid, NULL, F28_FLUID_HARDWARE))
+                U28(desc, 0x13C) &= ~F28_FLUID_HARDWARE;
+            return fluid;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+        if (!ReleaseFluid28(scene, fluid)) return NULL;
+    }
+    U28(desc, 0x13C) &= ~F28_FLUID_HARDWARE;
+    return TryFluid28(scene, desc);
+}
+
 static float EffectSpeedLimit28() {
     return g_cfgSpeedCap > 0.0f ? g_cfgSpeedCap : F28_MOTION_LIMIT * 60.0f / F28_REST_PPM;
 }
@@ -3315,9 +3372,15 @@ static int Start28Spawn() {
     }
     U28(fd, 0x13C) = 0x09;                    /* ENABLED|VISUALIZATION -- NOT hardware (0x10) */
     if (f->authored28) EffectFluidDesc28(fd, fl->effect, f);
+    const char* gpuWhy = g_cfgGpu ? GpuGroundFallback28(f) : NULL;   /* v120 [Debris] Gpu */
+    if (g_cfgGpu && !gpuWhy) U28(fd, 0x13C) |= F28_FLUID_HARDWARE;
 
     __try {
-        f->fluid28 = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, fd);
+        f->fluid28 = CreateFluidWithFallback28(f->scene28, fd);
+        f->gpu28 = f->fluid28 && (U28(fd, 0x13C) & F28_FLUID_HARDWARE);
+        if (g_cfgGpu && f->fluid28 && !f->authored28)
+            ShimLog("  fluid[%d] burst %d: debris fluid on the %s", f->fidx, f->bidx,
+                    f->gpu28 ? "GPU" : gpuWhy ? gpuWhy : "CPU (the SDK kept it off the GPU)");
         if (f->authored28 && f->fluid28) f->nativeEmitter28 = MakeEffectEmitter28(f, *em);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         ShimLog("  PhysX 2.8.3: exception creating fluid or emitter");
@@ -7292,8 +7355,14 @@ static bool RefreshNativeFluid28(Burst28* f) {
     }
     void* replacement = NULL;
     bool ready = false;
+    const char* gpuWhy = NULL;
+    if (g_cfgGpu) {   /* v120: late native ground can move a burst onto the GPU, other ground off it */
+        gpuWhy = GpuGroundFallback28(f);
+        if (gpuWhy) U28(f->fluidDesc28, 0x13C) &= ~F28_FLUID_HARDWARE;
+        else U28(f->fluidDesc28, 0x13C) |= F28_FLUID_HARDWARE;
+    }
     __try {
-        replacement = ((PFN28_Make)VT28(f->scene28, 126))(f->scene28, NULL, f->fluidDesc28);
+        replacement = CreateFluidWithFallback28(f->scene28, f->fluidDesc28);
         if (replacement && (!count || ((PFN28_Add)VT28(replacement, 5))(replacement, NULL, pd, 0) == count)) {
             ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, f->fluid28);
             f->fluid28 = replacement;
@@ -7306,6 +7375,11 @@ static bool RefreshNativeFluid28(Burst28* f) {
     }
     if (particles) HeapFree(GetProcessHeap(), 0, particles);
     if (!ready) return false;
+    const bool wasGpu = f->gpu28;
+    f->gpu28 = (U28(f->fluidDesc28, 0x13C) & F28_FLUID_HARDWARE) != 0;
+    if (g_cfgGpu && wasGpu != f->gpu28)
+        ShimLog("  fluid[%d] burst %d: debris fluid moved to the %s%s%s", f->fidx, f->bidx, f->gpu28 ? "GPU" : "CPU",
+                gpuWhy ? ": " : "", gpuWhy ? gpuWhy : "");
     // A new fluid assigns its own particle IDs.
     if (f->gok28) memset(f->gok28, 0, f->max28);
     if (f->frz28) memset(f->frz28, 0, f->max28);
@@ -8180,6 +8254,7 @@ static struct {
     LONG total, authored, other, nativePreload, nativeLive, nativeLate, nativeBake, nativeCombined;
     LONG fbLevel, fbRays, fbBake, fbNone;
     LONG lifted;                 /* bursts whose draw lifted a fleck more than 4 cm */
+    LONG gpu;                    /* v120: card bursts whose debris fluid ended on the GPU */
     unsigned liftDraws; float liftMax;
 } g_score28;
 
@@ -8189,6 +8264,7 @@ static void Score28(Burst28* f) {
     g_score28.total++;
     if (f->authored28) { g_score28.authored++; return; }
     if (g_cfgStyle != 2) { g_score28.other++; return; }
+    if (f->gpu28) g_score28.gpu++;
     if (f->mDirectGround28) {
         if (f->mNativeBakeFloor28 && f->meshScene28 >= 0) g_score28.nativeCombined++;
         else if (f->mNativeBakeFloor28) g_score28.nativeBake++;
@@ -8218,6 +8294,9 @@ static void ScoreReport28() {
             g_score28.fbLevel + g_score28.fbRays + g_score28.fbBake + g_score28.fbNone,
             g_score28.fbLevel, g_score28.fbRays, g_score28.fbBake, g_score28.fbNone,
             g_score28.lifted, g_score28.liftMax * 100.0f, g_score28.liftDraws, g_score28.authored, g_score28.other);
+    if (g_cfgGpu)
+        ShimLog("SCORECARD: %ld of %ld grenade/launcher bursts ran their debris on the GPU (%s)", g_score28.gpu, card,
+                g28GpuAvailable ? "GPU PhysX available" : "GPU PhysX unavailable");
 }
 
 /* Step every live burst of this game fluid; release the finished ones. */
@@ -9412,6 +9491,9 @@ static const char* k_iniTemplate =
     "HandGrenade=lift\n"
     "; sideways throw with HandGrenade=lift (0.1-1); 0.55 = v114, 0.37 = v111 (narrower)\n"
     "HandGrenadeSpread=0.55\n"
+    "; 1 = run grenade debris on an NVIDIA GPU (32-bit CUDA) when it lands on verified level\n"
+    "; triangles; other bursts, and PCs without GPU PhysX, stay on the CPU (experimental)\n"
+    "Gpu=0\n"
     "; per-step stickiness on flying chunks (0-1)\n"
     "SlideStickiness=0.1\n"
     "; a fleck on the ground slower than this (m/s) stops where it is (v72; 0 = off)\n"
@@ -9492,6 +9574,7 @@ static void LoadConfig(const char* exeDir) {
     GetPrivateProfileStringA("Debris", "Damping", "", v, sizeof(v), ini);
     if (v[0]) { float x = (float)atof(v); if (x >= 0.0f && x <= 5.0f) g_cfgDamping = x; }
     g_cfgLauncherContact = GetPrivateProfileIntA("Debris", "LauncherContact", 0, ini) != 0;
+    g_cfgGpu = GetPrivateProfileIntA("Debris", "Gpu", 0, ini) != 0;                       /* v120 */
     GetPrivateProfileStringA("Debris", "HandGrenade", "lift", v, sizeof(v), ini);   /* v114 */
     g_cfgHandGrenade = !_stricmp(v, "launcher") ? 0 : !_stricmp(v, "general") ? 2 : 1;
     GetPrivateProfileStringA("Debris", "HandGrenadeSpread", "", v, sizeof(v), ini);
@@ -9521,7 +9604,7 @@ static void LoadConfig(const char* exeDir) {
     g_cfgProfile = GetPrivateProfileIntA("Diagnostics", "Profile", 0, ini) != 0;
     g_cfgTrace   = GetPrivateProfileIntA("Diagnostics", "PhysXTrace", 0, ini) != 0;
     ShimLog("settings: DebrisCount=%u SharedParticleCap=%d SizeScale=%.2f ThrowScale=%.2f Color=%s%06X GroundStickiness=%.2f SlideStickiness=%.2f "
-            "Bounce=%.2f Damping=%.2f LauncherContact=%d HandGrenade=%s HandGrenadeSpread=%.2f SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
+            "Bounce=%.2f Damping=%.2f LauncherContact=%d HandGrenade=%s HandGrenadeSpread=%.2f Gpu=%d SettleSpeed=%.2f CreepSpeed=%.2f SpeedCap=%.2f ChunkCollision=%d ChunkBounce=%.2f StepRate=%d Style=%s LevelMesh=%d CardFill=%d Stairs=%d StairRise=%.2f Profile=%d PhysXTrace=%d",
             g_cfgCount, g_cfgSharedParticleCap, g_cfgSize, g_cfgThrow,
             g_cfgColorMode == 0 ? "game " : g_cfgColorMode == 2 ? "red " : "",
             g_cfgColorMode == 1 ? g_cfgColorRGB : 0,
@@ -9529,7 +9612,7 @@ static void LoadConfig(const char* exeDir) {
             g_cfgSlideStick >= 0.0f ? g_cfgSlideStick : F28_DYN_FRICTION,
             g_cfgBounce >= 0.0f ? g_cfgBounce : F28_RESTITUTION,
             g_cfgDamping >= 0.0f ? g_cfgDamping : F28_DAMPING, (int)g_cfgLauncherContact,
-            g_cfgHandGrenade == 1 ? "lift" : g_cfgHandGrenade == 2 ? "general" : "launcher", g_cfgHandSpread, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
+            g_cfgHandGrenade == 1 ? "lift" : g_cfgHandGrenade == 2 ? "general" : "launcher", g_cfgHandSpread, (int)g_cfgGpu, g_cfgSettle, g_cfgCreep, g_cfgSpeedCap, g_cfgChunks,
             g_cfgChunkBounce, g_cfgStepRate, g_cfgStyle == 2 ? "card" : g_cfgStyle ? "stream" : "ball", g_cfgMesh, g_cfgCardFill, g_cfgStairs, g_cfgStairRise, g_cfgProfile, g_cfgTrace);
 }
 
@@ -9549,7 +9632,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v119 for GRAW (optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v120 for GRAW (optional GPU debris fluids on verified level triangles, [Debris] Gpu; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

@@ -112,6 +112,61 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v120: optional GPU debris fluids, [Debris] Gpu (Codex + Claude, 2026-12-09)
+
+Codex started this from the GPU handoff note below; their credits ran out before it was
+wired. Claude finished it. With `Gpu=0` (the default), the only changes are one log line,
+an INI line and `Gpu=0` in the settings line.
+
+**What it does with `Gpu=1`:**
+
+- **SDK (Codex, `OpenSdk28`).** `Init28` opens the 2.8.3 SDK with hardware allowed, a
+  32 MB GPU heap and the default mesh cache. It sets `g28GpuAvailable` from `getHWVersion`
+  (vtable slot 31). If that SDK fails, it reopens the CPU-only SDK. The log line is
+  `PhysX 2.8.3 GPU fluids: hardware available` or `unavailable, using CPU`.
+- **Which bursts may use the GPU (Codex, `GpuGroundFallback28`).** Only card grenade or
+  launcher debris standing on verified level triangles (`mDirectGround28`). The burst must
+  have no native bake floor, no pending ground work and no mirrored static shapes.
+  Everything else stays on the CPU. Reason: on the GPU, flecks on boxes and other
+  primitives get no `NX_FP_COLLISION_WITH_STATIC`, which the settle code needs (probe
+  README).
+- **Fallback (Codex, `CreateFluidWithFallback28`).** After creating the fluid it reads
+  `getFlag(NX_FF_HARDWARE)` back (fluid slot 57). If the SDK kept the fluid off the GPU,
+  or refused it, the hardware bit is cleared in the saved descriptor and the fluid is
+  created on the CPU.
+- **Spawn (Claude).** `Start28Spawn` sets fluid flag `0x10` when the rule allows it,
+  creates the fluid through the fallback and records `gpu28`. Each card burst logs
+  `debris fluid on the GPU`, or on the CPU with the reason.
+- **Late ground (Claude).** `RefreshNativeFluid28` already rebuilds the fluid when native
+  ground is cooked mid-burst: 2.8.3 does not pick up meshes added during a run, and the
+  2.8 manual says the same for hardware fluid compartments. Before rebuilding, it now
+  checks the rule again and sets or clears the hardware bit. A burst can therefore move to
+  the GPU when verified ground arrives late, or back to the CPU. Moves are logged.
+- **Scorecard (Claude).** A second line at shutdown, `N of M grenade/launcher bursts ran
+  their debris on the GPU`.
+- **Docs.** INI template, repo `PhysXShim.ini` and a README row. The banner is v120.
+
+**Tests:**
+
+- `tools/gpu-fluid-probe/shimtest.cpp` runs the shim's own code through the fixture
+  (`make-fixture.py`, then `shimtest.cmd`). It checks:
+  - with `Gpu=1`, GPU PhysX is found;
+  - a burst with no verified ground stays on the CPU, with the reason;
+  - late native ground moves the fleck to the GPU, where it keeps its lifetime, lands at
+    0.006 m and reports static contact with normal y = 1.00 (the GPU writes contact
+    normals on meshes too);
+  - a fluid the SDK refuses has its hardware flag cleared.
+- `hg.exe` CPU results are identical to v114.
+
+**Not verified in game yet.** Things to watch for:
+
+- how often bursts qualify (they need native level ground; see the scorecard);
+- moving chunks on GPU fluids;
+- GPU behaviour with many blast scenes;
+- the safety plane under GPU fluids, which was not probed for contact flags.
+
+If a burst on the GPU looks wrong, compare the same spot with `Gpu=0`.
+
 ## Handoff: optional GPU debris fluids (Claude, 2026-12-09; no shim change)
 
 The owner asked for this as a note for Codex. It is not a task to start unasked. Run the
