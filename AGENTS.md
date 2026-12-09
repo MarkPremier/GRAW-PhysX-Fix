@@ -1127,7 +1127,12 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
 - Installed v119 locally with `GroundDebrisRange=35` and all ten material files.
   The rollback DLL is `PhysXLoader.real.dll.v118`. The other eight loose files
   added in v119 are under `Local/english/objects/brush/trash` and `flyers`.
-  In-game checks of those materials are pending.
+- The owner approved the 35 m trial and requested 60 m. The same v119 backend
+  now runs locally with `GroundDebrisRange=60`. The updated materials use
+  63 m clip planes and a 56–60 m flyer fade. The x86 test confirmed all
+  seventeen brush types get 60 m activation and 63 m release distances.
+  The previous settings and materials are in
+  `%TEMP%/graw-ground-range-60/installed-at-35m`.
 
 ## Online references checked for authentic settings (Claude, 2026-12-05; no code change)
 

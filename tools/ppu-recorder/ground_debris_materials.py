@@ -10,10 +10,10 @@ from mission_collision import archive_read, bundle_index, read_compiled_xml
 
 
 MATERIALS = {
-    "brush/debris/materials.xml": ("brush_debris", "clip_plane", "0 0 -1 1500", "0 0 -1 3800"),
-    "brush/trash/materials.xml": ("scatter_trash", "clip_plane", "0 0 -1 1500", "0 0 -1 3800"),
+    "brush/debris/materials.xml": ("brush_debris", "clip_plane", "0 0 -1 1500"),
+    "brush/trash/materials.xml": ("scatter_trash", "clip_plane", "0 0 -1 1500"),
     **{f"brush/flyers/materials_var{i:02d}.xml":
-       ("flyer", "variable[@name='fade']", "1200 1600 0", "3100 3500 0") for i in range(3)},
+       ("flyer", "variable[@name='fade']", "1200 1600 0") for i in range(3)},
 }
 
 
@@ -42,7 +42,14 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--game", type=Path, required=True, help="Installed GRAW directory")
     cli.add_argument("--out", type=Path, required=True, help="Staging directory or Local/english")
+    cli.add_argument("--range", dest="spawn_range", type=int, default=60, metavar="METRES",
+                     help="Match GroundDebrisRange in PhysXShim.ini (default: 60)")
     args = cli.parse_args()
+    if not 14 <= args.spawn_range <= 60:
+        cli.error("--range must be 14–60 m to fit the compiled fade field and the shim's supported range")
+
+    clip = f"0 0 -1 {(args.spawn_range + 3) * 100}"
+    fade = f"{(args.spawn_range - 4) * 100} {args.spawn_range * 100} 0"
     try:
         outputs = {}
         with ExitStack() as stack:
@@ -50,10 +57,12 @@ def main():
             for bundle in ("quick.bundle", "patch.bundle"):
                 stream = stack.enter_context((args.game / "Bundles" / bundle).open("rb"))
                 entries.update(bundle_index(stream))
-            for relative, spec in MATERIALS.items():
+            for relative, (material, setting, old) in MATERIALS.items():
+                value = clip if setting == "clip_plane" else fade
                 for suffix, parse in (("", ET.fromstring), (".bin", read_compiled_xml)):
                     asset = f"objects/{relative}{suffix}"
-                    outputs[args.out / asset] = extend_material(archive_read(entries, f"data/{asset}"), parse, *spec)
+                    outputs[args.out / asset] = extend_material(
+                        archive_read(entries, f"data/{asset}"), parse, material, setting, old, value)
         for path, data in outputs.items():
             if path.exists() and path.read_bytes() != data:
                 raise ValueError(f"Existing override differs: {path}")

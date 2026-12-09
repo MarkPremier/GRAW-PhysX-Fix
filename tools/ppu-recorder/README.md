@@ -194,13 +194,13 @@ locations. Coverage outside those locations still needs testing.
 ## Ground debris draw distance
 
 `ground_debris_materials.py` reads the installed game bundles to generate loose
-material overrides. Rubble and loose rubbish use a 38 m clipping plane. The
-three paper flyer materials fade between 31 m and 35 m.
+material overrides. At the default 60 m spawn distance, rubble and loose
+rubbish use a 63 m clipping plane and paper flyers fade between 56 m and 60 m.
 
     python ground_debris_materials.py --game "C:/Games/GRAW" --out "C:/Games/GRAW/Local/english"
 
-With the game closed, generate the overrides and set `GroundDebrisRange=35`
-under `[Effects]` in `PhysXShim.ini`. The shim then activates the matching
-props up to 35 m away and keeps them active out to 38 m. The shared materials
-apply wherever those props are placed. Move the generated files out of
+With the game closed, generate the overrides and set `GroundDebrisRange=60`
+under `[Effects]` in `PhysXShim.ini`. To use a different distance, pass
+`--range METRES` and set the same value in the INI. The shared materials apply
+wherever those props are placed. Move the generated files out of
 `Local/english` and set `GroundDebrisRange=0` to restore the stock behavior.
