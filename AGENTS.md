@@ -122,6 +122,8 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
 - Log wording: `debris fluid on the GPU` / `debris fluid on the CPU: <reason>` plus the hull count.
 - shimtest: new check that a GPU fleck rests on a box-as-hull at 1.506 m (top 1.500) with contact; all checks pass. hg.exe CPU numbers unaffected (Gpu=0 path unchanged).
 - Open: user saw flecks not landing on a car roof in the v120 test, which ran on the CPU, so not a GPU issue; the car is probably not in the burst scene's collision. Not yet diagnosed.
+- v120c: car-roof diagnosis. In the v120 log, blast 1 started on GRAW's bake (207 triangles, which carry cars as boxes/plates), then 37 ms later its ground was swapped for live level triangles of scene[1] ("0 of the game's PPU bake"), which have no cars; in card mode the level scenes' static boxes (v70) are not mirrored either, only the 3 shapes in GRAW's fluid scene. The later "verified static faces" pass (228 added, 83 not confirmed by rays) may or may not restore a roof. Suspected cause, not confirmed.
+- v120c adds `SurveyRaised28` ([Debris] RaisedSurvey=1 default): at frames 2, 40 and 240 of each burst, a 13 x 13 grid of the game's ground rays (1 m) around the blast; each cell above floor+0.3 m is classed C (burst has it: triangles / mirrored shapes / added colliders), b (only in GRAW's bake), s (only in an uncopied level-scene static shape, listed with size), X (nothing). Logged as a map row string plus fleck counts resting raised / on the floor / moving.
 
 ## v120: optional GPU debris fluids, [Debris] Gpu (Codex + Claude, 2026-12-09)
 
