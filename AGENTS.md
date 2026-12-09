@@ -139,6 +139,24 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   sample codes whether the check should ignore samples well above the floor or switch
   the ray mask.
 
+### v114b test result (2026-12-09, 4 hand grenades at 2 spots)
+
+- Bursts 1, 3 and 4 were never checked: their offsets came from ground-ray fits, and
+  there was no mirror alignment at the start.
+- Burst 2 was aligned from mirrors and checked against scene[1], [4] and [5]. All three
+  gave the same samples `[==G===G=====G=G==]`. Each mismatch is `G`: the game's
+  ground-slot ray hits, but the level triangles have no up-facing surface at that spot:
+  - (-3,0) and (-7,7): floor height (0.00 m above the blast floor);
+  - (-8,0) and (-12,0): a roof at 5.00 m.
+- So the live PhysX level scenes are missing surfaces the game's own rays see, including
+  floor 3 m from the blast. Native ground there would leave holes, and the check is right
+  to reject it. The scenes also stream in over time: scene[6] went from 2,059 to 16,609
+  triangles within 18 s of blast 3.
+- The scorecard's "fallback" (bake plus level prisms) is the more complete ground at these
+  spots, not a failure. Don't loosen the check. If native coverage matters, retry the
+  check as the scenes fill in, or keep the bake where the level has no surface.
+- Lifted flecks: peak 13.8 / 16.4 / 20.1 cm per burst. Most draws (8,280) were in burst 1.
+
 ## v114: wider hand grenade spread, [Debris] HandGrenade switch (Claude, 2026-12-09)
 
 - Why: see the review note below. Against the original footage, v111's hand grenade ground
