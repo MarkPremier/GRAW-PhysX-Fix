@@ -146,8 +146,8 @@ line shows the values in use.
 | `GroundStickiness` | 0.008 | How firmly debris stays where it lands on flat ground (0–1). Lower values slide further. 0.008 flows out like on the AGEIA card; 0.9 was v63. |
 | `Bounce` | 0 | How much debris bounces off the ground (0–1). 0 is like the card. |
 | `Damping` | 0.3 | How quickly debris slows down in the air and while sliding (0–5, per second). |
-| `LauncherContact` | 1 | In card mode, tune the launcher’s damping, static bounce and ground stickiness to the hardware footage. Set to 0 to use the general debris settings. |
-| `HandGrenade` | lift | Hand grenade debris in card mode. `lift` gives the flecks an upward push, so fine specks rise above head height as in the original footage, with `HandGrenadeSpread` of the sideways throw. `launcher` throws it like the launcher and uses `LauncherContact` (about twice v111’s spread, lower arc). `general` is the full throw with the general settings, as before v109. |
+| `LauncherContact` | 1 | In card mode, use the launcher contact profile fitted to hardware footage. It uses GRAW’s 0.60 damping and CPU solver values for static bounce and stickiness. Set to 0 to use the general debris settings. |
+| `HandGrenade` | lift | Hand grenade debris in card mode. `lift` uses an upward acceleration and horizontal spread fitted to hardware footage. `launcher` uses the launcher’s throw and contact profile. `general` uses the full throw with the general debris settings. |
 | `HandGrenadeSpread` | 0.55 | Sideways throw with `HandGrenade=lift` (0.1–1). Higher spreads the flecks wider across walls and the ground. 0.37 was v111. |
 | `SettleSpeed` | 0.3 | A fleck on the ground slower than this (m/s) stops where it is. 0 = off. |
 | `CreepSpeed` | 1.0 | A slow fleck that a shallow slope keeps moving stops too, so debris doesn't drain into the road's dips. 0 = off. |
@@ -155,7 +155,7 @@ line shows the values in use.
 | `ChunkCollision` | 1 | 1 = debris collides with moving objects. Card debris uses the objects GRAW mirrored into its fluid scene. 0 = off. |
 | `ChunkBounce` | 0.1 | How much debris bounces off flying chunks (0–1). |
 | `StepRate` | 120 | Debris physics steps per second (60–240). Higher gives finer kerb and car collisions and costs more CPU. |
-| `Style` | card | `card` uses the game's baked debris collision and the shapes mirrored into the debris scene. `ball` and `stream` retain the older ray-mapped collision. |
+| `Style` | card | `card` builds native ground from GRAW’s baked collision and aligned live level geometry, and uses the shapes GRAW mirrors into the debris scene. `ball` and `stream` use the older ray-mapped paths. |
 | `LevelMesh` | 1 | 1 = debris collides with the game's baked triangles, the level triangles and the static shapes. 0 = the v68 ground built from ray tests. |
 | `CardFill` | 1 | In card mode, fills missing ground and walls and skips raised bake strips where GRAW confirms continuous ground underneath. Level collision aligns to GRAW's mirrored shapes when they give a unique match. 0 uses the bake and its mirrors. |
 | `Stairs` | 1 | Card mode: GRAW's physics has smooth ramps where stairs are drawn (the embassy monument). 1 = debris tumbles down steps cut from those ramps (v89; the AGEIA card had the ramp). 0 = the ramp, as the game has it. |

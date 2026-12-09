@@ -112,6 +112,34 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v115 uses native ground across continuous paving (2026-12-09)
+
+- GRAW exposes local collision as its PhysX scenes load. Prefer verified live
+  geometry, including scenes aligned by a current game-ray fit. The same 17
+  sites and existing tolerances still check the fit. The verifier now sees
+  fixed box tops and back-facing roof triangles from GRAW. Nearby static
+  faces recovered from the level still require game ray confirmation.
+- When live ground lacks coverage, cook the filtered and stitched upward
+  surfaces from the bake and aligned level as one native triangle mesh.
+  Preserve separate wall and riser colliders. Verified ceiling faces use
+  native triangles at their original height on both sides. Retry with
+  newly loaded live geometry for up to four seconds when the current
+  floor has holes or needs draw lifts. The optional preload is read at SDK
+  creation and still verified before use.
+- Four v114b captures replayed without a preload file and all verified as
+  live ground. Three Guardrail street replays left 0, 0 and 1 of 1,800
+  flecks on the old line. A synthetic join passed 256 of 256 flecks in
+  bake/fill, fill/fill and overlapping fixtures. The genuine lip and kerb
+  stopped them. A captured raised edge matched the live height within
+  8 mm. The late-load replay switched at 2.09 seconds and rejected a
+  scene shifted up by 60 cm. Harnesses and logs are in
+  `%TEMP%\graw-v115-review`.
+- The shutdown scorecard records native ground sources individually, plus
+  fallback sources and peak draw lift. Keep the optional export and older
+  fallbacks until cold starts, bake switches and other missions have been
+  tested in the game. Whole-mission preloading would require a separate
+  export that resolves mission placements to their collision assets.
+
 ## v114b: log why native level ground was not used (Claude, 2026-12-09)
 
 - v114 test (one minute, 3 hand grenades at new spots, bakes at x 170-195, y -175..-90):

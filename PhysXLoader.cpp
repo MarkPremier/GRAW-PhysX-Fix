@@ -114,7 +114,7 @@ static PFN_Release g_NxRelease = NULL, g_NpRelease = NULL;
 #define BURST_COUNT         1800    /* debris per explosion (collision applied to COLLIDE_BUDGET/frame) */
 #define F28_NOBAKE_RETRY    40      /* v88: ticks to wait for a bake-less blast's level triangles */
 #define F28_EMPTY_BAKE_RETRY_S 1.5f /* allow one fresh collision lookup while the burst is young */
-#define F28_NATIVE_FLOOR_RETRY_S 1.5f
+#define F28_NATIVE_FLOOR_RETRY_S 4.0f
 
 /* Per-particle world COLLISION (bounce/cascade down stairs & ledges).
  * Each moving particle sweeps an engine raycast along its path per frame;
@@ -544,6 +544,7 @@ typedef struct Burst28 {
     int*        mOrd28; float* mPolyD28;            /* polygons nearest first, and their distance */
     int         mNPoly28, mPolyCur28, mPrisms28, mPrismFail28, mPrismFrames28, mPrismDone28;
     bool        mDirectGround28;
+    bool        mNativeBakeFloor28;
     bool        mNativeLate28, scored28;            /* v113 scorecard: native ground came late; already counted */
     int         mNativeFloorHarv28;
     int         mReplacePrismEnd28, mReplacePrismCur28, mReplacePrismFailures28;
@@ -5044,6 +5045,31 @@ static float CardGroundRay28(Burst28* f, float dx, float dy) {
     return hit && normal[2] > 0.5f ? p[2] : -1e30f;
 }
 
+/* A fixed box can be the actual street collider. Intersect its exact oriented
+ * faces using the same vertical segment as the game's ground ray. */
+static float CardBoxFloor28(const LvlShape28& box, const float top[3], float bottom) {
+    if (box.kind != 2 || top[0] < box.lo[0] || top[0] > box.hi[0] ||
+        top[1] < box.lo[1] || top[1] > box.hi[1] || top[2] < box.lo[2] || bottom > box.hi[2]) return -1e30f;
+    float enter = 0.0f, leave = top[2] - bottom, normalZ = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        const float x = box.M[k] * (top[0] - box.M[9]) + box.M[k + 3] * (top[1] - box.M[10]) +
+            box.M[k + 6] * (top[2] - box.M[11]);
+        const float d = -box.M[k + 6];
+        if (fabsf(d) < 1e-6f) {
+            if (fabsf(x) > box.d[k]) return -1e30f;
+            continue;
+        }
+        const float a = (-box.d[k] - x) / d, b = (box.d[k] - x) / d;
+        if (fminf(a, b) > enter) {
+            enter = fminf(a, b);
+            normalZ = fabsf(d);
+        }
+        leave = fminf(leave, fmaxf(a, b));
+        if (enter > leave) return -1e30f;
+    }
+    return normalZ > F28_FILL_NZ ? top[2] - enter : -1e30f;
+}
+
 /* Mirror alignment establishes the transform. Before replacing the bake floor,
  * check that the live scene also has the right surface across the blast area. */
 static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, const float off[2],
@@ -5074,8 +5100,10 @@ static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, con
         const int hit = LmRaySeg(&level.grid, level.tri, a, b, 0, &t);
         if (hit >= 0) {
             float normal[3]; LmNormal(level.tri + 9 * hit, normal);
-            if (normal[2] > 0.5f) planned = a[2] + t * (b[2] - a[2]);
+            // The game ray also hits the back of some roof triangles.
+            if (fabsf(normal[2]) > F28_FILL_NZ) planned = a[2] + t * (b[2] - a[2]);
         }
+        for (int j = 0; j < level.nShp; j++) planned = fmaxf(planned, CardBoxFloor28(level.shp[j], a, b[2]));
         const float live = CardGroundRay28(f, dx, dy);
         if (planned < -1e29f && live < -1e29f) { codes[i] = '.'; continue; }
         if (fabsf(planned - live) > 0.025f) {
@@ -5451,6 +5479,7 @@ static void MeshFree28(Burst28* f) {
     LmGridFree(&f->mGrid28); LmMergedFree(&f->mMerged28);
     free(f->mOrd28); free(f->mPolyD28); f->mOrd28 = NULL; f->mPolyD28 = NULL;
     f->mNPoly28 = 0; f->mPolyCur28 = 0; f->mPrismDone28 = 0; f->mDirectGround28 = false;
+    f->mNativeBakeFloor28 = false;
     f->mSoupSwap28 = 0; f->mDup28 = 0; f->mFill28 = 0; f->mFillConf28 = 0; f->mFillOn28 = 0;
     f->mFillSnap28 = 0; f->mFillWeld28 = 0; f->mesh28 = 0; f->mRayGround28 = 0;
 }
@@ -6188,10 +6217,29 @@ static bool AddDirectGround28(Burst28* f, const float* tris, int count) {
     shape.density = 1.0f; shape.mass = shape.skinWidth = -1.0f;
     *(void**)&shape.dims[0] = mesh;
     const float zero[3] = {};
-    const int prev = g_noSBox28;
+    const int prev = g_noSBox28, prevCell = g_cell28;
     g_noSBox28 = 1;   /* The mesh is a surface, with no volume for spawn clearance. */
+    g_cell28 = -3;    /* Retire it with the other ground actors after a replacement is ready. */
     const bool ok = AddActor28(f, &shape, zero, zero, NULL, mesh, NULL, 0.0f, true) != 0;
     g_noSBox28 = prev;
+    g_cell28 = prevCell;
+    return ok;
+}
+
+/* The bake/fill has the raised strips filtered and verified joins stitched.
+ * Use those upward surfaces as one native mesh. Walls and risers keep their
+ * established separate colliders. */
+static bool AddNativeBakeFloor28(Burst28* f, const float* tris, int count) {
+    float* floor = (float*)malloc((size_t)count * 36);
+    if (!floor) return false;
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        const float* tri = tris + 9 * i;
+        float normal[3]; LmNormal(tri, normal);
+        if (normal[2] >= F28_FILL_NZ) memcpy(floor + 9 * n++, tri, 36);
+    }
+    const bool ok = AddDirectGround28(f, floor, n);
+    free(floor);
     return ok;
 }
 
@@ -6298,11 +6346,9 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     }
     /* then the level triangles (v69) around it -- not the ones the bake already has */
     const LevelScene28* L = si >= 0 ? &g_lvl[si] : NULL;
-    if ((cardFill || noBake) && si >= 0 && how != 6 && how != 7 && g_cfgStyle == 2 && !f->authored28)   /* v114b */
-        ShimLog("  fluid[%d] burst %d: native ground not tried at the start: the level offset came from %s, "
-                "not from GRAW's mirrored shapes", f->fidx, f->bidx,
-                how == 5 ? "an earlier blast" : how == 4 || how == 3 ? "ground-ray fitting" : "another source");
-    const bool liveFloor = (cardFill || noBake) && si >= 0 && si < LVL_KEEP && how == 6 &&
+    // A current ray-fitted scene also has an established offset. Apply the
+    // full local verification before it can supersede the baked floor.
+    const bool liveFloor = (cardFill || noBake) && si >= 0 && si < LVL_KEEP && (how == 6 || how == 4) &&
         g28CookTriangles && !f->authored28 && !f->mOpenWalkway28 &&
         ((result && result->verifiedLiveFloor) ||
          CardCheckLiveLevelFloor28(f, *L, off, CardGroundNow28() + fq.QuadPart / 500));
@@ -6374,7 +6420,8 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
                 float nn[3];
                 LmNormal(o, nn);
                 if (nn[2] >= F28_FILL_NZ && (levelFloor || replaced || f->mFillHoles28 >= F28_FILL_MIN_HOLE)) n++;
-                if (walls && fabsf(nn[2]) < F28_FILL_NZ && nWalls < F28_MESH_MAX_TRIS) {
+                if (walls && (fabsf(nn[2]) < F28_FILL_NZ || (si < LVL_KEEP && !f->mOpenWalkway28 && nn[2] < 0.0f)) &&
+                    nWalls < F28_MESH_MAX_TRIS) {
                     memcpy(walls + nWalls * 9, o, 36);
                     nWalls++;
                 }
@@ -6400,7 +6447,7 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     free(seen);
     bool wallsReady = true;
     if (walls) {
-        if (levelFloor && liveFloor && (cardFill || f->mNShp28))
+        if (L && (cardFill || liveFloor) && si < LVL_KEEP && !f->mOpenWalkway28)
             nWalls = LiveLevelBoxFaces28(f, *L, off, walls, nWalls);
         wallsReady = CardWallPrepare28(f, walls, nWalls);
         free(walls);
@@ -6484,9 +6531,20 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     f->mTri28 = sel; f->mNTri28 = n; f->mTriCut28 = cut;
     const int provisionalActors = f->nRec28;
     f->mDirectGround28 = levelFloor && AddDirectGround28(f, sel, n);
-    f->mNPoly28 = f->mDirectGround28 ? 0 : np;
+    const bool canUseNativeBake = g_cfgStyle == 2 && g_cfgCardFill && g28CookTriangles &&
+        !f->authored28 && !rayGround && !f->mOpenWalkway28 && !levelFloor && (nSoup || L);
+    f->mNativeBakeFloor28 = canUseNativeBake && AddNativeBakeFloor28(f, sel, n);
+    f->mDirectGround28 |= f->mNativeBakeFloor28;
+    int pending = 0;
+    for (int i = 0; i < np; i++) {
+        const int p = f->mOrd28[i];
+        if (f->mDirectGround28 && (!f->mNativeBakeFloor28 || f->mMerged28.poly[p].n[2] >= F28_FILL_NZ)) continue;
+        f->mOrd28[pending] = p;
+        f->mPolyD28[pending++] = f->mPolyD28[i];
+    }
+    f->mNPoly28 = pending;
     f->mPolyCur28 = 0;
-    if (result && wallsReady && (replaced || (liveFloor && levelFloor))) {
+    if (result && wallsReady && (replaced || f->mNativeBakeFloor28 || (liveFloor && levelFloor))) {
         // Retire the provisional bake once the new ground and faces are ready.
         f->mReplacePrismEnd28 = provisionalActors;
         f->mReplacePrismCur28 = 0;
@@ -6506,13 +6564,23 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
             f->fidx, f->bidx, nSoup, f->mSoupBake28, f->mSoupAll28, f->mSoupSwap28, lvl, n - nSoup, f->mDup28,
             n, R, cut ? " (more cut)" : "", f->mNPoly28,
             f->mNShp28, f->mShpCount28[2], f->mShpCount28[1], f->mShpCount28[3], f->mShpCount28[5], f->mMeshSetupMs28);
-    if (levelFloor)
+    if (f->mNativeBakeFloor28)
+        ShimLog("  fluid[%d] burst %d: native triangle ground from %s%s",
+                f->fidx, f->bidx, nSoup ? "GRAW's bake" : "aligned level collision",
+                nSoup && L ? " and aligned level collision" : "");
+    else if (levelFloor)
         ShimLog("  fluid[%d] burst %d: single level ground surface from %d original triangles (%s)",
                 f->fidx, f->bidx, f->mFill28, f->mDirectGround28 ? "native triangle mesh" : "convex fallback");
     else if (cardFill && si >= 0)
         ShimLog("  fluid[%d] burst %d: bake holes filled: %d of %d cells had no bake surface; %d level ground triangles (split where mixed) added, "
                 "%d parts left to the bake (same ground), %d dropped (the bake has ground at another height); %d corners put onto the bake, %d welded",
                 f->fidx, f->bidx, f->mFillHoles28, f->mFillCells28, f->mFill28, f->mFillOn28, f->mFillConf28, f->mFillSnap28, f->mFillWeld28);
+    if (!f->authored28 && g_cfgStyle == 2 && !f->mDirectGround28)
+        ShimLog("  fluid[%d] burst %d: native ground unavailable: %s", f->fidx, f->bidx,
+                !g_cfgCardFill ? "CardFill disabled" : !g28CookTriangles ? "triangle cooker unavailable" :
+                f->mOpenWalkway28 ? "colonnade opening safeguard" : rayGround ? "ground only available from game rays" :
+                canUseNativeBake || levelFloor ? "no upward surfaces or native mesh could not be created" :
+                "no verified ground mesh");
     return 1;
 }
 
@@ -6526,7 +6594,8 @@ static LONGLONG CardGroundNow28() {
 /* A partial scene can align while the shot is starting. Give collision read
  * later a chance to replace the fallback if the current floor needs lifting. */
 static bool CardCanRetryNativeGround28(const Burst28* f) {
-    return g_cfgStyle == 2 && g_cfgCardFill && g28CookTriangles && f->mesh28 && !f->mDirectGround28 &&
+    return g_cfgStyle == 2 && g_cfgCardFill && g28CookTriangles && f->mesh28 &&
+        (!f->mDirectGround28 || f->mNativeBakeFloor28) &&
         !f->authored28 && !f->mOpenWalkway28 && f->mNShp28 >= 3 &&
         f->t28 <= F28_NATIVE_FLOOR_RETRY_S && f->mNativeFloorHarv28 < g_lvlHarvN &&
         (f->snapN28 || f->mFillHoles28 >= F28_FILL_MIN_HOLE);
@@ -6548,7 +6617,7 @@ static void CardLateNativeGround28(Burst28* f, LONGLONG start, LONGLONG frequenc
         fit.verifiedLiveFloor = true;
         MeshFree28(f);
         f->mesh28 = MeshBegin28(f, &fit);
-        if (f->mDirectGround28) {
+        if (f->mDirectGround28 && !f->mNativeBakeFloor28) {
             if (f->gok28) memset(f->gok28, 0, f->max28);
             if (f->drawFloor28)
                 memset(f->drawFloor28, 0, sizeof(DrawFloorCell28) * F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
@@ -6890,13 +6959,14 @@ static void MeshShapes28(Burst28* f) {
  * queries. The rays validate the vertices we got from GRAW; they add no geometry. */
 static bool CardWallMatch28(const float p[3], const float faceNormal[3]) {
     float q[3], n[3];
-    if (faceNormal[2] >= F28_FILL_NZ) {
+    if (fabsf(faceNormal[2]) >= F28_FILL_NZ) {
         const auto saved = g_slotMask;
         g_slotMask = F28_GROUND_SLOT | F28_LOS_SLOT;
         const bool hit = GrawRaySeg(p[0], p[1], p[2] + 0.15f, p[0], p[1], p[2] - 0.15f, q, n) != 0;
         g_slotMask = saved;
-        return hit && fabsf(q[2] - p[2]) <= 0.015f &&
-            n[0] * faceNormal[0] + n[1] * faceNormal[1] + n[2] * faceNormal[2] > 0.9f;
+        if (!hit || fabsf(q[2] - p[2]) > 0.015f) return false;
+        const float dot = n[0] * faceNormal[0] + n[1] * faceNormal[1] + n[2] * faceNormal[2];
+        return (faceNormal[2] < 0.0f ? fabsf(dot) : dot) > 0.9f;
     }
     const float xy = sqrtf(faceNormal[0] * faceNormal[0] + faceNormal[1] * faceNormal[1]);
     const float nx = faceNormal[0] / xy, ny = faceNormal[1] / xy;
@@ -6949,7 +7019,7 @@ static void CardWallCookNext28(Burst28* f) {
     // along the same tangent well past its end. A stationary kinematic
     // face uses the existing chunk rebound while keeping its exact position.
     bool rebound = false;
-    if (f->mDirectGround28 && g_cfgChunkBounce > 0.0f && fabsf(P.n[2]) < 0.15f) {
+    if (f->mDirectGround28 && !f->mNativeBakeFloor28 && g_cfgChunkBounce > 0.0f && fabsf(P.n[2]) < 0.15f) {
         float alongMin = 1e6f, alongMax = -1e6f, low = 1e6f, high = -1e6f;
         for (int i = 0; i < P.nv; i++) {
             const float* v = w->mesh.vert + P.v[i] * 3;
@@ -6959,7 +7029,22 @@ static void CardWallCookNext28(Burst28* f) {
         }
         rebound = alongMax - alongMin <= 1.2f && high - low >= 0.45f;
     }
-    if (MeshPrism28(f, &P, w->mesh.vert, rebound)) w->cooked++;
+    if (P.n[2] <= -F28_FILL_NZ && g28CookTriangles) {
+        // Keep the roof at its recorded height on both sides. A prism would
+        // add an extra surface above it. The game's downward rays confirmed it.
+        float faces[(LM_MAXV - 2) * 18];
+        int n = 0;
+        const float* a = w->mesh.vert + P.v[0] * 3;
+        for (int i = 1; i + 1 < P.nv; i++) {
+            const float* b = w->mesh.vert + P.v[i] * 3;
+            const float* c = w->mesh.vert + P.v[i + 1] * 3;
+            StairPut28(faces, &n, a, b, c, P.n);
+            const float reverse[3] = {-P.n[0], -P.n[1], -P.n[2]};
+            StairPut28(faces, &n, a, b, c, reverse);
+        }
+        if (AddDirectGround28(f, faces, n)) w->cooked++;
+        else w->failed++;
+    } else if (MeshPrism28(f, &P, w->mesh.vert, rebound)) w->cooked++;
     else w->failed++;
 }
 
@@ -6988,7 +7073,7 @@ static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
     }
     CardWallWork28* w = f->mWallWork28;
     if (w && w->next == w->mesh.nPoly) {
-        ShimLog("  fluid[%d] burst %d: verified static faces: %d prisms added from game geometry, "
+        ShimLog("  fluid[%d] burst %d: verified static faces: %d colliders added from game geometry, "
                 "%d already baked, %d not confirmed by game rays, %d failed to cook",
                 f->fidx, f->bidx, w->cooked, w->covered, w->rejected, w->failed);
         if (w->failed) f->mReplacePrismCur28 = f->mReplacePrismEnd28;
@@ -7817,7 +7902,8 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
 /* v113: one scorecard line at shutdown -- which ground each grenade got, and how much the
  * draw had to lift flecks to hide them sinking. Counted once per burst when it finishes. */
 static struct {
-    LONG total, authored, other, nativePreload, nativeLive, nativeLate, fbLevel, fbRays, fbBake, fbNone;
+    LONG total, authored, other, nativePreload, nativeLive, nativeLate, nativeBake, nativeCombined;
+    LONG fbLevel, fbRays, fbBake, fbNone;
     LONG lifted;                 /* bursts whose draw lifted a fleck more than 4 cm */
     unsigned liftDraws; float liftMax;
 } g_score28;
@@ -7829,7 +7915,9 @@ static void Score28(Burst28* f) {
     if (f->authored28) { g_score28.authored++; return; }
     if (g_cfgStyle != 2) { g_score28.other++; return; }
     if (f->mDirectGround28) {
-        if (f->mNativeLate28) g_score28.nativeLate++;
+        if (f->mNativeBakeFloor28 && f->meshScene28 >= 0) g_score28.nativeCombined++;
+        else if (f->mNativeBakeFloor28) g_score28.nativeBake++;
+        else if (f->mNativeLate28) g_score28.nativeLate++;
         else if (f->meshHow28 == 7) g_score28.nativePreload++;
         else g_score28.nativeLive++;
     } else if (f->mesh28 && f->meshScene28 >= 0) g_score28.fbLevel++;
@@ -7845,11 +7933,12 @@ static void ScoreReport28() {
     for (int i = 0; i < MAX_FLUIDS; i++)                 /* bursts still alive at exit */
         if (g_fluids[i].inUse) for (int b = 0; b < g_fluids[i].nB28; b++) Score28(g_fluids[i].b28[b]);
     const LONG card = g_score28.total - g_score28.authored - g_score28.other;
-    const LONG native = g_score28.nativePreload + g_score28.nativeLive + g_score28.nativeLate;
-    ShimLog("SCORECARD: %ld grenade/launcher bursts: %ld on native level ground (%ld live level, %ld preload file, %ld switched to it late) = %.0f%%; "
+    const LONG native = g_score28.nativePreload + g_score28.nativeLive + g_score28.nativeLate + g_score28.nativeBake + g_score28.nativeCombined;
+    ShimLog("SCORECARD: %ld grenade/launcher bursts: %ld on native ground (%ld live level, %ld preload file, %ld late live level, "
+            "%ld game bake, %ld bake + aligned level) = %.0f%%; "
             "%ld fallback (%ld bake + level prisms, %ld ground from game rays, %ld bake only, %ld no ground at all); "
             "%ld burst(s) lifted flecks > 4 cm (peak %.1f cm, %u lifted draws); %ld authored effects, %ld other",
-            card, native, g_score28.nativeLive, g_score28.nativePreload, g_score28.nativeLate,
+            card, native, g_score28.nativeLive, g_score28.nativePreload, g_score28.nativeLate, g_score28.nativeBake, g_score28.nativeCombined,
             card ? 100.0 * native / card : 0.0,
             g_score28.fbLevel + g_score28.fbRays + g_score28.fbBake + g_score28.fbNone,
             g_score28.fbLevel, g_score28.fbRays, g_score28.fbBake, g_score28.fbNone,
@@ -8976,7 +9065,11 @@ __declspec(dllexport) void* __cdecl NxCreatePhysicsSDK(
     }
     InterlockedExchange(&g_inProtectedCall, 0);
 
-    if (sdk) { ShimLog("  SDK created 0x%08X", (DWORD)sdk); PatchSDKVtable(sdk); }
+    if (sdk) {
+        ShimLog("  SDK created 0x%08X", (DWORD)sdk);
+        PatchSDKVtable(sdk);
+        LoadLevelPreload28();   /* Read the optional export before the first effect needs it. */
+    }
     else ShimLog("  SDK creation FAILED");
     return sdk;
 }
@@ -9180,7 +9273,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v114b for GRAW (logs why native level ground was not used; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, as cooked prisms, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v115 for GRAW (uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif
