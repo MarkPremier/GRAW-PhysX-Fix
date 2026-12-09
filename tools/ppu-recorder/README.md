@@ -190,3 +190,17 @@ described above is still supported.
 
 Mission 01 and Guardrail IX exports have passed replay checks at captured
 locations. Coverage outside those locations still needs testing.
+
+## Ground debris draw distance
+
+`ground_debris_materials.py` reads the installed game bundles to generate loose
+material overrides. Rubble and loose rubbish use a 38 m clipping plane. The
+three paper flyer materials fade between 31 m and 35 m.
+
+    python ground_debris_materials.py --game "C:/Games/GRAW" --out "C:/Games/GRAW/Local/english"
+
+With the game closed, generate the overrides and set `GroundDebrisRange=35`
+under `[Effects]` in `PhysXShim.ini`. The shim then activates the matching
+props up to 35 m away and keeps them active out to 38 m. The shared materials
+apply wherever those props are placed. Move the generated files out of
+`Local/english` and set `GroundDebrisRange=0` to restore the stock behavior.

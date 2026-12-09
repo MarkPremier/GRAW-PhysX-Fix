@@ -163,6 +163,7 @@ line shows the values in use.
 | `[Effects] PhysXHitRange` | -1 | Bullet hits' PhysX effects (the sandbag fluid) spawn only within this many metres of the point the game measures from. -1 = the game's own 30 m (`max_dist="3000"`), 0 = any distance, N = N metres (v89f). |
 | `[Effects] DustFall` | 1 | The embassy's PhysX dust fall (Mission 3). 1 = shown, as on the AGEIA card; 0 = not shown, as without a PhysX card (the game has no plain version of it) (v89i). |
 | `[Effects] DustFallSize` | 1.5 | Multiplies the embassy dust fall's sprite size (0.1–50; 1 = as authored). Default 1.5 since v89q, a little easier to see (v89k). |
+| `[Effects] GroundDebrisRange` | 0 | Sets a minimum spawn distance in metres for placed rubble, loose rubbish and paper flyers in GRAW 1.35. Use 35 with the [matching material overrides](tools/ppu-recorder/README.md#ground-debris-draw-distance). |
 | `[Diagnostics] Profile` | 0 | 1 = every 10 s, log where the game thread's time goes (by module) and its top hot spots. |
 | `[Diagnostics] PhysXTrace` | 0 | 1 = every 30 s, log how often the game calls each PhysX scene/actor/SDK function and the shim's fluid functions, by calling module. Adds overhead; for diagnosis only. |
 

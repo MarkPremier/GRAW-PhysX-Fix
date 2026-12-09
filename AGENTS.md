@@ -1112,6 +1112,23 @@ the player. Out of the shim's scope; owner agreed to leave it after these all fa
   are archived under `%TEMP%/graw-rubble-render/trace-v118`. Visual verification
   of the material override is pending.
 
+## v119 extends the range for placed rubble and litter (2026-12-09)
+
+- Ten of the eleven campaign `massunit.bin` files contain the seventeen rubble,
+  rubbish and paper flyer brush types. The same definitions are used in
+  multiplayer maps. The pool hook applies the opt-in range to those units
+  wherever the game places them. The x86 test checked all seventeen names and
+  the installed executable's call sites.
+- `ground_debris_materials.py` generates five material overrides in both game
+  formats from the local bundles. The rubble and rubbish clip planes move
+  from 15 m to 38 m. The three placed flyer variants keep a 4 m fade band,
+  now from 31 to 35 m. The generator verifies the parsed changes and rejects
+  a different existing override. It can be rerun with the same settings.
+- Installed v119 locally with `GroundDebrisRange=35` and all ten material files.
+  The rollback DLL is `PhysXLoader.real.dll.v118`. The other eight loose files
+  added in v119 are under `Local/english/objects/brush/trash` and `flyers`.
+  In-game checks of those materials are pending.
+
 ## Online references checked for authentic settings (Claude, 2026-12-05; no code change)
 
 **PhysX 2.x docs.** The 2.8.1 SDK help files (`PhysicsSDK.chm`, `PhysXDocumentation.chm`) and
