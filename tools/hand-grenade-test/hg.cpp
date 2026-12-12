@@ -1,5 +1,5 @@
-// Hand grenade setups (HandGrenade=launcher/fit/general) on a flat floor, optionally with a wall
-// behind the blast. Built against a copy of the v114 source whose game rays hit the test level.
+// Hand grenade setups and collision refresh checks. Run make-fixture.py
+// before building so game rays hit the test level in the current shim.
 #include <algorithm>
 #include <cassert>
 #include <vector>
@@ -65,25 +65,68 @@ static void run(const char* name, float speed, int mode, bool wall, float axisZ,
     Free28(&f); HeapFree(GetProcessHeap(), 0, &f); fl = {}; DrainMeshes28(); LmGridFree(&fixtureGrid);
 }
 
+static void checkGroundPlacement() {
+    const float ground[] = {-20,-20,0, 20,-20,0, 20,20,0, -20,-20,0, 20,20,0, -20,20,0};
+    fixtureLevel = ground;
+    assert(LmGridBuild(&fixtureGrid, ground, 2, -21, -21, 21, 21, 1));
+    Burst28 f = {};
+    f.card28 = 1;
+    f.mTop28 = 2;
+    f.rayBot28 = -F28_MAP_DOWN;
+    // Open road verifies at a good offset. At the map edge too few rays
+    // hit, but every available height agrees. Neither warrants a reread.
+    LevelScene28& level = g_lvl[0];
+    level.tri = (float*)malloc(sizeof(ground));
+    assert(level.tri);
+    memcpy(level.tri, ground, sizeof(ground));
+    level.nTri = 2;
+    level.harvN = ++g_lvlHarvN;
+    assert(LmGridBuild(&level.grid, level.tri, 2, -21, -21, 21, 21, 1));
+    const float off[] = {0, 0};
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    const LONGLONG end = CardGroundNow28() + frequency.QuadPart;
+    assert(CardTestPlacement28(&f, 0, off, end) == FloorVerified28);
+    f.o28x = 26;
+    assert(CardTestPlacement28(&f, 0, off, end) == FloorSparse28 && !level.recheckGround);
+    f.o28x = 0;
+    assert(CardTestPlacement28(&f, 0, off, 0) == FloorTimeout28 && !level.recheckGround);
+    // A cached placement now conflicts with the game. Discard it and
+    // request one read even if the number of shapes hasn't changed.
+    for (int i = 2; i < 18; i += 3) level.tri[i] += .4f;
+    level.cardState = 1;
+    g_cardLast28[0].ok = 1;
+    assert(CardTestPlacement28(&f, 0, off, end) == FloorConflict28);
+    assert(level.recheckGround && !level.cardState && !g_cardLast28[0].ok);
+    level.recheckGround = false;
+    assert(CardTestPlacement28(&f, 0, off, end) == FloorConflict28 && !level.recheckGround);
+    LvlFree(0);
+    LmGridFree(&fixtureGrid);
+    fixtureLevel = nullptr;
+    puts("Ground alignment: valid, sparse, timed out and conflicting placements passed.");
+}
+
 static void checkLateNativeGround() {
     Burst28 f = {};
     f.card28 = 1;
     f.o28z = -0.15f;
-    f.max28 = 1;
+    f.max28 = 2;
     BYTE sd[0xA4];
     Scene28Desc(sd);
     f.scene28 = ((PFN28_Make)VT28(g28Sdk, 4))(g28Sdk, nullptr, sd);
     assert(f.scene28);
 
     // A fleck already in flight when the local ground finishes cooking.
-    f.pos28 = (float*)Alloc28(12);
-    f.vel28 = (float*)Alloc28(12);
-    f.lifeOut28 = (float*)Alloc28(sizeof(float));
-    assert(f.pos28 && f.vel28 && f.lifeOut28);
+    f.pos28 = (float*)Alloc28(f.max28 * 12);
+    f.vel28 = (float*)Alloc28(f.max28 * 12);
+    f.lifeOut28 = (float*)Alloc28(f.max28 * sizeof(float));
+    f.id28 = (unsigned*)Alloc28(f.max28 * sizeof(unsigned));
+    f.drawFall28 = (DrawFall28*)Alloc28(f.max28 * sizeof(DrawFall28));
+    assert(f.pos28 && f.vel28 && f.lifeOut28 && f.id28 && f.drawFall28);
     float initial[3] = {1, 1, 1}, velocity[3] = {0, -1, 0}, life = 5.0f;
     DWORD count = 1;
     BYTE* desc = f.fluidDesc28;
-    U28(desc, 0x40) = 1;
+    U28(desc, 0x40) = f.max28;
     F28(desc, 0x48) = 20; F28(desc, 0x4C) = 1000; F28(desc, 0x50) = 1.2f;
     F28(desc, 0x54) = 1.44f; F28(desc, 0x58) = .12f; U28(desc, 0x5C) = 16;
     F28(desc, 0x60) = 20; F28(desc, 0x64) = 6; F28(desc, 0x84) = 1;
@@ -91,6 +134,7 @@ static void checkLateNativeGround() {
     U28(desc, 0xD4) = (DWORD)&f.n28; U28(desc, 0xD8) = (DWORD)f.pos28;
     U28(desc, 0xDC) = (DWORD)f.vel28; U28(desc, 0xE0) = (DWORD)f.lifeOut28;
     U28(desc, 0xF4) = U28(desc, 0xF8) = 12; U28(desc, 0xFC) = 4;
+    U28(desc, 0xE8) = (DWORD)f.id28; U28(desc, 0x104) = sizeof(unsigned);
     f.fluid28 = ((PFN28_Make)VT28(f.scene28, 126))(f.scene28, nullptr, desc);
     assert(f.fluid28);
     BYTE particle[0x40] = {};
@@ -104,10 +148,21 @@ static void checkLateNativeGround() {
     constexpr float step = 1.0f / 120.0f;
     for (int i = 0; i < 120; i++) {
         if (i == 10) {
+            // Force a change of particle ID and reproduce a 16 cm step down.
+            f.id28[0] = 1;
+            const float target = f.pos28[1] + f.o28z;
+            f.drawFall28[1] = {target + .16f, .5f, true};
             assert(AddDirectGround28(&f, ground, 2));
             assert(f.mNativeFluidRefresh28);
             MeshStep28(&f, 5.0, 1e30f);
             assert(!f.mNativeFluidRefresh28);
+            assert(f.n28 == 1 && f.id28[0] == 0 && !f.drawFall28[1].active);
+            DrawFall28& fall = f.drawFall28[0];
+            assert(fall.active && fall.speed == .5f);
+            const float first = CardDrawFall28(fall, target, target, step);
+            assert(first > target + .15f && first < target + .16f);
+            for (int tick = 0; tick < 30; ++tick) CardDrawFall28(fall, target, target, step);
+            assert(!fall.active && fall.z == target);
         }
         ((PFN28_Sim)VT28(f.scene28, 140))(f.scene28, nullptr, step);
         DWORD error = 0;
@@ -126,6 +181,7 @@ int main() {
     g_cfgStyle = 2; g_cfgMesh = 0; g_cfgChunks = 0; g_cfgStepRate = 120;
     assert(Init28());
     setvbuf(stdout, nullptr, _IONBF, 0);
+    checkGroundPlacement();
     checkLateNativeGround();
     char nm[64];
     for (int wall = 1; wall >= 0; wall--) {

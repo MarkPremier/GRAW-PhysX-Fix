@@ -474,7 +474,7 @@ typedef struct Burst28 {
     float*      gz28;            /* ground-snap cache per ID: real ground Z     */
     float*      gq28;            /* ... and the X,Y where it was queried (2/ID) */
     BYTE*       gok28;           /* 0 = not queried, 1 = use gz28, 2 = keep plane */
-    BYTE*       frz28;           /* v72 settle, per ID: 1 = stopped, drawn at fp28 */
+    BYTE*       frz28;           /* per ID: 1 = stopped at fp28, 2 = recheck support after ground changed */
     float*      fp28;            /* ... where it stopped (world, 3/ID)           */
     float*      slowT28;         /* ... how long it has been slow on the ground  */
     float*      vRef28;          /* ... its speed when that window began         */
@@ -572,6 +572,7 @@ typedef struct Burst28 {
     BYTE        fluidDesc28[0x160];              /* card debris parameters and output buffers */
     bool        mNativeLate28, scored28;            /* v113 scorecard: native ground came late; already counted */
     int         mNativeFloorHarv28;
+    bool        mRequestedGroundRead28;            /* v123: one early reread per burst on contradictory samples */
     int         mReplacePrismEnd28, mReplacePrismCur28, mReplacePrismFailures28;
     double      mPrismMs28, mMeshSetupMs28;
     int         mMeshCells28, mMeshMiss28, mMeshWalls28, mMeshWallMiss28;
@@ -3981,6 +3982,7 @@ typedef struct {
     float  cardRef[2];                                   /* v88b: where a "no" was decided (it holds within 4 m) */
     int    harvN, harvSeq;                               /* v89d: harvest number; its set's seq when read */
     bool   matchesPreload;                              /* this harvest shares static triangles with the world export */
+    bool   recheckGround;                               /* read this scene after its next completed fetch */
 } LevelScene28;
 #define LVL_KEEP 32
 #define LVL_PRELOAD 33
@@ -4380,8 +4382,12 @@ static void LvlHarvest(int si, void* scene) {
     LoadLevelPreload28();
     LevelScene28* L = &g_lvl[si];
     const DWORD now = GetTickCount();
-    if (L->scene == scene && now - L->checkAt < 2000) return;
     if (L->scene != scene) { LvlFree(si); L->scene = scene; }
+    // Only this scene's completed fetch can safely read its changed shapes.
+    // Coalesce requests, including when the new geometry has the same actor count.
+    const bool recheck = L->recheckGround;
+    if (!recheck && L->checkAt && now - L->checkAt < 2000) return;
+    L->recheckGround = false;
     L->checkAt = now;
     const int set = SetOf(si);
     const int seq = set != NOSET ? g_os[set].seq : 0;
@@ -4405,11 +4411,14 @@ static void LvlHarvest(int si, void* scene) {
             }
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) { return; }
-    if (nStatic == L->nStatic && L->harvSeq == seq && (L->tri || !want)) return;   /* unchanged */
+    if (!recheck && nStatic == L->nStatic && L->harvSeq == seq && (L->tri || !want)) return;   /* unchanged */
     L->matchesPreload = false;
     g_levelPreloadVerified28[si] = false;
     L->nStatic = nStatic;
-    if (want <= 0) return;
+    if (want <= 0) {
+        if (recheck) LvlFree(si);  // the disputed scene has unloaded its triangles
+        return;
+    }
     if (want > LVL_MAX_TRIS) want = LVL_MAX_TRIS;
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
     float* tri = (float*)malloc((size_t)want * 36);
@@ -4480,6 +4489,7 @@ static void LvlHarvest(int si, void* scene) {
     if (!LmGridBuild(&L->grid, tri, n, lo[0] - 0.01f, lo[1] - 0.01f, hi[0] + 0.01f, hi[1] + 0.01f, LVL_BUCKET)) { free(tri); return; }
     L->tri = tri; L->nTri = n; L->nMeshAct = nAct; L->harvestAt = now; L->nHarvest++;
     L->harvN = ++g_lvlHarvN; L->harvSeq = seq;
+    L->cardState = 0;   // A forced refresh may share a clock tick with its predecessor.
     L->matchesPreload = MatchLevelPreload28(*L);
     memcpy(L->lo, lo, 8); memcpy(L->hi, hi, 8);
     const int cx = LmPhase(phx, nph, 0.03f, &L->ph[0]), cy = LmPhase(phy, nph, 0.03f, &L->ph[1]);
@@ -4861,14 +4871,14 @@ static int CardFillCands28(const Burst28* f, int cand[4], int newer = 0) {
             const LevelScene28* L = &g_lvl[si];
             int dup = 0;
             for (int c = 0; c < nc; c++) dup |= cand[c] == si;
-            if (!L->tri || dup || L->harvN <= newer) continue;
+            if (!L->tri || L->recheckGround || dup || L->harvN <= newer) continue;
             const int k = SetOf(si);
             if (k != NOSET && g_os[k].seq != L->harvSeq) continue;   /* v89d: stale, its new set not read yet */
             const float* so = SceneOffset(si);
             const float cx = so ? so[0] : f->o28x, cy = so ? so[1] : f->o28y;
             const float lx = f->o28x - cx, ly = f->o28y - cy, m = F28_FILL_HALFW;
             if (lx < L->lo[0] - m || lx > L->hi[0] + m || ly < L->lo[1] - m || ly > L->hi[1] + m) continue;
-            if (best < 0 || L->harvestAt > g_lvl[best].harvestAt) best = si;
+            if (best < 0 || L->harvN > g_lvl[best].harvN) best = si;
         }
         if (best >= 0) cand[nc++] = best;
     }
@@ -4887,12 +4897,12 @@ static int CardFillCheck28(const LevelScene28* L, const float* smp, int ns, floa
     return inl;
 }
 /* v89b: copy a scene that just lined up into g_lvl[LVL_KEEP] (its triangles, grid and shapes). */
-static DWORD g_lvlKeepHarv = 0; static void* g_lvlKeepScene = NULL;
+static void* g_lvlKeepScene = NULL;
 static void CardKeep28(int si, const float off[2]) {
     const LevelScene28* L = &g_lvl[si];
     LevelScene28* K = &g_lvl[LVL_KEEP];
     g_lvlKeepOff[0] = off[0]; g_lvlKeepOff[1] = off[1];
-    if (K->tri && g_lvlKeepScene == L->scene && g_lvlKeepHarv == L->harvestAt) return;
+    if (K->tri && g_lvlKeepScene == L->scene && K->harvN == L->harvN) return;
     free(K->tri); LmGridFree(&K->grid); free(K->shp); free(K->shpV);
     memset(K, 0, sizeof(*K));
     const int cells = L->grid.w * L->grid.h;
@@ -4915,8 +4925,8 @@ static void CardKeep28(int si, const float off[2]) {
     if (L->nShpV) memcpy(K->shpV, L->shpV, (size_t)L->nShpV * 12);
     K->nShp = L->nShp; K->nShpV = L->nShpV;
     K->lo[0] = L->lo[0]; K->lo[1] = L->lo[1]; K->hi[0] = L->hi[0]; K->hi[1] = L->hi[1];
-    K->harvestAt = L->harvestAt; K->nStatic = L->nStatic;
-    g_lvlKeepScene = L->scene; g_lvlKeepHarv = L->harvestAt;
+    K->harvestAt = L->harvestAt; K->nStatic = L->nStatic; K->harvN = L->harvN;
+    g_lvlKeepScene = L->scene;
 }
 
 /* Rays go through the game and must run on its thread. The wide fit needs only a
@@ -4949,7 +4959,6 @@ struct CardGroundWork28 {
     int candidates[4], harvests[4];
     int chosen, how, lastHarvest;
     int chosenHarvest, shapeHarvest;
-    DWORD keptAt;
     bool hasFarSamples, retried;
     float off[2];
     float samples[CARD_MAX_SAMPLES * 3];
@@ -4958,6 +4967,8 @@ struct CardGroundWork28 {
     CardFitJob28* job;
     BakeFloorCheck28* bakeFloor;
     bool floorOnly;
+    bool checkedFloor;
+    bool retriedFloor;
     bool verifiedLiveFloor;
     double maxSliceMs;
 };
@@ -5031,7 +5042,7 @@ static CardFitJob28* CardQueueFit28(int si, const CardGroundWork28* w, float top
 static bool CardSceneCurrent28(int si, int harvest) {
     const LevelScene28* L = &g_lvl[si];
     const int set = SetOf(si);
-    return L->tri && L->harvN == harvest && (set == NOSET || L->harvSeq == g_os[set].seq);
+    return L->tri && !L->recheckGround && L->harvN == harvest && (set == NOSET || L->harvSeq == g_os[set].seq);
 }
 
 /* The card's owner scene has stationary mirrors in world metres. The same
@@ -5276,7 +5287,9 @@ static void CardDeferGround28(Burst28* f, int shapeRays) {
     }
 }
 
-static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, const float off[2], LONGLONG deadline);
+enum CardFloorTest28 { FloorVerified28, FloorSparse28, FloorConflict28, FloorTimeout28 };
+static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, const float off[2], LONGLONG deadline,
+                                     CardFloorTest28* failure = NULL);
 
 static int CheckMissionPreload28(Burst28* f) {
     if (f->authored28 || f->mOpenWalkway28 || !g28CookTriangles || !f->mSoupTerrainKey28) return -1;
@@ -5329,7 +5342,6 @@ static int CardFillStart28(Burst28* f, const LmGrid* sg, const float* soup, floa
         const int matched = CardTryShapeOffset28(f, candidates, nc, CardGroundNow28() + freq.QuadPart / 800, off, &shapeRays);
         if (matched >= 0) {
             *how = 6;
-            CardRememberOffset28(matched, off, *how);
             return matched;
         }
     }
@@ -5383,7 +5395,7 @@ static float CardBoxFloor28(const LvlShape28& box, const float top[3], float bot
 /* Mirror alignment establishes the transform. Before replacing the bake floor,
  * check that the live scene also has the right surface across the blast area. */
 static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, const float off[2],
-                                     LONGLONG deadline) {
+                                     LONGLONG deadline, CardFloorTest28* failure) {
     static const float sample[][2] = {
         {0,0}, {3,0}, {-3,0}, {0,3}, {0,-3},
         {8,0}, {-8,0}, {0,8}, {0,-8},
@@ -5429,9 +5441,11 @@ static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, con
             else farAgree++;
         }
     }
+    const bool timedOut = why != NULL;
     if (!why) why = disagree > 2 ? "over 2 mismatches" : nearAgree < 3 ? "under 3 near matches"
                   : farAgree < 5 ? "under 5 far matches" : NULL;
     if (why) {
+        if (failure) *failure = disagree > 2 ? FloorConflict28 : timedOut ? FloorTimeout28 : FloorSparse28;
         ShimLog("  fluid[%d] burst %d: live level ground NOT verified (%s): %d near, %d far, %d mismatches; "
                 "samples [%s] (centre, 3 m x4, 8 m x4, 7 m diagonals x4, 12 m x4); mismatches, m above the floor:%s",
                 f->fidx, f->bidx, why, nearAgree, farAgree, disagree, codes, dl ? detail : " none");
@@ -5440,6 +5454,30 @@ static bool CardCheckLiveLevelFloor28(Burst28* f, const LevelScene28& level, con
     ShimLog("  fluid[%d] burst %d: live level ground verified (%d near, %d far, %d mismatches) [%s]",
             f->fidx, f->bidx, nearAgree, farAgree, disagree, codes);
     return true;
+}
+
+/* A repeated road section may win the mirror vote and the small check at
+ * the impact, yet contradict the wider ground samples. Never use that
+ * placement for hole filling or put it in either offset cache. Sparse but
+ * consistent samples still allow the existing bake + level combination. */
+static CardFloorTest28 CardTestPlacement28(Burst28* f, int si, const float off[2], LONGLONG deadline) {
+    LevelScene28& L = g_lvl[si];
+    CardFloorTest28 reason;
+    if (CardCheckLiveLevelFloor28(f, L, off, deadline, &reason)) return FloorVerified28;
+    if (reason != FloorConflict28) return reason;
+
+    if (g_lvl[LVL_KEEP].harvN == L.harvN) g_lvlKeepScene = NULL;
+    if (si < LVL_KEEP) {
+        L.cardState = 0;
+        g_cardLast28[si].ok = 0;
+        if (!f->mRequestedGroundRead28) {
+            f->mRequestedGroundRead28 = true;
+            L.recheckGround = true;
+        }
+    }
+    ShimLog("  fluid[%d] burst %d: rejected conflicting ground alignment scene[%d] at (%.3f, %.3f)%s",
+            f->fidx, f->bidx, si, off[0], off[1], L.recheckGround ? ", reread on next completed fetch" : "");
+    return FloorConflict28;
 }
 
 static void CardAddSample28(CardGroundWork28* w, const Burst28* f, float dx, float dy, float z) {
@@ -5458,10 +5496,9 @@ static void CardCandidates28(Burst28* f, CardGroundWork28* w, int newer) {
 static void CardUseOffset28(CardGroundWork28* w, int si, const float off[2], int how = 4) {
     BakeFloorFree28(w->bakeFloor);
     w->bakeFloor = NULL;
-    CardRememberOffset28(si, off, how);
     w->chosen = si; w->how = si == LVL_KEEP ? 5 : how;
     w->chosenHarvest = g_lvl[si].harvN;
-    w->keptAt = g_lvl[si].harvestAt;
+    w->checkedFloor = w->retriedFloor = w->verifiedLiveFloor = false;
     w->off[0] = off[0]; w->off[1] = off[1];
     w->stage = CardApply;
 }
@@ -5482,7 +5519,7 @@ static void CardCheckOffset28(Burst28* f, CardGroundWork28* w) {
     }
     const LevelScene28* K = &g_lvl[LVL_KEEP];
     const float lx = f->o28x - g_lvlKeepOff[0], ly = f->o28y - g_lvlKeepOff[1];
-    if (K->tri && lx >= K->lo[0] && lx <= K->hi[0] && ly >= K->lo[1] && ly <= K->hi[1]) {
+    if (g_lvlKeepScene && K->tri && lx >= K->lo[0] && lx <= K->hi[0] && ly >= K->lo[1] && ly <= K->hi[1]) {
         const int inl = LmRegInliers(K->tri, &K->grid, w->samples, w->ns, f->mTop28,
                                      g_lvlKeepOff[0], g_lvlKeepOff[1], 0.01f, NULL);
         if (inl >= F28_FILL_MIN_INL && inl * 10 >= w->ns * 3) {
@@ -6667,6 +6704,26 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     } else if (noBake) si = CardFillStart28(f, NULL, NULL, off, &how);
     else if (g_cfgStyle != 2 || !nSoup) si = LvlPick(f->o28x, f->o28y, off, &how);
     else if (cardFill) si = CardFillStart28(f, &sg, sel, off, &how);
+    bool liveFloor = false;
+    if ((cardFill || noBake) && si >= 0 && si < LVL_KEEP && (how == 6 || how == 4) &&
+        !f->authored28 && !f->mOpenWalkway28) {
+        const CardFloorTest28 test = result && result->verifiedLiveFloor ? FloorVerified28 :
+            result && result->checkedFloor ? FloorSparse28 :
+            CardTestPlacement28(f, si, off, CardGroundNow28() + fq.QuadPart / 500);
+        if (test == FloorConflict28 || test == FloorTimeout28) {
+            if (!result) {
+                CardDeferGround28(f, 0);
+                if (test == FloorTimeout28 && f->mGroundWork28)
+                    CardUseOffset28(f->mGroundWork28, si, off, how);
+            }
+            si = -1; how = 0; off[0] = off[1] = 0;
+        } else if (test == FloorVerified28) {
+            CardRememberOffset28(si, off, how);
+            liveFloor = g28CookTriangles != NULL;
+        }
+    } else if (si >= 0 && si < LVL_KEEP && (how == 6 || how == 4)) {
+        CardRememberOffset28(si, off, how);
+    }
     /* v89e: nothing lined up where the bake has holes (or no bake): ground from the game's rays */
     const bool rayGround = result && si < 0 && result->cursor == CARD_GROUND_POINTS && sel;
     if (si < 0 && !nSoup && !rayGround) {
@@ -6684,12 +6741,6 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
     }
     /* then the level triangles (v69) around it -- not the ones the bake already has */
     const LevelScene28* L = si >= 0 ? &g_lvl[si] : NULL;
-    // A current ray-fitted scene also has an established offset. Apply the
-    // full local verification before it can supersede the baked floor.
-    const bool liveFloor = (cardFill || noBake) && si >= 0 && si < LVL_KEEP && (how == 6 || how == 4) &&
-        g28CookTriangles && !f->authored28 && !f->mOpenWalkway28 &&
-        ((result && result->verifiedLiveFloor) ||
-         CardCheckLiveLevelFloor28(f, *L, off, CardGroundNow28() + fq.QuadPart / 500));
     float* walls = (cardFill || liveFloor) && L && !f->authored28 ? (float*)malloc(F28_MESH_MAX_TRIS * 36) : NULL;
     const bool levelFloor = walls && (si >= LVL_PRELOAD || liveFloor);
     if (si >= LVL_PRELOAD && !levelFloor) { si = -1; how = 0; L = NULL; }
@@ -6707,6 +6758,7 @@ static int MeshBegin28(Burst28* f, const CardGroundWork28* result) {
             CardGroundWork28* work = (CardGroundWork28*)calloc(1, sizeof(*work));
             if (work) {
                 CardUseOffset28(work, si, off, how);
+                work->checkedFloor = true;
                 work->floorOnly = true;
                 work->bakeFloor = initial;
                 f->mGroundWork28 = work;
@@ -6949,7 +7001,7 @@ static void CardLateNativeGround28(Burst28* f, LONGLONG start, LONGLONG frequenc
     for (int i = 0; i < nc && CardGroundNow28() < deadline; i++) {
         float off[2];
         const int si = CardTryShapeOffset28(f, candidates + i, 1, min(deadline, start + frequency / 800), off, &rays);
-        if (si < 0 || !CardCheckLiveLevelFloor28(f, g_lvl[si], off, deadline)) continue;
+        if (si < 0 || CardTestPlacement28(f, si, off, deadline) != FloorVerified28) continue;
         CardGroundWork28 fit = {};
         fit.chosen = si; fit.how = 6;
         fit.off[0] = off[0]; fit.off[1] = off[1];
@@ -6960,7 +7012,6 @@ static void CardLateNativeGround28(Burst28* f, LONGLONG start, LONGLONG frequenc
             if (f->gok28) memset(f->gok28, 0, f->max28);
             if (f->drawFloor28)
                 memset(f->drawFloor28, 0, sizeof(DrawFloorCell28) * F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
-            CardRememberOffset28(si, off, 6);
             f->mNativeLate28 = true;
             ShimLog("  fluid[%d] burst %d: native ground replaced fallback from newly loaded level collision",
                     f->fidx, f->bidx);
@@ -6984,6 +7035,8 @@ static void CardGroundStep28(Burst28* f) {
     if (start >= g_cardGroundDeadline28) return;
     if (!w) { CardLateNativeGround28(f, start, fq.QuadPart); return; }
     ++w->ticks;
+    // Give the requested fetch one tick before starting a wide ray survey.
+    if (w->ticks == 1 && f->mRequestedGroundRead28 && w->shapeHarvest == g_lvlHarvN) return;
     if (w->stage != CardApply && f->mNShp28 >= 3 && w->shapeHarvest != g_lvlHarvN) {
         w->shapeHarvest = g_lvlHarvN;
         int candidates[4];
@@ -7078,7 +7131,7 @@ static void CardGroundStep28(Burst28* f) {
     if (w->stage != CardApply || afterWork >= g_cardGroundDeadline28) return;
 
     const bool useFit = w->chosen == LVL_KEEP
-        ? g_lvl[LVL_KEEP].tri && g_lvl[LVL_KEEP].harvestAt == w->keptAt &&
+        ? g_lvlKeepScene && g_lvl[LVL_KEEP].tri && g_lvl[LVL_KEEP].harvN == w->chosenHarvest &&
           g_lvlKeepOff[0] == w->off[0] && g_lvlKeepOff[1] == w->off[1]
         : w->chosen >= 0 && CardSceneCurrent28(w->chosen, w->chosenHarvest);
     if (w->chosen >= 0 && !useFit && !w->floorOnly && !f->authored28 && f->mFillHoles28 >= F28_FILL_MIN_HOLE) {
@@ -7087,7 +7140,25 @@ static void CardGroundStep28(Burst28* f) {
         w->chosen = -1; w->cursor = 0; w->stage = CardSampleGrid;
         return;
     }
-    if (useFit && !w->floorOnly && !w->bakeFloor)
+    // Verify deferred fits before releasing any existing ground. A newer
+    // harvest can still interrupt the grid fallback on the next tick.
+    if (useFit && !w->checkedFloor && !f->authored28 && !f->mOpenWalkway28) {
+        const CardFloorTest28 test = CardTestPlacement28(f, w->chosen, w->off, g_cardGroundDeadline28);
+        if (test == FloorTimeout28 && !w->retriedFloor) {
+            w->retriedFloor = true;
+            return;  // retry with a full work slice
+        }
+        if (test == FloorConflict28 || test == FloorTimeout28) {
+            w->chosen = -1;
+            w->cursor = 0;
+            w->stage = f->mFillHoles28 >= F28_FILL_MIN_HOLE ? CardSampleGrid : CardWaitScene;
+            return;
+        }
+        w->checkedFloor = true;
+        w->verifiedLiveFloor = test == FloorVerified28 && w->chosen < LVL_KEEP && g28CookTriangles;
+        if (CardGroundNow28() >= g_cardGroundDeadline28) return;
+    }
+    if (useFit && !w->floorOnly && !w->verifiedLiveFloor && !w->bakeFloor)
         w->bakeFloor = BakeFloorBegin28(f, f->mTri28, f->mSoup28);
     if (useFit && w->bakeFloor) {
         const int before = w->bakeFloor->rays;
@@ -7103,7 +7174,7 @@ static void CardGroundStep28(Burst28* f) {
     if (needsMesh || useGrid) {
         if (f->mesh28) MeshFree28(f);
         f->mesh28 = MeshBegin28(f, w);
-        if (f->mesh28 && f->frz28) {
+        if (f->mesh28 && f->frz28 && !f->mNativeFluidRefresh28) {
             memset(f->frz28, 0, f->max28);
             memset(f->slowT28, 0, f->max28 * sizeof(float));
         }
@@ -7393,10 +7464,16 @@ static void CardWallCookNext28(Burst28* f) {
 static bool RefreshNativeFluid28(Burst28* f) {
     struct Particle {
         float position[3], velocity[3], life;
+        DrawFall28 fall;
+        bool held;
+        float anchor[3];
+        SettledMotion28 motion;
     };
     const DWORD live = min(f->n28, f->max28);
-    Particle* particles = live ? (Particle*)Alloc28(live * sizeof(Particle)) : NULL;
+    Particle* particles = live ? (Particle*)Alloc28(live * sizeof(Particle) + f->max28) : NULL;
     if (live && !particles) return false;
+    BYTE* seen = live ? (BYTE*)(particles + live) : NULL;
+    bool mapped = f->id28 && U28(f->fluidDesc28, 0xE8) == (DWORD)f->id28;
     DWORD count = 0;
     for (DWORD i = 0; i < live; i++) {
         const float life = f->lifeOut28[i];
@@ -7405,6 +7482,18 @@ static bool RefreshNativeFluid28(Burst28* f) {
         memcpy(p.position, f->pos28 + i * 3, 12);
         memcpy(p.velocity, f->vel28 + i * 3, 12);
         p.life = life;
+        if (!mapped || f->id28[i] >= f->max28 || seen[f->id28[i]]) {
+            mapped = false;
+            continue;
+        }
+        const unsigned id = f->id28[i];
+        seen[id] = 1;
+        if (f->drawFall28) p.fall = f->drawFall28[id];
+        if (f->frz28 && f->frz28[id] && f->fp28 && f->settledMotion28) {
+            p.held = true;
+            memcpy(p.anchor, f->fp28 + id * 3, sizeof(p.anchor));
+            p.motion = f->settledMotion28[id];
+        }
     }
     BYTE pd[0x40] = {};
     U28(pd, 0x00) = (DWORD)&count;
@@ -7422,6 +7511,7 @@ static bool RefreshNativeFluid28(Burst28* f) {
         if (gpuWhy) U28(f->fluidDesc28, 0x13C) &= ~F28_FLUID_HARDWARE;
         else U28(f->fluidDesc28, 0x13C) |= F28_FLUID_HARDWARE;
     }
+    f->n28 = 0;  // only accept a fresh writeback, never the old fluid's rows
     __try {
         replacement = CreateFluidWithFallback28(f->scene28, f->fluidDesc28);
         if (replacement && (!count || ((PFN28_Add)VT28(replacement, 5))(replacement, NULL, pd, 0) == count)) {
@@ -7434,20 +7524,49 @@ static bool RefreshNativeFluid28(Burst28* f) {
         __try { ((PFN28_Release)VT28(f->scene28, 127))(f->scene28, NULL, replacement); }
         __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
-    if (particles) HeapFree(GetProcessHeap(), 0, particles);
-    if (!ready) return false;
+    if (!ready) {
+        f->n28 = live;
+        if (particles) HeapFree(GetProcessHeap(), 0, particles);
+        return false;
+    }
     const bool wasGpu = f->gpu28;
     f->gpu28 = (U28(f->fluidDesc28, 0x13C) & F28_FLUID_HARDWARE) != 0;
     if (g_cfgGpu && wasGpu != f->gpu28)
         ShimLog("  fluid[%d] burst %d: debris fluid moved to the %s%s%s", f->fidx, f->bidx, f->gpu28 ? "GPU" : "CPU",
                 gpuWhy ? ": " : "", gpuWhy ? gpuWhy : "");
-    // A new fluid assigns its own particle IDs.
+    // addParticles on an empty 2.8.3 fluid writes the new IDs immediately, in
+    // seed order, before the first step sorts rows. Verify each row first.
+    mapped = mapped && f->n28 == count;
+    if (seen) memset(seen, 0, f->max28);
+    for (DWORD i = 0; mapped && i < count; ++i) {
+        const unsigned id = f->id28[i];
+        const Particle& p = particles[i];
+        if (id >= f->max28 || seen[id] || p.life != f->lifeOut28[i] ||
+            memcmp(p.position, f->pos28 + i * 3, sizeof(p.position)) ||
+            memcmp(p.velocity, f->vel28 + i * 3, sizeof(p.velocity))) mapped = false;
+        else seen[id] = 1;
+    }
+    // Discard samples of the old surface, but carry verified draw positions
+    // through the change so a lower sample starts a fall instead of a jump.
     if (f->gok28) memset(f->gok28, 0, f->max28);
+    if (f->drawFloor28)
+        memset(f->drawFloor28, 0, sizeof(DrawFloorCell28) * F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
     if (f->frz28) memset(f->frz28, 0, f->max28);
     if (f->slowT28) memset(f->slowT28, 0, f->max28 * sizeof(*f->slowT28));
     if (f->drawFall28) memset(f->drawFall28, 0, f->max28 * sizeof(*f->drawFall28));
-    ShimLog("  fluid[%d] burst %d: refreshed native triangle collision with %lu live particles",
-            f->fidx, f->bidx, count);
+    for (DWORD i = 0; mapped && i < count; ++i) {
+        const unsigned id = f->id28[i];
+        const Particle& p = particles[i];
+        if (f->drawFall28) f->drawFall28[id] = p.fall;
+        if (p.held) {
+            f->frz28[id] = 2;
+            memcpy(f->fp28 + id * 3, p.anchor, sizeof(p.anchor));
+            f->settledMotion28[id] = p.motion;
+        }
+    }
+    if (particles) HeapFree(GetProcessHeap(), 0, particles);
+    ShimLog("  fluid[%d] burst %d: refreshed native triangle collision with %lu live particles%s",
+            f->fidx, f->bidx, count, !count || mapped ? "" : " (ID mapping unverified, draw history cleared)");
     return true;
 }
 
@@ -7508,7 +7627,8 @@ static void MeshStep28(Burst28* f, double budgetMs, float maxDist) {
         }
         if (f->mReplacePrismCur28 == f->mReplacePrismEnd28 &&
             f->mPrismFail28 == f->mReplacePrismFailures28 && f->frz28) {
-            memset(f->frz28, 0, f->max28);
+            // A provisional surface could still have held a fleck at the refresh.
+            for (unsigned id = 0; id < f->max28; ++id) if (f->frz28[id]) f->frz28[id] = 2;
             memset(f->slowT28, 0, f->max28 * sizeof(float));
         }
     }
@@ -8463,6 +8583,16 @@ static void TickBurst28(DummyFluid* fl, Burst28* f, float dt, unsigned* liveIo) 
             if (!f->authored28 && (g_cfgSettle > 0.0f || g_cfgCreep > 0.0f)) {
                 const float sp = sqrtf(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
                 float* fp = &f->fp28[id * 3];
+                if (!late && f->frz28[id] == 2) {
+                    // A pin is only valid if the new collision still supports
+                    // the particle at the old anchor. Otherwise let it fall.
+                    const float dx = wx - fp[0], dy = wy - fp[1], dz = wz - fp[2];
+                    const bool supported = HasParticleGroundContact28(f, i) &&
+                        dx * dx + dy * dy + dz * dz <= F28_SETTLE_DRAW_TOL * F28_SETTLE_DRAW_TOL;
+                    f->frz28[id] = supported ? 1 : 0;
+                    if (!supported && f->drawFall28 && !f->drawFall28[id].active)
+                        f->drawFall28[id] = {fp[2], 0.0f, true};
+                }
                 if (f->frz28[id]) {
                     const float dx = wx - fp[0], dy = wy - fp[1], dz = wz - fp[2];
                     const float distance2 = dx * dx + dy * dy + dz * dz;
@@ -9962,7 +10092,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v122 for GRAW (a GPU fault turns GPU debris off for the session and its scene is never reused; optional, off by default: card debris on car roofs the game's rays see, [Debris] RaisedColliders, and a raised-surface survey, RaisedSurvey; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v123 for GRAW (reject conflicting ground placements and recheck the scene on its next fetch, preserve falling flecks across collision refreshes; a GPU fault turns GPU debris off for the session and its scene is never reused; optional, off by default: card debris on car roofs the game's rays see, [Debris] RaisedColliders, and a raised-surface survey, RaisedSurvey; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

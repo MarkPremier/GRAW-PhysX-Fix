@@ -112,6 +112,35 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v123 local test build (2026-12-13)
+
+- Installed as `PhysXLoader.real.dll`, with v122 in `PhysXLoader.real.dll.v122`.
+  The recorder and INI are unchanged. No release. Gameplay verification is pending.
+- In `PhysXRecord-20261209-232112.bin`, emitter 3, an old scene snapshot aligned
+  at X −53.385 m by seven mirrors to six. That placement failed six of the wider
+  floor checks but v122 still used 890 of its triangles. The fresh snapshot
+  aligned at X −83.385 m by 15 to seven and passed all 16 available samples.
+- Card debris now rejects a placement with more than two mismatches before
+  filling gaps or caching the offset. The shim requests one early reread per
+  affected burst at the scene's next completed fetch, even with an unchanged
+  static actor count. It preserves GRAW's bake while waiting. Sparse consistent
+  samples can still support a combined floor. Look for
+  `rejected conflicting ground alignment` followed by `live level ground verified`.
+- When rebuilding an active fluid, verify the new particle IDs against the seed
+  rows before restoring draw heights and falling speeds. Recheck settled flecks
+  against the new contacts. If ID mapping fails, clear the history and log
+  `ID mapping unverified`. The hand grenade harness checks ground selection,
+  a 16 cm descent across a changed particle ID and the remaining lifetime.
+- The x86 replay used captured geometry and frame intervals, with game rays
+  simulated from that geometry and moving twins omitted. With fresh collision
+  supplied at the next update, all 1,800 flecks survived and the first 300
+  updates needed zero draw lifts. With the original 1.31 s delay, small
+  corrections remained. Neither run had isolated drops over 4 cm. Holding
+  refresh at the original frame in a separate comparison, v122 reproduced
+  16 such drops and the new refresh function eliminated them. CPU and GPU
+  remapping, the Guardrail street, a wall, the raised edge and a 10 cm kerb
+  passed offline. Retest the first blast after moving along the street.
+
 ## v122: a GPU fault no longer cascades into a crash (Claude, 2026-12-09)
 
 - Game crash with Gpu=1 (log 23:17): a launcher burst on the GPU (preloaded native triangle ground + 8 mirrored convexes, blast at 1.8 m against a wall) faulted inside PhysXCore 2.8.3 simulate: AV read 0 at PhysXCore.dll+0x1CA4C6 (stack +0x1BFBF8, +0xE8D86; nvgpucomp32 on the stack). Kick28All caught it and marked the burst dead, but the worker released its actors fine and POOLED the scene. The next burst reused it (`Scene::simulate: still processing last simulate call`, 118 of 120 frames late, 105 particles), and the game died on the blast after (no FAULT line). The same spot ran 6 GPU launcher bursts fine before: intermittent, inside NVIDIA's code.
