@@ -112,6 +112,29 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v127 local test build (2026-12-13)
+
+- Local SharedParticleCap=0 at the owner's request. Mode 2 visibly restarted
+  streams after older flecks expired. Mode 1 kept all seven v126 streams
+  within 0.45 s. The DLL change leaves all settings alone.
+- Before merging supplemental static faces, CardWallPrepare28 checks the
+  actual projected triangles against the 15 m radius. This excludes a
+  roughly 391 m long diagonal wall that passed the bounding box check.
+  Large faces crossing or enclosing the radius are kept.
+- CardGroundDraw28 uses the local floor grid at the fleck's own XY on
+  verified level ground. A miss retains game-ray recovery. Bake-only and
+  fallback scenes retain their old behaviour. No change to step-down gravity.
+- In PhysXRecord-20261213-180211.bin, emitter 7 at +0.897 s, the 40 cm cell
+  centre was on the pavement while a fleck at (67.8279, -7.93488) was still
+  on the road. Offline with the saved level and bake, using mesh rays as
+  game rays, that sample went from 12.393 cm lift to none. At emitters 3
+  and 7 with small safety-plane variations, three convex cook errors across
+  seven trials became zero. Live confirmation is pending. Check the shutdown
+  scorecard and verified static faces lines. Keep the v126 DLL for rollback.
+- Added kerb, gap and face range checks to tools/hand-grenade-test/hg.cpp.
+  Regenerate fixture.cpp before building. The separate Guardrail street,
+  wall, 10 cm kerb and captured raised-edge replays passed on CPU.
+
 ## v126 local test build (2026-12-13)
 
 - Local SharedParticleCap=2. Default 0 keeps independent streams. Mode 1

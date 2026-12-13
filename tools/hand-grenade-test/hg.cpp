@@ -288,12 +288,60 @@ static void checkPool(int mode, int hz, bool cancel, bool keepThird = false) {
     fl = {}; DrainMeshes28(); LmGridFree(&fixtureGrid);
 }
 
+// One recovery cell covers both a lower road and a raised pavement.
+// Verify both heights, plus the game-ray fallback beyond the floor mesh.
+static void checkKerbRecovery() {
+    float ground[] = {
+        0,0,-.125f,  .15f,0,-.125f, .15f,1,-.125f,
+        0,0,-.125f,  .15f,1,-.125f, 0,1,-.125f,
+        .15f,0,0, 1,0,0, 1,1,0,  .15f,0,0, 1,1,0, .15f,1,0
+    };
+    Burst28 f = {};
+    f.o28z = -.14f;
+    f.mDirectGround28 = true;
+    f.mTri28 = ground;
+    assert(LmGridBuild(&f.mGrid28, ground, 4, -1,-1,2,2,.5f));
+    fixtureLevel = ground;
+    assert(LmGridBuild(&fixtureGrid, ground, 4, -1,-1,2,2,.5f));
+    std::vector<DrawFloorCell28> cells(F28_DRAW_FLOOR_GRID * F28_DRAW_FLOOR_GRID);
+    f.drawFloor28 = cells.data();
+    assert(fabsf(CardGroundDraw28(&f,.10f,.2f) + .125f) < .0001f);
+    assert(fabsf(CardGroundDraw28(&f,.19f,.2f)) < .0001f);
+    assert(f.snapRayN28 == 0);
+    LmGridFree(&f.mGrid28);
+    assert(LmGridBuild(&f.mGrid28, ground, 2, -1,-1,2,2,.5f));
+    assert(fabsf(CardGroundDraw28(&f,.19f,.2f)) < .0001f);
+    assert(f.snapRayN28 == 1);
+    assert(fabsf(CardGroundDraw28(&f,.10f,.2f) + .125f) < .0001f);
+    assert(CardGroundDraw28(&f,1.4f,.2f) == f.o28z);
+    LmGridFree(&f.mGrid28);
+    LmGridFree(&fixtureGrid);
+    fixtureLevel = nullptr;
+}
+
+static void checkStaticRange() {
+    const float remote[] = {168.848f,-295.933f,5.608f, -107.941f,-19.144f,5.608f, -107.941f,-19.144f,9.894f};
+    assert(!CardFaceInRange28(remote,65.155f,-4.619f));
+    const float tangent[] = {-40,15,0, 40,15,0, 40,15,4};
+    assert(CardFaceInRange28(tangent,0,0));
+    assert(!CardFaceInRange28(tangent,0,-.1f));
+    const float roof[] = {-100,-100,3, 100,-100,3, 0,100,3};
+    assert(CardFaceInRange28(roof,0,0));
+    const float reverse[] = {0,100,3, 100,-100,3, -100,-100,3};
+    assert(CardFaceInRange28(reverse,0,0));
+    const float column[] = {1,1,0, 1,1,1, 1.1f,1,1};
+    assert(CardFaceInRange28(column,0,0));
+    assert(!CardFaceInRange28(column,30,1));
+}
+
 int main() {
     g_logFile = fopen("hg-shim.log", "w");
     g_cfgStyle = 2; g_cfgMesh = 0; g_cfgChunks = 0; g_cfgStepRate = 120;
     assert(Init28());
     setvbuf(stdout, nullptr, _IONBF, 0);
     checkGroundPlacement();
+    checkKerbRecovery();
+    checkStaticRange();
     checkLateNativeGround();
     checkPool(POOL_DEFER,120,false);
     checkPool(POOL_DEFER,60,false);
