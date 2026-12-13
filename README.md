@@ -5,9 +5,9 @@ Warfighter (GRAW 1)** run its AGEIA PhysX effects on a modern PC without a
 PhysX PPU card. It stops the game crashing on explosions and brings back the
 PPU-only explosion debris, simulated on the CPU.
 
-Current build: **v106** (prerelease). Latest stable release: **v89q**.
+**[Download v127](https://github.com/MarkPremier/GRAW-PhysX-Fix/releases/download/v127/GRAW-PhysX-Fix-v127.zip)** · Latest stable release
 
-**Download:** a ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
+The ready-to-use zip (the DLL, `PhysXShim.ini`, a 4 GB patch
 script for `graw.exe` and `INSTALL.txt`) is on the
 [Releases page](https://github.com/MarkPremier/GRAW-PhysX-Fix/releases).
 No Visual Studio needed.
@@ -132,6 +132,10 @@ The release zip's `INSTALL.txt` has the same steps.
    and `Enable-4GB.ps1` there first). See *4 GB patch* below.
 5. Launch the game. `PhysXShim.log` appears in the game folder.
 
+**Upgrading from an earlier release?** Keep your original backup and replace
+the shim DLL. To keep a customised INI and use the new shared pool, set
+`SharedParticleCap=1` under `[Debris]`. An explicit `0` keeps independent bursts.
+
 **To roll back**, delete the shim `PhysXLoader.dll` and `PhysXShim.ini`, then
 rename `PhysXLoader.dll.original` back to `PhysXLoader.dll`. If you ran the
 4 GB patch, copy `graw.exe.bak` over `graw.exe`.
@@ -145,7 +149,7 @@ line shows the values in use.
 | Setting | Default | Effect |
 |---|---|---|
 | `DebrisCount` | 1800 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
-| `SharedParticleCap` | 0 | Card debris in the same GRAW fluid. `0` gives each burst its own budget. `1` discards flecks over the limit. `2` waits for free slots while the emitter is active. This matches the measured 1,999 live peak in a 2,000-slot fluid on PhysX 2.6.4 and 2.8.3 software. Flecks can appear several seconds later. Original PPU behaviour remains unverified. |
+| `SharedParticleCap` | 1 | In card mode, overlapping bursts in the same GRAW fluid share its particle limit. `1` discards excess flecks, so rapid follow-ups can look sparser. `0` gives each burst its own budget. `2` waits for free slots and can emit flecks several seconds later, as observed in PhysX 2.6.4 and 2.8.3 software tests. The original PPU's overflow behaviour remains unverified. |
 | `SizeScale` | 1.0 | Fleck size. 1.0 is the game's own 9 cm flecks. |
 | `ThrowScale` | 1.0 | Launch speed multiplier. In card mode it scales `SpeedCap` up to the cap. |
 | `SpeedCap` | 8.64 | Debris speed limit in m/s and the default launch speed in card mode. Set to 0 to use the converted emitter speed. |

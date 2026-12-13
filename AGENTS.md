@@ -10,7 +10,7 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   the owner's real e-mail address in commits, files or requests.
 - **Pushing:** don't push, tag or make GitHub releases unless the owner asks.
   The repo is `MarkPremier/GRAW-PhysX-Fix`. The latest release is
-  v122 (2026-12-09, owner-tested; Gpu=0 default). v104 and v106 are prereleases. The zip is built from
+  v127 (2026-12-13, SharedParticleCap=1, Gpu=0). v104 and v106 are prereleases. The zip is built from
   PhysXLoader.dll, PhysXShim.ini and release/*.
 - **Settings to keep (v75, owner-approved):**
   - `Style=card`: GRAW's own emitter, run as the card ran it.
@@ -112,9 +112,9 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
-## v127 local test build (2026-12-13)
+## v127 release (2026-12-13)
 
-- Local SharedParticleCap=0 at the owner's request. Mode 2 visibly restarted
+- The owner selected SharedParticleCap=1 locally and for release. Mode 2 restarted
   streams after older flecks expired. Mode 1 kept all seven v126 streams
   within 0.45 s. The DLL change leaves all settings alone.
 - Before merging supplemental static faces, CardWallPrepare28 checks the
@@ -129,8 +129,10 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   on the road. Offline with the saved level and bake, using mesh rays as
   game rays, that sample went from 12.393 cm lift to none. At emitters 3
   and 7 with small safety-plane variations, three convex cook errors across
-  seven trials became zero. Live confirmation is pending. Check the shutdown
-  scorecard and verified static faces lines. Keep the v126 DLL for rollback.
+  seven trials became zero. The v127 live run with the pool off had seven
+  native bursts, no failed hulls and no logged lifts. The owner then turned
+  mode 1 back on. The packaged INI and missing-key default both use 1.
+  Preserve explicit settings on upgrade. Keep the v126 DLL for rollback.
 - Added kerb, gap and face range checks to tools/hand-grenade-test/hg.cpp.
   Regenerate fixture.cpp before building. The separate Guardrail street,
   wall, 10 cm kerb and captured raised-edge replays passed on CPU.
