@@ -112,6 +112,17 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v124: optional HandGrenadeUpright (Claude, 2026-12-13; local test, not pushed)
+
+- Owner: v123's hand grenade looked too full: debris already on the ground, then the airborne flecks landing on it. Not caused by v123. The recorder shows 1800 flecks per blast in both v122 and v123. The difference is the game's emitter axis.
+  - Upright grenades get axis (0,0,1): 0-12% of flecks on the ground at +0.25 s.
+  - A grenade lying on its side gets a sideways or slightly downward axis, for example (0.88,-0.46,-0.13), (-0.15,-0.95,-0.26) or (0.98,0,0.20): 30-58% on the ground at +0.25 s, and 94% for (0.20,0.03,-0.98) in the 9 Dec recording.
+  - Half of the 90-degree cone starts in the ground and slides out at once. The card was given the same axis and rule, so this is probably authentic. No footage of a sideways grenade exists.
+- `[Debris] HandGrenadeUpright` (default 0). With 1, a card-mode hand grenade (speed 540) that goes off within 0.5 m of the floor with axis z < 0.9 is aimed at (0,0,1).
+  - Exception: when the axis's horizontal part points out of a wall from the blast's wall hits (`aimN`, dot > 0.7), the game's axis is kept.
+  - Log lines: `hand grenade on the ground, axis (...) -> straight up` or `hand grenade against a wall, game axis kept`.
+- Installed with HandGrenadeUpright=1 in the game INI (backup `PhysXShim.ini.v123`). The v123 DLL is in `PhysXLoader.real.dll.v123`.
+
 ## v123 local test build (2026-12-13)
 
 - Installed as `PhysXLoader.real.dll`, with v122 in `PhysXLoader.real.dll.v122`.
