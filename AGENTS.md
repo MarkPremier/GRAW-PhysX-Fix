@@ -112,6 +112,36 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v125 local test build (2026-12-13)
+
+- Compared the captured constant-flow settings with the native PhysX 2.8.3
+  CPU emitter in free space. This is a later SDK than GRAW's 2.3.3 PPU.
+  With 1,800 particles, 4,000/s, 120 Hz and 8.64 m/s, native randomPos
+  spans both signs of the emitter axis. Native 47.5% behind the centre,
+  v124 0%, v125 47.4% (0.1 mm tolerance). Mean axial offset was 3.58 cm
+  native, 44.91 cm v124, 4.34 cm v125. With randomPos zero, both have
+  mean 3.39 cm. Emission slot i of n in a substep starts i/(n+1) of a
+  step forward. The existing uniform polar angle was already close.
+- Card mode now uses the game's rotation for position jitter, including
+  the full lateral randomPos for the hand effect. HandGrenadeSpread still
+  scales horizontal velocity. Position choices that cross geometry try the
+  opposite offset and bounded retries. Each burst owns its nearby box list.
+  A rear wall found by a game ray but missing on the mesh ray keeps the
+  forward-only constraint for that burst. No new collision surfaces.
+- The first simulation step counts the initial particles once. At 120 Hz
+  the first three totals are 33, 66, 100 and tick 54 reaches 1,800.
+  The renderer already handles opacity from each fleck's remaining life.
+  The hand effect starts fading in at age 0.63204 s and reaches 220 at
+  2.40926 s. Launcher starts at 220. No extra rendering delay.
+- Local HandGrenadeUpright=0 restores GRAW's direction, including sideways
+  and downward. Hand lift, velocity spread, contact, GPU, shared cap and
+  embassy settings unchanged. Backups PhysXLoader.real.dll.v124 and
+  PhysXShim.ini.v124. Local gameplay verification pending.
+- In tools/hand-grenade-test run python make-fixture.py, build.cmd, then
+  emission.exe and hg.exe. Both passed. Covers native scatter and staggering,
+  wall, floor and box rejection, tilt, frame grouping (60/120 Hz), writeback
+  ages against XML keys, late ground refresh and ground alignment.
+
 ## v124: optional HandGrenadeUpright (Claude, 2026-12-13; local test, not pushed)
 
 - Owner: v123's hand grenade looked too full: debris already on the ground, then the airborne flecks landing on it. Not caused by v123. The recorder shows 1800 flecks per blast in both v122 and v123. The difference is the game's emitter axis.

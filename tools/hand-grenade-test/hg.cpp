@@ -12,7 +12,7 @@ static float pct(std::vector<float> v, float q) {
     return v[at];
 }
 
-static void run(const char* name, float speed, int mode, bool wall, float axisZ, float srcZ, float spread = 0.55f) {
+static void run(const char* name, float speed, int mode, bool wall, float axisZ, float srcZ, float spread = 0.55f, int hz = 120) {
     g_cfgHandGrenade = mode; g_cfgHandSpread = spread; g_cfgLauncherContact = true;
     g_cfgDamping = -1; g_cfgBounce = -1; g_cfgGroundStick = -1;
     // floor 60x60 m at z 0; wall at x = -0.3 (normal +x), 10 m high
@@ -41,26 +41,42 @@ static void run(const char* name, float speed, int mode, bool wall, float axisZ,
     Burst28& f = *fl.b28[0];
     printf("%-26s", name);
     float peak = 0;
-    constexpr float dt = 1.f / 120;
-    for (int tick = 1; tick <= 540; tick++) {
+    const float dt = 1.f / hz;
+    // GRAW creates the burst and ticks it before the first simulate.
+    unsigned first = 0;
+    TickBurst28(&fl, &f, dt, &first);
+    assert(f.emAdded28 == 4000u / hz && f.emLeft28 == 1800 - f.emAdded28);
+    assert(fabsf(f.emAx28[2] - axisZ) < .0001f);
+    if (wall && !f.mesh28) assert(f.emForwardOnly28);
+    int firstVisible = 0, firstPeak = 0;
+    for (int tick = 1; tick <= hz*9/2; tick++) {
         ((PFN28_Sim)VT28(f.scene28, 140))(f.scene28, nullptr, dt);
         DWORD err = 0;
         assert(((PFN28_Fetch)VT28(f.scene28, 142))(f.scene28, nullptr, 1, 1, &err));
         unsigned drawn = 0;
         TickBurst28(&fl, &f, dt, &drawn);
+        if (tick <= hz*9/20) assert(drawn == unsigned(tick * 4000 / hz));
         std::vector<float> z, r, ay, x;
         for (unsigned i = 0; i < drawn; i++) {
+            // Per-fleck visibility from e_explosions.xml, applied by GRAW.
+            const float age = 1.f - life[i] / fl.gameB;
+            assert(age >= 0 && age <= 1);
+            if (!firstVisible && (speed == 600 || age > .126408f)) firstVisible = tick;
+            if (!firstPeak && (speed == 600 || age >= .481852f)) firstPeak = tick;
+            if (wall && tick <= 54) assert(pos[3*i] > -.30f);
             z.push_back(pos[3 * i + 2]); r.push_back(hypotf(pos[3 * i], pos[3 * i + 1]));
             ay.push_back(fabsf(pos[3 * i + 1])); x.push_back(pos[3 * i]);
         }
         peak = fmaxf(peak, pct(z, .99f));
-        if (tick == 72) {   // +0.6 s
+        if (tick == hz*3/5) {   // +0.6 s
             int above = 0; for (float h : z) above += h > 2.5f;
             printf(" | 0.6s: z90 %4.2f m, >2.5m %3d%%", pct(z, .9f), drawn ? 100 * above / (int)drawn : 0);
         }
-        if (tick == 300 || tick == 540)   // +2.5 s, +4.5 s
+        if (tick == hz*5/2 || tick == hz*9/2)   // +2.5 s, +4.5 s
             printf(" | %.1fs: r95 %5.2f, along-wall95 %5.2f, out95 %5.2f", tick * dt, pct(r, .95f), pct(ay, .95f), pct(x, .95f));
     }
+    assert(firstVisible == (speed == 600 ? 1 : int(ceil(.126408*5*hz))));
+    assert(firstPeak == (speed == 600 ? 1 : int(ceil(.481852*5*hz))));
     printf(" | peak99 %4.2f m\n", peak);
     Free28(&f); HeapFree(GetProcessHeap(), 0, &f); fl = {}; DrainMeshes28(); LmGridFree(&fixtureGrid);
 }
@@ -191,5 +207,10 @@ int main() {
             run(nm, 540, 1, wall, wall ? 0.f : 1.f, wall ? 1.0f : 0.05f, s);
         }
         run("launcher setup", 540, 0, wall, wall ? 0.f : 1.f, wall ? 1.0f : 0.05f);
+        run("launcher", 600, 0, wall, wall ? 0.f : 1.f, wall ? 1.0f : 0.05f);
+        if (!wall) {
+            run("tilted hand grenade", 540, 1, false, -.13f, .05f);
+            run("60 Hz game frames", 540, 1, false, 1.f, .05f, .55f, 60);
+        }
     }
 }

@@ -8,3 +8,5 @@ if not defined UniversalCRTSdkDir (
 )
 cd /d "%~dp0"
 cl /nologo /O2 /MT /D _CRT_SECURE_NO_WARNINGS /I "%~dp0..\.." hg.cpp /Fe:hg.exe advapi32.lib
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /MT /D _CRT_SECURE_NO_WARNINGS emission.cpp /Fe:emission.exe advapi32.lib

@@ -553,6 +553,9 @@ typedef struct Burst28 {
     unsigned    emLeft28, emAdded28;
     unsigned    poolLive28, emPoolSkipped28;
     float       emRate28, emAcc28, emSpeed28, emCos28, emT28;
+    SBox28*     emBoxes28; int nEmBoxes28;  /* local spawn obstacles owned by this burst */
+    bool        emForwardOnly28;        /* game wall missing from the local mesh */
+    float       emRight28[3];           /* GRAW's first rotation column, if valid */
     float       emPos28[3];             /* local Y-up */
     float       emAx28[3];              /* world Z-up, unit */
     int         card28;                 /* v74 Style=card: GRAW's emitter as the card ran it */
@@ -1595,6 +1598,7 @@ static float Floor28Mask(float ox, float oy, float oz, float fallback, int* nHit
 
 static void Free28(Burst28* f) {
     CardWallFree28(f);
+    free(f->emBoxes28); f->emBoxes28 = NULL; f->nEmBoxes28 = 0;
     free(f->mFilteredBake28); f->mFilteredBake28 = NULL;
     CardGroundFree28(f->mGroundWork28);
     f->mGroundWork28 = NULL;
@@ -2862,11 +2866,72 @@ static void* MakeEffectEmitter28(Burst28* f, const DummyEmitter& em) {
     return ((PFN28_Make)VT28(f->fluid28, 1))(f->fluid28, NULL, ed);
 }
 
-static void StreamOne28(const Burst28* f, float* pos, float* vel) {
+/* v125: the native constant-flow emitter staggers each step's births along
+ * its axis by i/(count+1) of one step. Use the absolute emission slot so
+ * grouping multiple steps into one game frame doesn't stretch the offsets. */
+static float BirthLead28(const Burst28* f, unsigned slot) {
+    const double perStep = (double)f->emRate28 / g_cfgStepRate;
+    if (perStep <= 1.0) return 0.0f;
+    const double step = ceil((slot + 1.0) * g_cfgStepRate / f->emRate28);
+    const unsigned begin = (unsigned)floor((step - 1) * perStep + 1e-8);
+    const unsigned end = (unsigned)floor(step * perStep + 1e-8);
+    return (f->emSpeed28 / g_cfgStepRate) * (slot - begin) / (end - begin + 1);
+}
+
+static bool ClearBirth28(const Burst28* f, const float q[3]) {
+    const float* src = f->emPos28;
+    if (!f->noSafetyPlane28 && q[1] < 0.0f) return false;
+    if (f->mesh28 && f->mTri28) {
+        const float a[3] = {src[0]+f->o28x, src[2]+f->o28y, src[1]+f->o28z};
+        const float b[3] = {q[0]+f->o28x, q[2]+f->o28y, q[1]+f->o28z};
+        float t;
+        if (LmRaySeg(&f->mGrid28, f->mTri28, a, b, 0.0f, &t) >= 0) return false;
+    } else if (!f->noSafetyPlane28 && q[1] + f->o28z < f->mSurf28) return false;
+    // Test the segment through a thin box too. For convex proxies keep the
+    // previous endpoint test: their enclosing boxes can include empty space.
+    for (int i = 0; i < f->nEmBoxes28; ++i) {
+        const SBox28& b = f->emBoxes28[i];
+        float lo = b.mesh ? 1.0f : 0.0f, hi = 1.0f;
+        for (int k = 0; k < 3 && lo <= hi; ++k) {
+            float start = 0, delta = 0;
+            for (int j = 0; j < 3; ++j) {
+                start += (src[j] - b.c[j]) * b.r[3*j+k];
+                delta += (q[j] - src[j]) * b.r[3*j+k];
+            }
+            const float h = b.h[k] + .02f;
+            if (fabsf(delta) < 1e-7f) {
+                if (fabsf(start) > h) lo = 2.0f;
+            } else {
+                const float a = (-h - start) / delta, z = (h - start) / delta;
+                lo = fmaxf(lo, fminf(a,z)); hi = fminf(hi, fmaxf(a,z));
+            }
+        }
+        if (lo <= hi) return false;
+    }
+    return true;
+}
+
+// A wall impact sometimes has no wall in the bake. Only in that case
+// keep the old forward-only spawn on this side of the game ray hit.
+// This does not add a collider or affect flecks after emission.
+static bool MissingRearWall28(const Burst28* f) {
+    const float* axis = f->emAx28;
+    if (fabsf(axis[2]) > .5f || f->emRP28[2] <= 0) return false;
+    const float a[3] = {f->emPos28[0]+f->o28x, f->emPos28[2]+f->o28y, f->emPos28[1]+f->o28z};
+    float b[3], n[3], t;
+    for (int j = 0; j < 3; ++j) b[j] = a[j] - axis[j]*f->emRP28[2];
+    if (f->mesh28 && f->mTri28 && LmRaySeg(&f->mGrid28, f->mTri28, a, b, 0.0f, &t) >= 0) return false;
+    return GrawRaySeg(a[0],a[1],a[2],b[0],b[1],b[2],NULL,n) && fabsf(n[2]) < .5f &&
+           fabsf(n[0]*axis[0] + n[1]*axis[1] + n[2]*axis[2]) > .8f;
+}
+
+static void StreamOne28(const Burst28* f, float* pos, float* vel, unsigned slot) {
     const float ax = f->emAx28[0], ay = f->emAx28[1], az = f->emAx28[2];
     const float horizontal = f->handGrenade28 ? g_cfgHandSpread : 1.0f;
     float ux, uy, uz;                                       /* u, w: perpendicular to the axis */
-    if (fabsf(az) < 0.9f) { ux = ay; uy = -ax; uz = 0.0f; } else { ux = 0.0f; uy = az; uz = -ay; }
+    if (f->card28 && (f->emRight28[0] || f->emRight28[1] || f->emRight28[2])) {
+        ux = f->emRight28[0]; uy = f->emRight28[1]; uz = f->emRight28[2];
+    } else if (fabsf(az) < 0.9f) { ux = ay; uy = -ax; uz = 0.0f; } else { ux = 0.0f; uy = az; uz = -ay; }
     float ul = sqrtf(ux * ux + uy * uy + uz * uz); ux /= ul; uy /= ul; uz /= ul;
     const float wx = ay * uz - az * uy, wy = az * ux - ax * uz, wz = ax * uy - ay * ux;
     /* v58 stream: uniform over the cone's solid angle. v74 card: the angle from the axis
@@ -2882,22 +2947,28 @@ static void StreamOne28(const Burst28* f, float* pos, float* vel) {
         float vn = vx * f->aim28[w][0] + vy * f->aim28[w][1];
         if (vn < 0.0f) { vx -= 2.0f * vn * f->aim28[w][0]; vy -= 2.0f * vn * f->aim28[w][1]; }
     }
-    pos[0] = f->emPos28[0] + horizontal * 0.01f * (FastRand() * 2.0f - 1.0f);
-    pos[1] = f->emPos28[1] + 0.01f * FastRand();
-    pos[2] = f->emPos28[2] + horizontal * 0.01f * (FastRand() * 2.0f - 1.0f);
-    if (f->card28) {   /* v74: randomPos -- across the axis +-rp, along it only forward (0..rp: never into the ground or wall) */
-        const float a = (FastRand() * 2.0f - 1.0f) * f->emRP28[0], b = (FastRand() * 2.0f - 1.0f) * f->emRP28[1], z = FastRand() * f->emRP28[2];
-        const float ox = ux * a + wx * b + ax * z, oy = uy * a + wy * b + ay * z, oz = uz * a + wz * b + az * z;   /* world Z-up */
-        float q[3] = { f->emPos28[0] + horizontal * ox, f->emPos28[1] + oz, f->emPos28[2] + horizontal * oy };   /* local Y-up */
-        int ok = !InSBox28(q, 0.02f);
-        if (ok && f->mesh28 && f->mTri28) {     /* nothing of the level between the impact point and there */
-            const float p0[3] = { f->emPos28[0] + f->o28x, f->emPos28[2] + f->o28y, f->emPos28[1] + f->o28z };
-            const float p1[3] = { q[0] + f->o28x, q[2] + f->o28y, q[1] + f->o28z };
-            float t; ok = LmRaySeg(&f->mGrid28, f->mTri28, p0, p1, 0.0f, &t) < 0;
-        }
-        if (ok) { pos[0] = q[0]; pos[1] = q[1]; pos[2] = q[2]; }
-    }
     vel[0] = horizontal * vx; vel[1] = vz; vel[2] = horizontal * vy; /* Z-up -> local Y-up */
+    if (!f->card28) {
+        pos[0] = f->emPos28[0] + 0.01f * (FastRand() * 2.0f - 1.0f);
+        pos[1] = f->emPos28[1] + 0.01f * FastRand();
+        pos[2] = f->emPos28[2] + 0.01f * (FastRand() * 2.0f - 1.0f);
+    } else {
+        // Native randomPos is symmetric on ALL three local axes. Preserve
+        // the velocity sample if geometry rules out its starting position.
+        const float lead = BirthLead28(f, slot);
+        memcpy(pos, f->emPos28, 12);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const float a = (FastRand()*2-1)*f->emRP28[0], b = (FastRand()*2-1)*f->emRP28[1];
+            const float z = (FastRand()*2-1)*f->emRP28[2] + lead;
+            const float offset[3] = {ux*a + wx*b + ax*z, uz*a + wz*b + az*z, uy*a + wy*b + ay*z};
+            for (int sign = 1; sign >= -1; sign -= 2) {
+                if (f->emForwardOnly28 && sign*z < 0) continue;
+                float q[3];
+                for (int j = 0; j < 3; ++j) q[j] = f->emPos28[j] + sign*offset[j];
+                if (ClearBirth28(f, q)) { memcpy(pos, q, 12); return; }
+            }
+        }
+    }
 }
 /* Called under g_fluidLock. Each burst has its own solver; the game's
  * descriptor supplies one emission budget across the debris in this fluid. */
@@ -2917,6 +2988,7 @@ static void StreamEmit28(DummyFluid* fl, Burst28* f, float dt) {
     if (!f->emLeft28 || !f->fluid28) return;
     f->emT28 += dt;
     f->emAcc28 += f->emRate28 * dt;
+    if (f->emAcc28 < 1.0f) return;  /* first step already seeded at creation */
     DWORD cnt = (DWORD)f->emAcc28;
     if (cnt > f->emLeft28) cnt = f->emLeft28;
     if (cnt > F28_STREAM_BATCH) cnt = F28_STREAM_BATCH;
@@ -2927,7 +2999,7 @@ static void StreamEmit28(DummyFluid* fl, Burst28* f, float dt) {
     if (admitted) {
         static float p[F28_STREAM_BATCH * 3], v[F28_STREAM_BATCH * 3];
         static float life[F28_STREAM_BATCH];
-        for (DWORD i = 0; i < admitted; i++) StreamOne28(f, &p[i * 3], &v[i * 3]);
+        for (DWORD i = 0; i < admitted; i++) StreamOne28(f, &p[i * 3], &v[i * 3], f->max28 - f->emLeft28 + i);
         BYTE pd[0x40]; ZeroMemory(pd, sizeof(pd));
         DWORD n = admitted;
         U28(pd, 0x00) = (DWORD)&n; U28(pd, 0x04) = (DWORD)p; U28(pd, 0x08) = (DWORD)v;
@@ -3365,9 +3437,27 @@ static int Start28Spawn() {
         memcpy(f->emRP28, em->rpos, 12);
         f->emRate28 = em->rate >= 100.0f && em->rate <= 100000.0f ? em->rate : 4000.0f;
         f->nAim28 = nAim; memcpy(f->aim28, aimN, nAim * sizeof(aimN[0]));
-        const unsigned k0 = min((unsigned)(f->emRate28 / 60.0f) + 1, N);
+        if (f->card28) {
+            const float x = em->rot[0], y = em->rot[3], z = em->rot[6];
+            if (fabsf(x*x+y*y+z*z-1) < .001f && fabsf(x*f->emAx28[0]+y*f->emAx28[1]+z*f->emAx28[2]) < .001f) {
+                f->emRight28[0]=x; f->emRight28[1]=y; f->emRight28[2]=z;
+            }
+            f->emForwardOnly28 = MissingRearWall28(f);
+            // Global setup scratch changes as soon as another blast starts.
+            if (g_nSBox28) {
+                const size_t bytes = g_nSBox28 * sizeof(SBox28);
+                f->emBoxes28 = (SBox28*)malloc(bytes);
+                if (f->emBoxes28) {
+                    memcpy(f->emBoxes28, g_sbox28, bytes);
+                    f->nEmBoxes28 = g_nSBox28;
+                }
+            }
+        }
+        const unsigned seed = f->card28 ? (unsigned)(f->emRate28 / g_cfgStepRate) : (unsigned)(f->emRate28 / 60.0f) + 1;
+        const unsigned k0 = min(seed, N);
+        if (f->card28) f->emAcc28 = -(float)k0;  /* TickBurst28 also runs before the first simulate */
         k = DebrisPoolSlots28(fl, k0);
-        for (unsigned i = 0; i < k; i++) StreamOne28(f, &ipos[i * 3], &ivel[i * 3]);
+        for (unsigned i = 0; i < k; i++) StreamOne28(f, &ipos[i * 3], &ivel[i * 3], i);
         f->emLeft28 = N - k0;
         f->emAdded28 = f->poolLive28 = k;
         f->emPoolSkipped28 = k0 - k;
@@ -10115,7 +10205,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         { char* d = strrchr(exeDir, '\\'); if (d) d[1] = 0; else exeDir[0] = 0; }
 
 #if ENABLE_PARTICLE_SIM
-        ShimLog("=== PhysX Shim v124 for GRAW (optional, off by default: hand grenades on the ground throw straight up, [Debris] HandGrenadeUpright; reject conflicting ground placements and recheck the scene on its next fetch, preserve falling flecks across collision refreshes; a GPU fault turns GPU debris off for the session and its scene is never reused; optional, off by default: card debris on car roofs the game's rays see, [Debris] RaisedColliders, and a raised-surface survey, RaisedSurvey; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
+        ShimLog("=== PhysX Shim v125 for GRAW (centred native-style emission and first-step timing, optional, off by default: hand grenades on the ground throw straight up, [Debris] HandGrenadeUpright; reject conflicting ground placements and recheck the scene on its next fetch, preserve falling flecks across collision refreshes; a GPU fault turns GPU debris off for the session and its scene is never reused; optional, off by default: card debris on car roofs the game's rays see, [Debris] RaisedColliders, and a raised-surface survey, RaisedSurvey; optional GPU debris fluids, [Debris] Gpu, opened at startup, boxes as convex hulls; optional pooled rubble and litter distance; optional verified mission preload and collapsed bake triangle filter; refreshes native collision for active flecks; uses native ground for the game bake and aligned live collision; verifies fixed box floors and roof faces; the hand grenade's flecks spread ~1.5x wider across the wall and ground, [Debris] HandGrenade, HandGrenadeSpread; a scorecard line at shutdown: which ground each grenade used and how much flecks were lifted; launcher-specific contact tuning fitted to the hardware slide; raises the hand grenade fleck arc while keeping the shorter ground spread; uses the game emitter's lifetime for each card debris fleck; upgrades fallback ground when verified level collision loads during a burst; requires ground contact before settling flecks; omits the safety plane for an empty bake with no ground; uses native triangle ground from verified live level geometry; can verify a new bake against the live level triangles on a cold start; accepts multiple known bakes for one preloaded level; allows a small rebound from verified short upright faces; uses native triangle meshes for verified preloaded ground; clears emitters caught inside thin baked walls; reconciles baked floors after time-sliced verification against level collision and game rays; aligns level collision to GRAW mirrors; skips raised bake strips when the game confirms continuous ground; restores missing wall faces confirmed by game rays; card debris uses GRAW-selected moving colliders; optional shared particle cap for card debris; settled flecks resume motion after fast hits and pushes; stitches ground seams confirmed by game rays; time-sliced ground raycasts and background triangle fits; the embassy dust fall 1.5x as big by default (DustFallSize); authored fluid effects bounce as authored; [Effects] DustFall, DustFallSize; authored fluid effects, the embassy dust fall too, launch at the game's own speed up to SpeedCap as on the card; bullet hits' PhysX effects: range check logged, [Effects] PhysXHitRange; stairs drawn over GRAW's physics ramps get steps for the debris; where the game bakes nothing the level's own triangles are used; authored fluid effects use their own descriptors; debris sprayed by GRAW's own emitter as the card ran it, card mode launches at the measured 8.64 m/s by default, 120 Hz debris, with the game's bounce and stickiness on flying chunks; debris collides with the triangles the game bakes for the AGEIA card, the bake's holes filled with the level's own ground fitted to the game's ground rays and snapped onto the bake's edges, and hits its cars, posts and boxes exactly; slow flecks settle instead of creeping into the road's drainage dips; flows out like on the AGEIA card: no particle interaction, card mode uses the game bake and mirrored shapes without ray-built colliders, resolves shared ground draw heights immediately with gravity on step-downs, preserving the colonnade opening, full 5 s life, no ground bounce, 14 m scan, 2.8.3 debris in the background, never waited for, start spread over frames, an offset per set of chunk scenes, collides with the game's nearest chunks from the first blast, cooked slopes/roofs, diagnostics) ===");
 #else
         ShimLog("=== PhysX Shim v45-stable for GRAW (crash fix only, sim OFF) ===");
 #endif

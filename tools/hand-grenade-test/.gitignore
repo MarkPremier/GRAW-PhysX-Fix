@@ -1,5 +1,7 @@
 fixture.cpp
 hg.exe
+emission.exe
+emission.log
 *.obj
 *.lib
 *.exp
