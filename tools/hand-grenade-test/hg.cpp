@@ -192,6 +192,102 @@ static void checkLateNativeGround() {
     DrainMeshes28();
 }
 
+// Drive the same 2.8.3 solver and game-facing writeback as a live burst.
+// One fluid, two emitters a second apart, plus a third born into a full pool.
+static void checkPool(int mode, int hz, bool cancel, bool keepThird = false) {
+    g_cfgSharedParticleCap = mode;
+    const float dt = 1.f / hz;
+    static const float level[] = {
+        -100,-100,0, 100,-100,0, 100,100,0, -100,-100,0, 100,100,0, -100,100,0 };
+    fixtureLevel = level;
+    assert(LmGridBuild(&fixtureGrid, level, 2, -100, -100, 100, 100, 1));
+    DummyFluid& fl = g_fluids[0];
+    DWORD owner = 0;
+    fl.ownerScene = &owner; fl.inUse = 1; fl.gameB = 5; fl.effect.maxParticles = 2000;
+    fl.cap = 4000; fl.posStride = 12; fl.lifeStride = 4; fl.idStride = 4;
+    std::vector<float> pos(fl.cap * 3), life(fl.cap);
+    std::vector<DWORD> ids(fl.cap);
+    fl.bufPos = (BYTE*)pos.data(); fl.bufLife = (BYTE*)life.data(); fl.bufId = (BYTE*)ids.data();
+    auto spawn = [&](int index) {
+        DummyEmitter& e = fl.emitters[index];
+        e.inUse = 1; e.serial++; e.ox = 15.f * index; e.oz = .05f; e.floorHit = true;
+        e.speed = index == 0 ? 540.f : 600.f; e.rate = 4000; e.life = 5;
+        e.az = 1; e.randAngle = 1.56865f;
+        e.rpos[0] = e.rpos[1] = e.rpos[2] = .898726f;
+        int ok = 2;
+        for (int i = 0; i < 24 && ok == 2; ++i) ok = Create28(&fl, &e);
+        assert(ok == 1 && fl.nB28 == index + 1);
+    };
+    spawn(0);
+    const unsigned peak = mode == POOL_DEFER ? 1999 : mode == POOL_DROP ? 2000 : 3600;
+    const unsigned target = peak - 1800;
+    unsigned maxLive = 0, resumed = 0, quota = 0;
+    for (int tick = 0; tick <= hz * 11 / 2; ++tick) {
+        if (tick == hz) spawn(1);
+        if (tick == 2*hz && mode == POOL_DEFER) {
+            spawn(2);
+            assert(fl.b28[2]->emAdded28 == 0 && fl.b28[2]->emLeft28 == 1800);
+        }
+        if (tick == 3*hz && mode == POOL_DEFER) {
+            if (cancel) fl.emitters[1].inUse = 0;
+            // The waiting third emitter's pointer was reused.
+            if (!keepThird) ++fl.emitters[2].serial;
+        }
+        unsigned live = 0;
+        for (int i = 0; i < fl.nB28; ++i) TickBurst28(&fl, fl.b28[i], dt, &live);
+        maxLive = (std::max)(live, maxLive);
+        assert(live <= peak);
+        if (tick == 2*hz) {
+            assert(live == peak && fl.b28[1]->emAdded28 == target);
+            assert(fl.b28[1]->emLeft28 == (mode == POOL_DEFER ? 1601u : 0u));
+            DummyFluid other = {};
+            other.effect.maxParticles = 2000;
+            assert(DebrisPoolSlots28(&other,1800) == 1800);
+        }
+        if (tick > 2*hz && mode == POOL_DEFER) {
+            if (!keepThird || tick < 5*hz) assert(fl.b28[2]->emAdded28 == 0);
+            if (!keepThird && tick >= 3*hz) assert(fl.b28[2]->dead28);
+            const auto& b = *fl.b28[1];
+            if (tick < 5*hz || cancel) assert(b.emAdded28 == 199);
+            if (tick == 4*hz) assert(b.poolLive28 == 199);
+            if (tick > 2*hz+1) assert(b.emAdded28 - quota <= unsigned(4000/hz+1));
+            quota = b.emAdded28;
+            if (!resumed && quota > 199) resumed = tick;
+        }
+        if (tick == hz*11/2) {
+            if (keepThird) {
+                assert(cancel && fl.b28[2]->emAdded28 == 1800 && fl.b28[2]->poolResumed28);
+                assert(live == 1999);
+                puts("Empty third burst resumed and emitted all 1800");
+            }
+            const bool fill = mode == POOL_DEFER && !cancel;
+            assert(fl.b28[1]->emAdded28 == (fill ? 1800 : target));
+            if (fill) {
+                assert(resumed >= 5u*hz && resumed <= 5u*hz+2);
+                assert(live == 1800);
+                unsigned fresh = 0;
+                for (unsigned j = 0; j < live; ++j) fresh += life[j] > 4.f;
+                assert(fresh == 1601);
+            }
+            break;
+        }
+        for (int i = 0; i < fl.nB28; ++i) {
+            auto& b = *fl.b28[i];
+            if (b.dead28) continue;
+            ((PFN28_Sim)VT28(b.scene28,140))(b.scene28,nullptr,dt);
+            DWORD err = 0;
+            assert(((PFN28_Fetch)VT28(b.scene28,142))(b.scene28,nullptr,1,1,&err) && !err);
+        }
+    }
+    printf("Pool %d at %d Hz, cancel %d: peak %u, second burst %u -> %u, resume %.3f s\n",
+        mode,hz,cancel,maxLive,target,fl.b28[1]->emAdded28,resumed*dt);
+    for (int i=0; i<fl.nB28; ++i) {
+        Free28(fl.b28[i]);
+        HeapFree(GetProcessHeap(),0,fl.b28[i]);
+    }
+    fl = {}; DrainMeshes28(); LmGridFree(&fixtureGrid);
+}
+
 int main() {
     g_logFile = fopen("hg-shim.log", "w");
     g_cfgStyle = 2; g_cfgMesh = 0; g_cfgChunks = 0; g_cfgStepRate = 120;
@@ -199,6 +295,13 @@ int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     checkGroundPlacement();
     checkLateNativeGround();
+    checkPool(POOL_DEFER,120,false);
+    checkPool(POOL_DEFER,60,false);
+    checkPool(POOL_DEFER,120,true);
+    checkPool(POOL_DEFER,120,true,true);
+    checkPool(POOL_DROP,120,false);
+    checkPool(POOL_INDEPENDENT,120,false);
+    g_cfgSharedParticleCap = POOL_DEFER;
     char nm[64];
     for (int wall = 1; wall >= 0; wall--) {
         puts(wall ? "WALL BLAST (axis out of the wall, 1 m up)" : "OPEN GROUND (axis up)");

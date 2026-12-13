@@ -112,6 +112,25 @@ facts we rely on, and where the work stands. User-facing docs are `README.md` an
   change. For a v93 retest, use the launcher for two quick shots and look for
   `shared particle cap 2000 skipped ... emission slots` in the shim log.
 
+## v126 local test build (2026-12-13)
+
+- Local SharedParticleCap=2. Default 0 keeps independent streams. Mode 1
+  retains v93 discard behaviour. Mode 2 waits for slots in the same game
+  fluid and resumes at the configured emitter rate. Existing flecks keep
+  their own age. Releasing or replacing the source emitter cancels only
+  pending births. Each burst still uses its own 2.8.3 collision scene.
+- With a 2,000 limit, 2.6.4 and 2.8.3 software each peaked at 1,999 live.
+  With emitters one second apart, the second initially added 199. It resumed
+  as the first group expired and reached 1,800. This is an approximation
+  of the observed budget and rate. The 2.3.3 PPU remains unverified.
+- The hand-grenade-test fixture covers all three modes, 60/120 Hz frames,
+  separate fluid budgets, a third burst starting with no space, fresh
+  lifetime on resume, emitter release and serial reuse. Rerun make-fixture.py
+  before build.cmd, hg.exe and emission.exe. In-game check pending.
+- Look for shared pool waiting, shared pool resumed or shared pool emitter
+  ended in PhysXShim.log. Only overlapping emitters sharing one GRAW fluid
+  will compete. Rollback files PhysXLoader.real.dll.v125 and PhysXShim.ini.v125.
+
 ## v125 local test build (2026-12-13)
 
 - Compared the captured constant-flow settings with the native PhysX 2.8.3

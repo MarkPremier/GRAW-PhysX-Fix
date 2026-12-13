@@ -145,7 +145,7 @@ line shows the values in use.
 | Setting | Default | Effect |
 |---|---|---|
 | `DebrisCount` | 1800 | Particles per explosion (100–3000). More looks denser and costs more CPU. |
-| `SharedParticleCap` | 0 | In card mode, set to 1 to share GRAW’s live-particle limit (normally 2,000 per fluid) across overlapping grenade and launcher blasts. |
+| `SharedParticleCap` | 0 | Card debris in the same GRAW fluid. `0` gives each burst its own budget. `1` discards flecks over the limit. `2` waits for free slots while the emitter is active. This matches the measured 1,999 live peak in a 2,000-slot fluid on PhysX 2.6.4 and 2.8.3 software. Flecks can appear several seconds later. Original PPU behaviour remains unverified. |
 | `SizeScale` | 1.0 | Fleck size. 1.0 is the game's own 9 cm flecks. |
 | `ThrowScale` | 1.0 | Launch speed multiplier. In card mode it scales `SpeedCap` up to the cap. |
 | `SpeedCap` | 8.64 | Debris speed limit in m/s and the default launch speed in card mode. Set to 0 to use the converted emitter speed. |
